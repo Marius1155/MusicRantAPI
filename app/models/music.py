@@ -1,0 +1,171 @@
+import enum
+from datetime import datetime
+
+from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
+from app.models.mixins import SearchableMixin
+
+# Self-referential M2M for alternative versions
+song_alternatives = Table(
+    "song_alternatives",
+    Base.metadata,
+    Column("song_id", Integer, ForeignKey("songs.id", ondelete="CASCADE"), primary_key=True),
+    Column("alternative_id", Integer, ForeignKey("songs.id", ondelete="CASCADE"), primary_key=True),
+)
+
+project_alternatives = Table(
+    "project_alternatives",
+    Base.metadata,
+    Column("project_id", Integer, ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True),
+    Column("alternative_id", Integer, ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True),
+)
+
+
+class ProjectType(str, enum.Enum):
+    ALBUM = "ALBUM"
+    EP = "EP"
+    MIXTAPE = "MIXTAPE"
+    SINGLE = "SINGLE"
+
+
+class Song(SearchableMixin, Base):
+    __tablename__ = "songs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    apple_music_id: Mapped[str | None] = mapped_column(String(255), unique=True)
+    musicbrainz_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+    # Canonical ISRC (lexicographically smallest of the recording's ISRCs) - the
+    # dedup key. `isrcs` keeps the full set so Apple Music can be queried by all.
+    isrc: Mapped[str | None] = mapped_column(String(12), unique=True, index=True)
+    isrcs: Mapped[list[str] | None] = mapped_column(ARRAY(String(12)))
+    title: Mapped[str] = mapped_column(String(500), index=True)
+    length: Mapped[int] = mapped_column(Integer)
+    preview: Mapped[str | None] = mapped_column(String(500))
+    # Last time we queried Apple Music for this song's preview/link (null = never).
+    # Gates lazy re-lookups: skip Apple if checked < 30 days ago, retry otherwise.
+    apple_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    release_date: Mapped[str] = mapped_column(String(10), index=True)  # ISO date string
+    is_out: Mapped[bool] = mapped_column(default=True, index=True)
+
+    # Denormalized review distribution
+    reviews_count: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_0_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_1: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_1_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_2: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_2_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_3: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_3_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_4: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
+    star_average: Mapped[float] = mapped_column(Float, default=0.0)
+    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+    # Streaming links
+    spotify: Mapped[str | None] = mapped_column(String(500))
+    apple_music: Mapped[str | None] = mapped_column(String(500))
+    youtube_music: Mapped[str | None] = mapped_column(String(500))
+    tidal: Mapped[str | None] = mapped_column(String(500))
+    deezer: Mapped[str | None] = mapped_column(String(500))
+    soundcloud: Mapped[str | None] = mapped_column(String(500))
+    bandcamp: Mapped[str | None] = mapped_column(String(500))
+
+    added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+    is_featured: Mapped[bool] = mapped_column(default=False, index=True)
+    featured_message: Mapped[str] = mapped_column(Text, default="")
+
+
+class SongArtist(Base):
+    __tablename__ = "song_artists"
+    __table_args__ = (
+        UniqueConstraint("song_id", "artist_id"),
+        UniqueConstraint("song_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    song_id: Mapped[int] = mapped_column(ForeignKey("songs.id", ondelete="CASCADE"), index=True)
+    artist_id: Mapped[int] = mapped_column(ForeignKey("artists.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+
+
+class Project(SearchableMixin, Base):
+    __tablename__ = "projects"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    apple_music_id: Mapped[str | None] = mapped_column(String(255), unique=True)
+    musicbrainz_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+    release_group_mbid: Mapped[str | None] = mapped_column(String(36), unique=True)
+    title: Mapped[str] = mapped_column(String(500), index=True)
+    length: Mapped[int] = mapped_column(Integer, default=0)
+    number_of_songs: Mapped[int] = mapped_column(Integer)
+    release_date: Mapped[str] = mapped_column(String(10), index=True)  # ISO date string
+    project_type: Mapped[ProjectType] = mapped_column(
+        SQLEnum(ProjectType, name="projecttype"), index=True
+    )
+    record_label: Mapped[str | None] = mapped_column(String(500), index=True)
+    barcode: Mapped[str | None] = mapped_column(String(20))  # UPC/EAN from the chosen release; used for lazy Apple album lookups
+    # Last time we queried Apple Music for this album's link (null = never). Same 30-day gating as Song.
+    apple_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last time we tried to fetch/upload this album's cover (null = never). Gates lazy cover uploads.
+    cover_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # Denormalized review distribution
+    reviews_count: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_0_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_1: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_1_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_2: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_2_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_3: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_3_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_4: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
+    reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
+    star_average: Mapped[float] = mapped_column(Float, default=0.0)
+    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+    # Streaming links
+    spotify: Mapped[str | None] = mapped_column(String(500))
+    apple_music: Mapped[str | None] = mapped_column(String(500))
+    youtube_music: Mapped[str | None] = mapped_column(String(500))
+    tidal: Mapped[str | None] = mapped_column(String(500))
+    deezer: Mapped[str | None] = mapped_column(String(500))
+    soundcloud: Mapped[str | None] = mapped_column(String(500))
+    bandcamp: Mapped[str | None] = mapped_column(String(500))
+
+    added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+    is_featured: Mapped[bool] = mapped_column(default=False, index=True)
+    featured_message: Mapped[str] = mapped_column(Text, default="")
+
+
+class ProjectArtist(Base):
+    __tablename__ = "project_artists"
+    __table_args__ = (
+        UniqueConstraint("project_id", "artist_id"),
+        UniqueConstraint("project_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    artist_id: Mapped[int] = mapped_column(ForeignKey("artists.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+
+
+class ProjectSong(Base):
+    __tablename__ = "project_songs"
+    __table_args__ = (
+        UniqueConstraint("project_id", "song_id"),
+        UniqueConstraint("project_id", "disc_number", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    song_id: Mapped[int] = mapped_column(ForeignKey("songs.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+    disc_number: Mapped[int] = mapped_column(Integer, default=1)

@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.genre import ArtistGenresOrdered, MusicGenre, ProjectGenresOrdered, SongGenresOrdered
+from app.models.media import Cover
+from app.models.mixins import build_search_text
+from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist
+from app.models.artist import Artist
+from app.models.tasks import ImportState, ImportTaskStatus, ImportTaskType, UnresolvedImportTask
+from app.imports.musicbrainz.constants import (
+    MAX_GENRES_PER_ENTITY,
+    MIN_TAG_VOTE_COUNT,
+    SKIP_ARTIST_TYPE_NAMES,
+)
+
+
+# Parsed rows from the mirror, ready to upsert
+
+@dataclass
+class ParsedArtist:
+    mbid: str
+    int_id: int
+    name: str
+    begin_date: str | None
+    type_name: str | None
+    gender: str | None = None
+    origin: str = ""                       # country/area name from the mirror
+    links: dict[str, str] = field(default_factory=dict)  # streaming + social columns
+
+
+@dataclass
+class ParsedRecording:
+    mbid: str
+    int_id: int
+    name: str
+    length: int | None
+    isrc: str | None            # canonical (lexicographically smallest); None if none
+    artist_credit_id: int
+    is_video: bool
+    release_date: str = ""      # earliest album first-release date this song appears on
+    links: dict[str, str] = field(default_factory=dict)  # streaming columns
+    isrcs: list[str] = field(default_factory=list)        # full ISRC set (Apple lookups)
+    search_text: str = ""       # title + artist names, for Postgres FTS
+
+
+@dataclass
+class ParsedTrack:
+    recording_int_id: int
+    position: int
+    disc_number: int
+    name: str                   # track-level name override (or recording name)
+    length: int | None
+
+
+@dataclass
+class ParsedProject:
+    release_group_mbid: str
+    release_mbid: str
+    title: str
+    project_type: str           # "ALBUM" / "EP" / "SINGLE"
+    release_date: str | None
+    artist_credit_id: int
+    record_label: str | None
+    barcode: str | None = None              # UPC/EAN from chosen release (Apple album lookups)
+    links: dict[str, str] = field(default_factory=dict)  # streaming columns
+    tracks: list[ParsedTrack] = field(default_factory=list)
+    search_text: str = ""       # title + artist names, for Postgres FTS
+
+
+# Genre upsert
+
+async def upsert_genre(session: AsyncSession, title: str, cache: dict[str, int]) -> int:
+    """Insert the genre if missing and return its id (cache is shared across the batch)."""
+    if title in cache:
+        return cache[title]
+
+    stmt = (
+        pg_insert(MusicGenre)
+        .values(title=title)
+        .on_conflict_do_nothing(index_elements=["title"])
+    )
+    await session.execute(stmt)
+    # DO NOTHING returns no row on conflict, so re-fetch
+    result = await session.execute(select(MusicGenre.id).where(MusicGenre.title == title))
+    genre_id = result.scalar_one()
+    cache[title] = genre_id
+    return genre_id
+
+
+async def upsert_entity_genres(
+    session: AsyncSession,
+    entity_type: Literal["artist", "project", "song"],
+    entity_id: int,
+    tags: list[tuple[str, int]],   # [(tag_name, vote_count), ...]
+    genre_cache: dict[str, int],
+) -> None:
+    """Replace an entity's genres with its top-voted tags."""
+    qualified = sorted(
+        [(name, cnt) for name, cnt in tags if cnt >= MIN_TAG_VOTE_COUNT],
+        key=lambda x: -x[1],
+    )[:MAX_GENRES_PER_ENTITY]
+
+    JunctionModel, fk_field = {
+        "artist":  (ArtistGenresOrdered, "artist_id"),
+        "project": (ProjectGenresOrdered, "project_id"),
+        "song":    (SongGenresOrdered, "song_id"),
+    }[entity_type]
+
+    await session.execute(
+        delete(JunctionModel).where(getattr(JunctionModel, fk_field) == entity_id)
+    )
+    for pos, (name, _) in enumerate(qualified, start=1):
+        genre_id = await upsert_genre(session, name, genre_cache)
+        session.add(JunctionModel(**{fk_field: entity_id, "genre_id": genre_id, "position": pos}))
+
+
+# Artist upsert
+
+async def upsert_artist(session: AsyncSession, parsed: ParsedArtist) -> int | None:
+    """Upsert an artist by MBID. Returns None for skipped artist types."""
+    if parsed.type_name in SKIP_ARTIST_TYPE_NAMES:
+        return None
+
+    search_text = build_search_text(parsed.name)
+    values: dict = {
+        "musicbrainz_id": parsed.mbid,
+        "name": parsed.name,
+        "birthdate": parsed.begin_date,
+        "picture": "",
+        "origin": parsed.origin or "",
+        "gender": parsed.gender,
+        "search_text": search_text,
+    }
+    # on conflict only set optional fields when present, so we don't blank curated data
+    set_: dict = {"name": parsed.name, "search_text": search_text}
+    if parsed.begin_date:
+        set_["birthdate"] = parsed.begin_date
+    if parsed.origin:
+        set_["origin"] = parsed.origin
+    if parsed.gender:
+        set_["gender"] = parsed.gender
+    for col, url in parsed.links.items():
+        if url:
+            values[col] = url
+            set_[col] = url
+
+    stmt = (
+        pg_insert(Artist)
+        .values(**values)
+        .on_conflict_do_update(index_elements=["musicbrainz_id"], set_=set_)
+        .returning(Artist.id)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+# Song upsert
+
+async def upsert_song(
+    session: AsyncSession,
+    parsed: ParsedRecording,
+    existing_isrc_map: dict[str, int],  # isrc -> song.id, pre-fetched for the batch
+) -> int:
+    """Upsert a song, deduping by ISRC first then MBID. Logs genuine ISRC collisions."""
+    from sqlalchemy import update as sa_update
+
+    if parsed.isrc and parsed.isrc in existing_isrc_map:
+        existing_id = existing_isrc_map[parsed.isrc]
+        existing_mbid_row = await session.execute(
+            select(Song.musicbrainz_id).where(Song.id == existing_id)
+        )
+        existing_mbid = existing_mbid_row.scalar_one_or_none()
+
+        if existing_mbid and existing_mbid != parsed.mbid:
+            # ISRC collision: reuse the existing row, log it for review
+            session.add(UnresolvedImportTask(
+                task_type=ImportTaskType.DEDUPLICATION,
+                external_id=parsed.isrc,
+                resolution_payload={
+                    "new_recording_mbid": parsed.mbid,
+                    "new_recording_title": parsed.name,
+                    "existing_song_id": existing_id,
+                    "existing_mbid": existing_mbid,
+                    "isrc": parsed.isrc,
+                },
+                status=ImportTaskStatus.PENDING_ADMIN,
+                admin_note="ISRC collision detected during MusicBrainz import",
+            ))
+            return existing_id
+
+        # same song by ISRC: update fields, link the MBID if it has none yet
+        update_values: dict = {"title": parsed.name, "length": parsed.length or 0}
+        if parsed.search_text:
+            update_values["search_text"] = parsed.search_text
+        if existing_mbid is None:
+            update_values["musicbrainz_id"] = parsed.mbid
+        if parsed.release_date:
+            update_values["release_date"] = parsed.release_date
+        if parsed.isrcs:
+            update_values["isrcs"] = parsed.isrcs
+        for col, url in parsed.links.items():  # links only when present
+            if url:
+                update_values[col] = url
+        await session.execute(
+            sa_update(Song).where(Song.id == existing_id).values(**update_values)
+        )
+        return existing_id
+
+    # ISRC not in DB (or recording has no ISRC) - upsert by MBID.
+    values: dict = {
+        "musicbrainz_id": parsed.mbid,
+        "isrc": parsed.isrc,
+        "isrcs": parsed.isrcs or None,
+        "title": parsed.name,
+        "length": parsed.length or 0,
+        "release_date": parsed.release_date or "",
+        "is_out": True,
+        "search_text": parsed.search_text,
+    }
+    conflict_set: dict = {
+        "title": parsed.name,
+        "length": parsed.length or 0,
+        "search_text": parsed.search_text,
+    }
+    if parsed.release_date:  # don't blank an existing date
+        conflict_set["release_date"] = parsed.release_date
+    if parsed.isrcs:
+        conflict_set["isrcs"] = parsed.isrcs
+    # links only; Apple fields (preview, apple_music_id, ...) belong to enrichment
+    for col, url in parsed.links.items():
+        if url:
+            values[col] = url
+            conflict_set[col] = url
+
+    stmt = (
+        pg_insert(Song)
+        .values(**values)
+        .on_conflict_do_update(
+            index_elements=["musicbrainz_id"],
+            set_=conflict_set,
+        )
+        .returning(Song.id)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+# Project upsert
+
+async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
+    """Upsert an album/EP/single, keyed on release_group_mbid."""
+    valid_tracks = [t for t in parsed.tracks]
+    total_length = sum(t.length or 0 for t in valid_tracks)
+
+    values: dict = {
+        "musicbrainz_id": parsed.release_mbid,
+        "release_group_mbid": parsed.release_group_mbid,
+        "title": parsed.title,
+        "project_type": parsed.project_type,
+        "release_date": parsed.release_date or "",
+        "number_of_songs": len(valid_tracks),
+        "length": total_length,
+        "record_label": parsed.record_label,
+        "search_text": parsed.search_text,
+    }
+    set_: dict = {
+        "musicbrainz_id": parsed.release_mbid,
+        "title": parsed.title,
+        "release_date": parsed.release_date or "",
+        "number_of_songs": len(valid_tracks),
+        "length": total_length,
+        "record_label": parsed.record_label,
+        "search_text": parsed.search_text,
+    }
+    if parsed.barcode:
+        values["barcode"] = parsed.barcode
+        set_["barcode"] = parsed.barcode
+    for col, url in parsed.links.items():
+        if url:
+            values[col] = url
+            set_[col] = url
+
+    stmt = (
+        pg_insert(Project)
+        .values(**values)
+        .on_conflict_do_update(index_elements=["release_group_mbid"], set_=set_)
+        .returning(Project.id)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+# Cover upsert
+
+async def upsert_cover(
+    session: AsyncSession,
+    project_id: int,
+    cloudinary_url: str,
+    colors: dict[str, str],
+) -> int:
+    """Upsert a project's primary cover (position 1). `colors` holds the 12 Cover color columns."""
+    stmt = (
+        pg_insert(Cover)
+        .values(
+            content_type="projects",
+            object_id=project_id,
+            image=cloudinary_url,
+            position=1,
+            is_confirmed=True,
+            **colors,
+        )
+        .on_conflict_do_update(
+            index_elements=["content_type", "object_id", "position"],
+            set_={"image": cloudinary_url, **colors},
+        )
+        .returning(Cover.id)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+# Junction upserts (delete-then-reinsert within the same transaction)
+
+async def upsert_project_artists(
+    session: AsyncSession,
+    project_id: int,
+    artist_ids_ordered: list[int],
+) -> None:
+    await session.execute(
+        delete(ProjectArtist).where(ProjectArtist.project_id == project_id)
+    )
+    for pos, artist_id in enumerate(artist_ids_ordered, start=1):
+        session.add(ProjectArtist(project_id=project_id, artist_id=artist_id, position=pos))
+
+
+async def upsert_song_artists(
+    session: AsyncSession,
+    song_id: int,
+    artist_ids_ordered: list[int],
+) -> None:
+    await session.execute(
+        delete(SongArtist).where(SongArtist.song_id == song_id)
+    )
+    for pos, artist_id in enumerate(artist_ids_ordered, start=1):
+        session.add(SongArtist(song_id=song_id, artist_id=artist_id, position=pos))
+
+
+async def upsert_project_songs(
+    session: AsyncSession,
+    project_id: int,
+    entries: list[tuple[int, int, int]],  # [(song_id, position, disc_number)]
+) -> None:
+    await session.execute(
+        delete(ProjectSong).where(ProjectSong.project_id == project_id)
+    )
+    for song_id, position, disc_number in entries:
+        session.add(ProjectSong(
+            project_id=project_id,
+            song_id=song_id,
+            position=position,
+            disc_number=disc_number,
+        ))
+
+
+# ImportState helpers
+
+async def ensure_import_state(session: AsyncSession) -> ImportState:
+    """Return (or create) the singleton ImportState row."""
+    row = await session.get(ImportState, 1)
+    if row is None:
+        row = ImportState(id=1)
+        session.add(row)
+        await session.flush()
+    return row

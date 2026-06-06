@@ -1,0 +1,396 @@
+"""Derive our app schema (artists, songs, projects, …) from the MusicBrainz mirror."""
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from sqlalchemy import select
+
+from app.core.database import async_session_factory, mirror_session_factory
+from app.imports.musicbrainz import mirror_queries as mq
+from app.imports.musicbrainz.constants import (
+    INVALID_TRACK_TITLES,
+    PRIMARY_TYPE_TO_PROJECT_TYPE,
+    VIDEO_MEDIUM_FORMAT_NAMES,
+    date_sort_key,
+    iso_from_parts,
+)
+from app.imports.musicbrainz.importers import (
+    ParsedArtist,
+    ParsedProject,
+    ParsedRecording,
+    ParsedTrack,
+    upsert_artist,
+    upsert_entity_genres,
+    upsert_project,
+    upsert_project_artists,
+    upsert_project_songs,
+    upsert_song,
+    upsert_song_artists,
+)
+from app.imports.musicbrainz.links import classify_artist_links, classify_music_links
+from app.imports.musicbrainz.release_selector import ReleaseCandidate, select_best_release
+from app.models.mixins import build_search_text
+from app.models.music import Song
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DeriveResult:
+    artist_ids: list[int] = field(default_factory=list)
+    project_ids: list[int] = field(default_factory=list)
+    song_ids: list[int] = field(default_factory=list)
+    rg_to_project_id: dict[str, int] = field(default_factory=dict)
+
+
+# Genre vocabulary is process-stable; fetch once per worker.
+_genre_names_cache: set[str] | None = None
+
+
+async def _get_genre_names(mdb) -> set[str]:
+    global _genre_names_cache
+    if _genre_names_cache is None:
+        _genre_names_cache = await mq.fetch_genre_names(mdb)
+    return _genre_names_cache
+
+
+def _group(rows: list[dict], key: str) -> dict:
+    out: dict = defaultdict(list)
+    for r in rows:
+        out[r[key]].append(r)
+    return out
+
+
+def _genre_tags(rows: list[dict], genre_names: set[str]) -> list[tuple[str, int]]:
+    """Keep only tags that are curated MusicBrainz genres."""
+    return [
+        (r["tag_name"], r["count"])
+        for r in rows
+        if r["tag_name"] and r["tag_name"].lower() in genre_names
+    ]
+
+
+def _link_rows(rows: list[dict]) -> list[tuple[str | None, str | None]]:
+    return [(r["url"], r["link_type"]) for r in rows]
+
+
+def _credit_names(credit_id: int, credit_artists: dict, artist_detail: dict) -> list[str]:
+    """Ordered artist names for an artist_credit (for building search_text)."""
+    return [
+        artist_detail[a]["name"]
+        for a in credit_artists.get(credit_id, [])
+        if a in artist_detail and artist_detail[a].get("name")
+    ]
+
+
+async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
+    """Derive a batch of release groups from the mirror into the app DB."""
+    result = DeriveResult()
+    if not rg_mbids:
+        return result
+
+    mirror_factory = mirror_session_factory()
+    async with mirror_factory() as mdb:
+        rgs = await mq.fetch_release_groups(mdb, rg_mbids)
+        if not rgs:
+            return result
+        rg_by_id = {r["id"]: r for r in rgs}
+        rg_ids = list(rg_by_id)
+
+        releases = await mq.fetch_official_releases(mdb, rg_ids)
+        if not releases:
+            return result
+        rel_by_id = {r["id"]: r for r in releases}
+        release_ids = list(rel_by_id)
+
+        # Earliest release event per release (for the selection tiebreak + dates).
+        earliest_date: dict[int, tuple] = {}
+        for d in await mq.fetch_release_dates(mdb, release_ids):
+            parts = (d["year"], d["month"], d["day"])
+            if parts == (None, None, None):
+                continue
+            cur = earliest_date.get(d["release"])
+            if cur is None or date_sort_key(*parts) < date_sort_key(*cur):
+                earliest_date[d["release"]] = parts
+
+        rg_first_iso: dict[int, str] = {}
+        for d in await mq.fetch_rg_first_release_dates(mdb, rg_ids):
+            iso = iso_from_parts(d["year"], d["month"], d["day"])
+            if iso:
+                rg_first_iso[d["id"]] = iso
+
+        # Non-video media -> disc numbers.
+        medium_to_release: dict[int, int] = {}
+        medium_disc: dict[int, int] = {}
+        for m in await mq.fetch_media(mdb, release_ids):
+            if m["format"] and m["format"] in VIDEO_MEDIUM_FORMAT_NAMES:
+                continue
+            medium_to_release[m["id"]] = m["release"]
+            medium_disc[m["id"]] = m["position"]
+
+        # Valid tracks per release, plus recording detail.
+        valid_tracks_by_release: dict[int, list[dict]] = defaultdict(list)
+        recording_detail: dict[int, dict] = {}
+        for t in await mq.fetch_tracks(mdb, list(medium_to_release)):
+            rel = medium_to_release.get(t["medium"])
+            if rel is None or t["is_data_track"] or t["rec_video"]:
+                continue
+            name = (t["track_name"] or t["rec_name"] or "").strip()
+            if name.lower() in INVALID_TRACK_TITLES:
+                continue
+            valid_tracks_by_release[rel].append({
+                "recording": t["recording"],
+                "position": t["position"],
+                "disc": medium_disc.get(t["medium"], 1),
+                "name": name,
+                "length": t["track_length"] if t["track_length"] is not None else t["rec_length"],
+            })
+            recording_detail.setdefault(t["recording"], {
+                "gid": t["rec_gid"],
+                "name": t["rec_name"],
+                "length": t["rec_length"],
+                "artist_credit": t["rec_artist_credit"],
+            })
+
+        # Best release per group.
+        releases_by_rg: dict[int, list[dict]] = defaultdict(list)
+        for r in releases:
+            releases_by_rg[r["release_group"]].append(r)
+
+        chosen: dict[int, dict] = {}
+        for rg_id, rel_list in releases_by_rg.items():
+            candidates = []
+            for r in rel_list:
+                y, m, d = earliest_date.get(r["id"], (None, None, None))
+                candidates.append(ReleaseCandidate(
+                    int_id=r["id"], gid=r["gid"], release_group_int_id=rg_id,
+                    artist_credit_id=r["artist_credit"],
+                    date_year=y, date_month=m, date_day=d,
+                    valid_track_count=len(valid_tracks_by_release.get(r["id"], [])),
+                ))
+            best = select_best_release(candidates)
+            if best is not None and best.valid_track_count > 0:
+                chosen[rg_id] = rel_by_id[best.int_id]
+
+        if not chosen:
+            return result
+        chosen_release_ids = [r["id"] for r in chosen.values()]
+
+        # Recordings on chosen releases, and their song-level release dates.
+        recording_ids: set[int] = set()
+        rec_iso_candidates: dict[int, list[str]] = defaultdict(list)
+        for rg_id, rel in chosen.items():
+            rel_id = rel["id"]
+            iso = rg_first_iso.get(rg_id) or iso_from_parts(*earliest_date.get(rel_id, (None, None, None)))
+            for vt in valid_tracks_by_release.get(rel_id, []):
+                recording_ids.add(vt["recording"])
+                if iso:
+                    rec_iso_candidates[vt["recording"]].append(iso)
+        recording_ids = list(recording_ids)
+        rec_release_date = {rid: min(isos) for rid, isos in rec_iso_candidates.items()}
+
+        # canonical ISRC = lexicographically smallest; keep the full set for Apple lookups
+        _isrcs_seen: dict[int, list[str]] = defaultdict(list)
+        for row in await mq.fetch_isrcs(mdb, recording_ids):
+            _isrcs_seen[row["recording"]].append(row["isrc"])
+        all_isrcs: dict[int, list[str]] = {r: sorted(set(v)) for r, v in _isrcs_seen.items()}
+        canonical_isrc: dict[int, str] = {r: v[0] for r, v in all_isrcs.items() if v}
+
+        # Artist credits (project- and song-level) -> ordered artists + detail.
+        credit_ids: set[int] = {rg_by_id[rg_id]["artist_credit"] for rg_id in chosen}
+        for rel_id in chosen_release_ids:
+            for vt in valid_tracks_by_release.get(rel_id, []):
+                credit_ids.add(recording_detail[vt["recording"]]["artist_credit"])
+
+        credit_artists: dict[int, list[int]] = defaultdict(list)
+        artist_detail: dict[int, dict] = {}
+        for row in await mq.fetch_credit_artists(mdb, list(credit_ids)):
+            credit_artists[row["artist_credit"]].append(row["artist_id"])
+            artist_detail.setdefault(row["artist_id"], row)
+        artist_ids = list(artist_detail)
+
+        label_by_release: dict[int, str] = {}
+        for row in await mq.fetch_labels(mdb, chosen_release_ids):
+            label_by_release.setdefault(row["release"], row["label_name"])
+
+        genre_names = await _get_genre_names(mdb)
+        rg_tags = _group(await mq.fetch_release_group_tags(mdb, rg_ids), "entity_id")
+        rec_tags = _group(await mq.fetch_recording_tags(mdb, recording_ids), "entity_id")
+        art_tags = _group(await mq.fetch_artist_tags(mdb, artist_ids), "entity_id")
+
+        rel_links = _group(await mq.fetch_release_url_links(mdb, chosen_release_ids), "entity_id")
+        rg_links = _group(await mq.fetch_release_group_url_links(mdb, rg_ids), "entity_id")
+        rec_links = _group(await mq.fetch_recording_url_links(mdb, recording_ids), "entity_id")
+        art_links = _group(await mq.fetch_artist_url_links(mdb, artist_ids), "entity_id")
+
+    # Write into the app DB (single transaction)
+    async with async_session_factory() as session:
+        async with session.begin():
+            genre_cache: dict[str, int] = {}
+
+            # Artists
+            artist_int_to_db: dict[int, int] = {}
+            for aid, row in artist_detail.items():
+                parsed = ParsedArtist(
+                    mbid=row["gid"], int_id=aid, name=row["name"],
+                    begin_date=iso_from_parts(row["begin_year"], row["begin_month"], row["begin_day"]),
+                    type_name=row["artist_type"],
+                    gender=row["gender"],
+                    origin=row["area_name"] or "",
+                    links=classify_artist_links(_link_rows(art_links.get(aid, []))),
+                )
+                db_id = await upsert_artist(session, parsed)
+                if db_id is None:
+                    continue
+                artist_int_to_db[aid] = db_id
+                result.artist_ids.append(db_id)
+                tags = _genre_tags(art_tags.get(aid, []), genre_names)
+                if tags:
+                    await upsert_entity_genres(session, "artist", db_id, tags, genre_cache)
+
+            # Songs
+            batch_isrcs = [i for i in canonical_isrc.values() if i]
+            existing_isrc_map: dict[str, int] = {}
+            if batch_isrcs:
+                res = await session.execute(
+                    select(Song.isrc, Song.id).where(Song.isrc.in_(batch_isrcs))
+                )
+                existing_isrc_map = {isrc: sid for isrc, sid in res}
+
+            rec_to_db: dict[int, int] = {}
+            batch_isrc_to_db: dict[str, int] = {}  # ISRCs already inserted in THIS batch
+            for rec_id in recording_ids:
+                d = recording_detail[rec_id]
+                parsed_rec = ParsedRecording(
+                    mbid=d["gid"], int_id=rec_id, name=d["name"], length=d["length"],
+                    isrc=canonical_isrc.get(rec_id), artist_credit_id=d["artist_credit"],
+                    is_video=False, release_date=rec_release_date.get(rec_id, ""),
+                    links=classify_music_links(_link_rows(rec_links.get(rec_id, []))),
+                    isrcs=all_isrcs.get(rec_id, []),
+                    search_text=build_search_text(
+                        d["name"], *_credit_names(d["artist_credit"], credit_artists, artist_detail)
+                    ),
+                )
+                # two recordings can share an ISRC; dedupe within the batch too
+                if parsed_rec.isrc and parsed_rec.isrc in batch_isrc_to_db:
+                    rec_to_db[rec_id] = batch_isrc_to_db[parsed_rec.isrc]
+                    continue
+                db_id = await upsert_song(session, parsed_rec, existing_isrc_map)
+                rec_to_db[rec_id] = db_id
+                if parsed_rec.isrc:
+                    batch_isrc_to_db[parsed_rec.isrc] = db_id
+                result.song_ids.append(db_id)
+                song_artist_dbids = [
+                    artist_int_to_db[a]
+                    for a in credit_artists.get(d["artist_credit"], [])
+                    if a in artist_int_to_db
+                ]
+                if song_artist_dbids:
+                    await upsert_song_artists(session, db_id, song_artist_dbids)
+                tags = _genre_tags(rec_tags.get(rec_id, []), genre_names)
+                if tags:
+                    await upsert_entity_genres(session, "song", db_id, tags, genre_cache)
+
+            # Projects
+            for rg_id, rel in chosen.items():
+                rg = rg_by_id[rg_id]
+                project_type = PRIMARY_TYPE_TO_PROJECT_TYPE.get(rg["primary_type"])
+                if not project_type:
+                    continue
+                rel_id = rel["id"]
+                release_date = rg_first_iso.get(rg_id) or iso_from_parts(
+                    *earliest_date.get(rel_id, (None, None, None))
+                )
+
+                track_entries: list[tuple[int, int, int]] = []
+                parsed_tracks: list[ParsedTrack] = []
+                seen_song_ids: set[int] = set()
+                for vt in sorted(
+                    valid_tracks_by_release.get(rel_id, []),
+                    key=lambda x: (x["disc"], x["position"]),
+                ):
+                    song_db_id = rec_to_db.get(vt["recording"])
+                    if song_db_id is None or song_db_id in seen_song_ids:
+                        continue
+                    seen_song_ids.add(song_db_id)
+                    track_entries.append((song_db_id, vt["position"], vt["disc"]))
+                    parsed_tracks.append(ParsedTrack(
+                        recording_int_id=vt["recording"], position=vt["position"],
+                        disc_number=vt["disc"], name=vt["name"], length=vt["length"],
+                    ))
+
+                parsed_project = ParsedProject(
+                    release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
+                    project_type=project_type, release_date=release_date,
+                    artist_credit_id=rg["artist_credit"],
+                    record_label=label_by_release.get(rel_id),
+                    barcode=(rel.get("barcode") or None),
+                    links=classify_music_links(_link_rows(
+                        rel_links.get(rel_id, []) + rg_links.get(rg_id, [])
+                    )),
+                    tracks=parsed_tracks,
+                    search_text=build_search_text(
+                        rg["name"], *_credit_names(rg["artist_credit"], credit_artists, artist_detail)
+                    ),
+                )
+                project_db_id = await upsert_project(session, parsed_project)
+                result.project_ids.append(project_db_id)
+                result.rg_to_project_id[rg["gid"]] = project_db_id
+
+                proj_artist_dbids = [
+                    artist_int_to_db[a]
+                    for a in credit_artists.get(rg["artist_credit"], [])
+                    if a in artist_int_to_db
+                ]
+                if proj_artist_dbids:
+                    await upsert_project_artists(session, project_db_id, proj_artist_dbids)
+                if track_entries:
+                    await upsert_project_songs(session, project_db_id, track_entries)
+                tags = _genre_tags(rg_tags.get(rg_id, []), genre_names)
+                if tags:
+                    await upsert_entity_genres(session, "project", project_db_id, tags, genre_cache)
+
+    return result
+
+
+async def derive_artists(artist_mbids: list[str]) -> list[int]:
+    """
+    Artist-only re-derivation (for incremental artist edits that don't touch their
+    release groups). Refreshes core fields, links, and genres. Returns app artist ids.
+    """
+    db_ids: list[int] = []
+    if not artist_mbids:
+        return db_ids
+
+    mirror_factory = mirror_session_factory()
+    async with mirror_factory() as mdb:
+        rows = await mq.fetch_artists_by_mbid(mdb, artist_mbids)
+        if not rows:
+            return db_ids
+        artist_ids = [r["artist_id"] for r in rows]
+        genre_names = await _get_genre_names(mdb)
+        tags = _group(await mq.fetch_artist_tags(mdb, artist_ids), "entity_id")
+        links = _group(await mq.fetch_artist_url_links(mdb, artist_ids), "entity_id")
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            genre_cache: dict[str, int] = {}
+            for r in rows:
+                aid = r["artist_id"]
+                parsed = ParsedArtist(
+                    mbid=r["gid"], int_id=aid, name=r["name"],
+                    begin_date=iso_from_parts(r["begin_year"], r["begin_month"], r["begin_day"]),
+                    type_name=r["artist_type"], gender=r["gender"], origin=r["area_name"] or "",
+                    links=classify_artist_links(_link_rows(links.get(aid, []))),
+                )
+                db_id = await upsert_artist(session, parsed)
+                if db_id is None:
+                    continue
+                db_ids.append(db_id)
+                gtags = _genre_tags(tags.get(aid, []), genre_names)
+                if gtags:
+                    await upsert_entity_genres(session, "artist", db_id, gtags, genre_cache)
+
+    return db_ids

@@ -1,0 +1,17 @@
+fastapi==0.136.3
+uvicorn[standard]==0.48.0
+sqlalchemy[asyncio]==2.0.49
+asyncpg==0.31.0
+alembic==1.18.4
+pydantic-settings==2.14.1
+PyJWT==2.13.0
+cryptography==43.0.3
+passlib[bcrypt]==1.7.4
+bcrypt==5.0.0
+redis==7.4.0
+email-validator==2.3.0
+celery[sqs]==5.4.0
+kombu[sqs]==5.4.0
+boto3==1.38.0
+smart-open[s3]==7.1.0
+httpx==0.28.1
