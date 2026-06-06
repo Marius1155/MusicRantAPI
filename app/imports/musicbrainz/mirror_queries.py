@@ -66,6 +66,17 @@ async def fetch_release_groups_by_barcode(
     )
 
 
+async def count_release_groups(session: AsyncSession) -> int:
+    """Total allowed-type release groups in the mirror."""
+    rows = await _rows(
+        session,
+        "SELECT count(*) AS n FROM release_group WHERE type IN :type_ids",
+        expanding=["type_ids"],
+        type_ids=_ALLOWED_TYPE_IDS,
+    )
+    return rows[0]["n"]
+
+
 async def fetch_rg_id_page(session: AsyncSession, after: int, limit: int) -> list[dict]:
     """One keyset page of allowed-type release groups: [{id, gid}], ordered by id."""
     return await _rows(

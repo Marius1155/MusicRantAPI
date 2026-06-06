@@ -5,6 +5,7 @@ Full mirror -> app DB import. Run in-region (latency per batch dominates otherwi
 Derives every release group from the mirror in id order, with bounded concurrency
 and a resumable checkpoint. Idempotent, so resuming/re-running is safe.
 
+    python scripts/run_full_import.py --check     # connectivity + size + time estimate
     python scripts/run_full_import.py [--concurrency N] [--batch N] [--start-after ID] [--end-at ID]
 """
 from __future__ import annotations
@@ -18,9 +19,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.core.database import mirror_session_factory  # noqa: E402
+from sqlalchemy import func, select  # noqa: E402
+
+from app.core.database import async_session_factory, mirror_session_factory  # noqa: E402
 from app.imports.musicbrainz import mirror_queries as mq  # noqa: E402
 from app.imports.musicbrainz.derive import derive_release_groups  # noqa: E402
+from app.models.music import Project  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("run_full_import")
@@ -54,6 +58,27 @@ async def _derive_with_retry(mbids: list[str], retries: int = 3) -> dict:
                 return {"artists": 0, "projects": 0, "songs": 0, "failed": len(mbids)}
             await asyncio.sleep(1.5 * (attempt + 1))
     return {"artists": 0, "projects": 0, "songs": 0}
+
+
+async def preflight(concurrency: int, batch: int) -> None:
+    """Check both DB connections, report sizes, and estimate the full run time."""
+    factory = mirror_session_factory()
+    async with factory() as mdb:
+        total = await mq.count_release_groups(mdb)
+        sample = [r["gid"] for r in await mq.fetch_rg_id_page(mdb, 0, 30)]
+    log.info("mirror OK: %d release groups to import", total)
+
+    async with async_session_factory() as adb:
+        projects = await adb.scalar(select(func.count()).select_from(Project))
+    log.info("app DB OK: %d projects currently derived", projects)
+
+    t0 = time.time()
+    await derive_release_groups(sample)
+    rate = len(sample) / max(time.time() - t0, 0.001)
+    eta_h = total / rate / 3600 if rate else 0
+    log.info("probe: %.1f rg/s on one process; ~%.1f h at this rate "
+             "(divide by --concurrency %d for a rough full-run estimate)",
+             rate, eta_h, concurrency)
 
 
 async def main(concurrency: int, batch: int, start_after: int | None, end_at: int | None) -> None:
@@ -100,5 +125,9 @@ if __name__ == "__main__":
     ap.add_argument("--batch", type=int, default=100, help="release groups per chunk")
     ap.add_argument("--start-after", type=int, default=None, help="resume after this rg id (default: checkpoint file)")
     ap.add_argument("--end-at", type=int, default=None, help="stop once past this rg id (for partitioning)")
+    ap.add_argument("--check", action="store_true", help="connectivity + size + time estimate, then exit")
     a = ap.parse_args()
-    asyncio.run(main(a.concurrency, a.batch, a.start_after, a.end_at))
+    if a.check:
+        asyncio.run(preflight(a.concurrency, a.batch))
+    else:
+        asyncio.run(main(a.concurrency, a.batch, a.start_after, a.end_at))
