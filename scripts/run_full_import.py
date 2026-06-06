@@ -30,19 +30,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("run_full_import")
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CHECKPOINT = os.path.join(_REPO_ROOT, ".full_import_checkpoint")
+_CHECKPOINT_BASE = os.path.join(_REPO_ROOT, ".full_import_checkpoint")
 
 
-def _read_checkpoint() -> int:
+def _checkpoint_path(shards: int, shard: int) -> str:
+    return _CHECKPOINT_BASE if shards <= 1 else f"{_CHECKPOINT_BASE}.{shard}"
+
+
+def _read_checkpoint(path: str) -> int:
     try:
-        with open(CHECKPOINT) as f:
+        with open(path) as f:
             return int(f.read().strip())
     except (FileNotFoundError, ValueError):
         return 0
 
 
-def _write_checkpoint(rg_id: int) -> None:
-    with open(CHECKPOINT, "w") as f:
+def _write_checkpoint(path: str, rg_id: int) -> None:
+    with open(path, "w") as f:
         f.write(str(rg_id))
 
 
@@ -81,10 +85,13 @@ async def preflight(concurrency: int, batch: int) -> None:
              rate, eta_h, concurrency)
 
 
-async def main(concurrency: int, batch: int, start_after: int | None, end_at: int | None) -> None:
-    after = start_after if start_after is not None else _read_checkpoint()
+async def main(concurrency: int, batch: int, start_after: int | None, end_at: int | None,
+               shards: int, shard: int) -> None:
+    checkpoint = _checkpoint_path(shards, shard)
+    after = start_after if start_after is not None else _read_checkpoint(checkpoint)
+    tag = f"[shard {shard}/{shards}] " if shards > 1 else ""
     if after:
-        log.info("Starting after release_group id %d", after)
+        log.info("%sStarting after release_group id %d", tag, after)
 
     page = concurrency * batch  # each page is run as `concurrency` parallel chunks
     totals = {"artists": 0, "projects": 0, "songs": 0, "failed": 0}
@@ -94,7 +101,7 @@ async def main(concurrency: int, batch: int, start_after: int | None, end_at: in
 
     while True:
         async with factory() as mdb:
-            rows = await mq.fetch_rg_id_page(mdb, after, page)
+            rows = await mq.fetch_rg_id_page(mdb, after, page, shards, shard)
         if not rows:
             break
 
@@ -106,17 +113,17 @@ async def main(concurrency: int, batch: int, start_after: int | None, end_at: in
 
         after = rows[-1]["id"]
         done += len(rows)
-        _write_checkpoint(after)
+        _write_checkpoint(checkpoint, after)
         elapsed = time.time() - t0
         log.info(
-            "rg_id<=%d  +%d (run total %d)  totals=%s  ~%.1f rg/s",
-            after, len(rows), done, totals, done / max(elapsed, 1),
+            "%srg_id<=%d  +%d (run total %d)  totals=%s  ~%.1f rg/s",
+            tag, after, len(rows), done, totals, done / max(elapsed, 1),
         )
         if end_at and after >= end_at:
             break
 
-    log.info("DONE: %d release groups this run, totals=%s, %.1f min",
-             done, totals, (time.time() - t0) / 60)
+    log.info("%sDONE: %d release groups this run, totals=%s, %.1f min",
+             tag, done, totals, (time.time() - t0) / 60)
 
 
 if __name__ == "__main__":
@@ -125,9 +132,11 @@ if __name__ == "__main__":
     ap.add_argument("--batch", type=int, default=100, help="release groups per chunk")
     ap.add_argument("--start-after", type=int, default=None, help="resume after this rg id (default: checkpoint file)")
     ap.add_argument("--end-at", type=int, default=None, help="stop once past this rg id (for partitioning)")
+    ap.add_argument("--shards", type=int, default=1, help="total parallel processes")
+    ap.add_argument("--shard", type=int, default=0, help="this process's index, 0..shards-1")
     ap.add_argument("--check", action="store_true", help="connectivity + size + time estimate, then exit")
     a = ap.parse_args()
     if a.check:
         asyncio.run(preflight(a.concurrency, a.batch))
     else:
-        asyncio.run(main(a.concurrency, a.batch, a.start_after, a.end_at))
+        asyncio.run(main(a.concurrency, a.batch, a.start_after, a.end_at, a.shards, a.shard))

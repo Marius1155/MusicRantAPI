@@ -77,21 +77,30 @@ async def count_release_groups(session: AsyncSession) -> int:
     return rows[0]["n"]
 
 
-async def fetch_rg_id_page(session: AsyncSession, after: int, limit: int) -> list[dict]:
-    """One keyset page of allowed-type release groups: [{id, gid}], ordered by id."""
+async def fetch_rg_id_page(
+    session: AsyncSession, after: int, limit: int, shards: int = 1, shard: int = 0
+) -> list[dict]:
+    """One keyset page of allowed-type release groups: [{id, gid}], ordered by id.
+
+    With shards > 1, returns only rows where id % shards == shard, so independent
+    processes can split the work with no overlap.
+    """
+    shard_clause = " AND rg.id % :shards = :shard" if shards > 1 else ""
+    params: dict = {"type_ids": _ALLOWED_TYPE_IDS, "after": after, "lim": limit}
+    if shards > 1:
+        params["shards"] = shards
+        params["shard"] = shard
     return await _rows(
         session,
-        """
+        f"""
         SELECT rg.id, rg.gid::text AS gid
         FROM release_group rg
-        WHERE rg.type IN :type_ids AND rg.id > :after
+        WHERE rg.type IN :type_ids AND rg.id > :after{shard_clause}
         ORDER BY rg.id
         LIMIT :lim
         """,
         expanding=["type_ids"],
-        type_ids=_ALLOWED_TYPE_IDS,
-        after=after,
-        lim=limit,
+        **params,
     )
 
 
