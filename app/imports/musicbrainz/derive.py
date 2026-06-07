@@ -225,13 +225,16 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
         rec_links = _group(await mq.fetch_recording_url_links(mdb, recording_ids), "entity_id")
         art_links = _group(await mq.fetch_artist_url_links(mdb, artist_ids), "entity_id")
 
-    # Write into the app DB (single transaction)
+    # Write into the app DB. Three short transactions (artists, then songs, then
+    # projects) instead of one big one, so each releases its exclusive row locks
+    # quickly - holding artist locks for a whole batch is what serialized workers.
+    genre_cache: dict[str, int] = {}
+    artist_int_to_db: dict[int, int] = {}
+    rec_to_db: dict[int, int] = {}
+
+    # Artists
     async with async_session_factory() as session:
         async with session.begin():
-            genre_cache: dict[str, int] = {}
-
-            # Artists
-            artist_int_to_db: dict[int, int] = {}
             for aid, row in artist_detail.items():
                 parsed = ParsedArtist(
                     mbid=row["gid"], int_id=aid, name=row["name"],
@@ -250,7 +253,9 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 if tags:
                     await upsert_entity_genres(session, "artist", db_id, tags, genre_cache)
 
-            # Songs
+    # Songs
+    async with async_session_factory() as session:
+        async with session.begin():
             batch_isrcs = [i for i in canonical_isrc.values() if i]
             existing_isrc_map: dict[str, int] = {}
             if batch_isrcs:
@@ -259,7 +264,6 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 )
                 existing_isrc_map = {isrc: sid for isrc, sid in res}
 
-            rec_to_db: dict[int, int] = {}
             batch_isrc_to_db: dict[str, int] = {}  # ISRCs already inserted in THIS batch
             for rec_id in recording_ids:
                 d = recording_detail[rec_id]
@@ -293,7 +297,9 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 if tags:
                     await upsert_entity_genres(session, "song", db_id, tags, genre_cache)
 
-            # Projects
+    # Projects
+    async with async_session_factory() as session:
+        async with session.begin():
             for rg_id, rel in chosen.items():
                 rg = rg_by_id[rg_id]
                 project_type = PRIMARY_TYPE_TO_PROJECT_TYPE.get(rg["primary_type"])
