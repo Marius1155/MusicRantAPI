@@ -1,7 +1,8 @@
-"""Apple Music catalog lookups (song by ISRC, album by UPC) with a cached ES256 token."""
+"""Apple Music catalog lookups (song by ISRC, album by UPC, artist image) with a cached ES256 token."""
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 import httpx
@@ -113,3 +114,97 @@ def _first(data: dict | None) -> dict | None:
         return None
     items = data.get("data") or []
     return items[0] if items else None
+
+
+# Artist images
+
+# Matches the numeric id at the tail of a music.apple.com / itunes.apple.com *artist* URL
+# (with or without a name slug, and the iTunes "id" prefix). Only artist URLs match, so we
+# never mistake an album/song link for an artist.
+_APPLE_ARTIST_RE = re.compile(r"(?:music|itunes)\.apple\.com/[^/]+/artist/(?:[^/]+/)?(?:id)?(\d+)")
+
+
+def extract_apple_artist_id(url: str | None) -> str | None:
+    """Pull the Apple artist id out of a MusicBrainz-supplied Apple Music artist URL."""
+    if not url:
+        return None
+    m = _APPLE_ARTIST_RE.search(url)
+    return m.group(1) if m else None
+
+
+def _artwork_url(artwork: dict, size: int | None = None) -> str:
+    """Fill Apple's {w}x{h} artwork template at a square size, not upscaling past the source."""
+    template = artwork.get("url")
+    if not template:
+        return ""
+    size = size or settings.ARTIST_PHOTO_SIZE
+    w = min(size, artwork.get("width") or size)
+    h = min(size, artwork.get("height") or size)
+    return (
+        template.replace("{w}", str(w)).replace("{h}", str(h))
+        .replace("{c}", "cc").replace("{f}", "jpg")  # crop/format placeholders, if present
+    )
+
+
+def _artist_image_payload(artist: dict) -> dict:
+    attrs = artist.get("attributes", {})
+    return {
+        "id": artist.get("id", ""),
+        "name": attrs.get("name", ""),
+        "url": attrs.get("url", ""),
+        "artwork_url": _artwork_url(attrs.get("artwork") or {}),
+    }
+
+
+async def _get_artist_payload(
+    client: httpx.AsyncClient, storefront: str, apple_artist_id: str
+) -> dict | None:
+    artist = _first(await _get(client, f"/{storefront}/artists/{apple_artist_id}", {}))
+    return _artist_image_payload(artist) if artist else None
+
+
+async def lookup_artist_image_by_id(apple_artist_id: str) -> dict | None:
+    """Fetch an Apple artist by id across storefronts. Returns {id,name,url,artwork_url} or None
+    (artwork_url may be "" if the artist has no image)."""
+    if not apple_artist_id or not settings.APPLE_MUSIC_KEY_ID:
+        return None
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for storefront in _storefronts():
+            payload = await _get_artist_payload(client, storefront, apple_artist_id)
+            if payload:
+                return payload
+    return None
+
+
+def _primary_artist_id(song: dict) -> str | None:
+    """The first-credited (primary) artist's id from a song's artist relationship."""
+    refs = ((song.get("relationships") or {}).get("artists") or {}).get("data") or []
+    return refs[0].get("id") if refs else None
+
+
+async def lookup_artist_image_by_isrcs(isrcs: list[str]) -> dict | None:
+    """Resolve an artist (and image) from one of their songs by ISRC: find the song, read its
+    primary artist's id from the relationship, then fetch that artist for the artwork. (Apple
+    doesn't reliably inline the artist via include=artists, so we fetch it by id.)"""
+    if not isrcs or not settings.APPLE_MUSIC_KEY_ID:
+        return None
+    filter_value = ",".join(isrcs)
+    found = None
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for storefront in _storefronts():
+            data = await _get(
+                client,
+                f"/{storefront}/songs",
+                {"filter[isrc]": filter_value, "include": "artists", "limit": 1},
+            )
+            song = _first(data)
+            if not song:
+                continue
+            primary_id = _primary_artist_id(song)
+            if not primary_id:
+                continue
+            payload = await _get_artist_payload(client, storefront, primary_id)
+            if payload and payload.get("artwork_url"):
+                return payload
+            found = found or payload
+    return found

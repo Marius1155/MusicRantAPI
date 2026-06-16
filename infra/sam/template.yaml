@@ -1,0 +1,218 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  MusicRant serverless workloads: RDS Proxy + the enrichment Lambda (SQS-triggered,
+  replaces the Celery enrichment worker) + the cron Lambda (EventBridge Scheduler,
+  replaces the converted Celery Beat jobs). The FastAPI app and the import/normal/
+  high_priority Celery workers are unchanged and keep their direct DB connection.
+
+Parameters:
+  # --- networking (from your existing VPC; Lambdas need DB + Valkey, both in-VPC) ---
+  VpcSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets (with NAT egress) for the Lambdas and the proxy.
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: SG attached to the Lambdas (must be allowed into RDS Proxy + Valkey).
+  DBProxySecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: SG for the RDS Proxy (inbound 5432 from the Lambda SG; allowed into RDS).
+
+  # --- database ---
+  RdsDbInstanceIdentifier:
+    Type: String
+    Description: Identifier of the existing app-DB RDS Postgres instance to put behind the proxy.
+  DBSecretArn:
+    Type: String
+    Description: Secrets Manager ARN holding the app DB {username,password} the proxy authenticates with.
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    Description: >
+      asyncpg URL pointing at the RDS PROXY endpoint (see stack output DBProxyEndpoint),
+      e.g. postgresql+asyncpg://USER:PASS@<proxy-endpoint>:5432/musicrant
+  MirrorDatabaseUrl:
+    Type: String
+    NoEcho: true
+    Default: "postgresql+asyncpg://unused:unused@localhost:5432/unused"
+    Description: Placeholder; these Lambdas never touch the MB mirror, but config.py requires it.
+
+  # --- queues ---
+  EnrichmentQueueArn:
+    Type: String
+    Description: ARN of the existing enrichment SQS queue.
+  EnrichmentQueueUrl:
+    Type: String
+    Description: URL of the existing enrichment SQS queue.
+  HighPriorityQueueArn:
+    Type: String
+    Description: ARN of the high_priority queue (cron Lambda sends push jobs to it via Celery).
+  HighPriorityQueueUrl:
+    Type: String
+    Description: URL of the high_priority queue.
+
+  # --- tuning ---
+  EnrichmentReservedConcurrency:
+    Type: Number
+    Default: 5
+    Description: Caps concurrent enrichment invocations = the Apple QPS ceiling (with the Valkey bucket).
+
+Globals:
+  Function:
+    Timeout: 120
+    MemorySize: 512
+    Runtime: python3.12  # informational; image functions ignore this
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # RDS Proxy: connection pooler in front of the app DB. The Lambdas connect here
+  # instead of straight to Postgres so a burst of invocations can't exhaust DB
+  # connections (the "connection storm"). The app itself stays direct.
+  # ---------------------------------------------------------------------------
+  DBProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: rds.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [secretsmanager:GetSecretValue]
+                Resource: !Ref DBSecretArn
+
+  AppDbProxy:
+    Type: AWS::RDS::DBProxy
+    Properties:
+      DBProxyName: musicrant-app-proxy
+      EngineFamily: POSTGRESQL
+      RoleArn: !GetAtt DBProxyRole.Arn
+      RequireTLS: true
+      IdleClientTimeout: 1800
+      Auth:
+        - AuthScheme: SECRETS
+          SecretArn: !Ref DBSecretArn
+          IAMAuth: DISABLED
+      VpcSubnetIds: !Ref VpcSubnetIds
+      VpcSecurityGroupIds:
+        - !Ref DBProxySecurityGroupId
+
+  AppDbProxyTargetGroup:
+    Type: AWS::RDS::DBProxyTargetGroup
+    Properties:
+      DBProxyName: !Ref AppDbProxy
+      TargetGroupName: default
+      DBInstanceIdentifiers:
+        - !Ref RdsDbInstanceIdentifier
+      ConnectionPoolConfigurationInfo:
+        MaxConnectionsPercent: 75
+        MaxIdleConnectionsPercent: 50
+        ConnectionBorrowTimeout: 120
+
+  # ---------------------------------------------------------------------------
+  # Enrichment Lambda: consumes the enrichment SQS queue (Apple lookups, cover +
+  # artist-photo uploads). Reserved concurrency + the Valkey token bucket bound Apple.
+  # ---------------------------------------------------------------------------
+  EnrichmentFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: ../..
+      DockerTag: musicrant-workers
+    Properties:
+      PackageType: Image
+      ImageConfig:
+        Command: ["enrichment_handler.handler"]
+      ReservedConcurrentExecutions: !Ref EnrichmentReservedConcurrency
+      VpcConfig:
+        SubnetIds: !Ref VpcSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DATABASE_URL: !Ref DatabaseUrl
+          MIRROR_DATABASE_URL: !Ref MirrorDatabaseUrl
+          SQS_ENRICHMENT_URL: !Ref EnrichmentQueueUrl
+          # NOTE: add the rest of your app config here (same vars your ECS task injects):
+          # SECRET_KEY, REDIS_URL, CLOUDINARY_*, APPLE_MUSIC_*, etc. The Valkey + Cloudinary
+          # + Apple settings are required for these tasks to actually do work.
+      Events:
+        EnrichmentQueue:
+          Type: SQS
+          Properties:
+            Queue: !Ref EnrichmentQueueArn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ---------------------------------------------------------------------------
+  # Cron Lambda: the housekeeping jobs that left Celery Beat. EventBridge Scheduler
+  # fires each on its own cadence, passing {"job": "..."} as constant input.
+  # ---------------------------------------------------------------------------
+  CronFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: ../..
+      DockerTag: musicrant-workers
+    Properties:
+      PackageType: Image
+      ImageConfig:
+        Command: ["cron_handler.handler"]
+      Timeout: 300
+      VpcConfig:
+        SubnetIds: !Ref VpcSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !Select [4, !Split [":", !Ref HighPriorityQueueArn]]
+      Environment:
+        Variables:
+          DATABASE_URL: !Ref DatabaseUrl
+          MIRROR_DATABASE_URL: !Ref MirrorDatabaseUrl
+          SQS_HIGH_PRIORITY_URL: !Ref HighPriorityQueueUrl
+          # NOTE: also needs REDIS_URL (mark_once, global-hot), RESEND/email + FCM creds
+          # (trial reminders, comp pushes), CLOUDINARY_* (account purge deletes assets).
+      Events:
+        PurgeDeletedAccounts:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(30 3 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "purge_deleted_accounts"}'
+        ExpireCompedSubscriptions:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(45 3 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "expire_comped_subscriptions"}'
+        RefreshArtistSimilarity:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 4 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "refresh_artist_similarity"}'
+        NotifyExpiringTrials:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 16 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "notify_expiring_trials"}'
+        RefreshGlobalHotPosts:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(15 minutes)
+            Input: '{"job": "refresh_global_hot_posts"}'
+
+Outputs:
+  DBProxyEndpoint:
+    Description: Point DatabaseUrl at this host (then redeploy so the Lambdas use the proxy).
+    Value: !GetAtt AppDbProxy.Endpoint
+  EnrichmentFunctionName:
+    Value: !Ref EnrichmentFunction
+  CronFunctionName:
+    Value: !Ref CronFunction

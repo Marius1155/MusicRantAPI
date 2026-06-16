@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, ForeignKey, Integer, String, Table, Text, func
+from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -15,15 +15,59 @@ user_follows = Table(
 )
 
 
+class UserBlock(Base):
+    """blocker hides/severs from blocked: mutual invisibility, no interaction, follows removed."""
+
+    __tablename__ = "user_blocks"
+    __table_args__ = (UniqueConstraint("blocker_id", "blocked_id", name="uq_user_block"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    blocker_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    blocked_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class UserMute(Base):
+    """muter silently hides muted (feed + notifications); muted is unaffected/unaware."""
+
+    __tablename__ = "user_mutes"
+    __table_args__ = (UniqueConstraint("muter_id", "muted_id", name="uq_user_mute"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    muter_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    muted_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class SubscriptionTier(str, enum.Enum):
     FREE = "free"
-    BASIC = "basic"
-    PRO = "pro"
+    BASIC = "basic"  # LOUD
+    PRO = "pro"      # DEAFENING
+
+
+class SubscriptionStatus(str, enum.Enum):
+    NONE = "none"          # free user, no paid entitlement
+    TRIALING = "trialing"  # in the 7-day DEAFENING free trial
+    ACTIVE = "active"      # paying (full or founder rate; see is_founder)
+    COMPED = "comped"      # premium granted by an admin, no charge
+
+
+class UserRole(str, enum.Enum):
+    USER = "user"            # default
+    ADMIN = "admin"          # can moderate (e.g. approve/disapprove user covers)
+    SUPERUSER = "superuser"  # everything an admin can do, plus future elevated ops
 
 
 class SearchCategory(str, enum.Enum):
     MUSIC = "MUSIC"
     OUTFIT = "OUTFIT"
+
+
+class MentionPolicy(str, enum.Enum):
+    """Who may @-mention this user (a disallowed mention renders as plain text, no notify)."""
+    EVERYONE = "EVERYONE"
+    FOLLOWING = "FOLLOWING"  # only people the user follows
+    NOBODY = "NOBODY"
 
 
 class User(SearchableMixin, Base):
@@ -32,11 +76,33 @@ class User(SearchableMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
-    hashed_password: Mapped[str] = mapped_column(String(255))
+    display_name: Mapped[str | None] = mapped_column(String(50))
+    # nullable: social-only accounts have no password until they set one
+    hashed_password: Mapped[str | None] = mapped_column(String(255))
+    # stable per-provider subject IDs; the join key for returning social sign-ins
+    google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
+    apple_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    # admin moderation suspension (distinct from deletion); blocks auth, reversible
+    is_suspended: Mapped[bool] = mapped_column(Boolean, default=False)
+    # set on deletion request; a scheduled job purges PII after the grace window
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     subscription_tier: Mapped[SubscriptionTier] = mapped_column(
         SQLEnum(SubscriptionTier, name="subscriptiontier"), default=SubscriptionTier.FREE
+    )
+    # how the current entitlement is sourced (orthogonal to tier); RevenueCat-driven via webhooks
+    subscription_status: Mapped[SubscriptionStatus] = mapped_column(
+        SQLEnum(SubscriptionStatus, name="subscriptionstatus"), default=SubscriptionStatus.NONE
+    )
+    # durable grandfathered-cheaper-rate flag; survives lapsed payment / resubscribe
+    is_founder: Mapped[bool] = mapped_column(Boolean, default=False)
+    # end of the current paid period / trial / time-boxed comp; null = free or indefinite comp
+    subscription_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # admin who granted a comped subscription (audit); null otherwise
+    comped_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    role: Mapped[UserRole] = mapped_column(
+        SQLEnum(UserRole, name="userrole"), default=UserRole.USER, index=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -51,13 +117,61 @@ class User(SearchableMixin, Base):
     followers_count: Mapped[int] = mapped_column(Integer, default=0)
     following_count: Mapped[int] = mapped_column(Integer, default=0)
 
-    # Color customization
-    custom_primary_color: Mapped[str] = mapped_column(String(7), default="")
-    custom_secondary_color: Mapped[str] = mapped_column(String(7), default="")
-    profile_picture_primary_color: Mapped[str] = mapped_column(String(7), default="")
-    profile_picture_secondary_color: Mapped[str] = mapped_column(String(7), default="")
-    banner_picture_primary_color: Mapped[str] = mapped_column(String(7), default="")
-    banner_picture_secondary_color: Mapped[str] = mapped_column(String(7), default="")
+    # DEAFENING custom palette: a full 12-field set (4 backgrounds + text/star companions,
+    # same shape as utils.colors.COLOR_FIELDS) the user edits themselves. Seeded from the
+    # profile picture, then overridable. Effective theme = these if PRO + set, else the
+    # profile_picture_* app palette.
+    custom_primary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    custom_primary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    custom_primary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    custom_primary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    custom_primary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    custom_primary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    custom_secondary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+
+    # The auto-derived text/star companions for the 4 custom backgrounds, kept even when the
+    # user overrides the custom_*_text/_star above, so we can recommend them as the best option.
+    recommended_primary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    recommended_primary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    recommended_primary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    recommended_primary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+    recommended_secondary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    recommended_secondary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    recommended_secondary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    recommended_secondary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+
+    # colors from the profile picture, same 12-field treatment as album covers
+    profile_picture_primary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_primary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_primary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_primary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_primary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_primary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    profile_picture_secondary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+
+    # Same 12-field treatment, extracted from the banner picture.
+    banner_picture_primary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_primary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_primary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_primary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_primary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_primary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    banner_picture_secondary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
 
     # Denormalized total review counts
     reviews_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -146,6 +260,30 @@ class User(SearchableMixin, Base):
     event_reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class Device(Base):
+    """One row per active session (a logged-in device).
+
+    Identity and FCM token live here; refresh-token validity stays in Valkey by
+    jti. device_id is the client's stable install ID, falling back to the jti.
+    """
+    __tablename__ = "devices"
+    __table_args__ = (UniqueConstraint("user_id", "device_id", name="uq_devices_user_device"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    device_id: Mapped[str] = mapped_column(String(255))
+    refresh_jti: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    platform: Mapped[str] = mapped_column(String(20), default="")     # ios / android / web
+    device_name: Mapped[str | None] = mapped_column(String(100))
+    fcm_token: Mapped[str | None] = mapped_column(String(255))        # push notifications
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class SearchHistory(Base):
     __tablename__ = "search_history"
 
@@ -156,3 +294,48 @@ class SearchHistory(Base):
         SQLEnum(SearchCategory, name="searchcategory"), index=True
     )
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PinnedReview(Base):
+    """A post/review a user pinned to their profile. Ordered by `position` (ascending);
+    capped per user in the endpoint."""
+
+    __tablename__ = "pinned_reviews"
+    __table_args__ = (
+        UniqueConstraint("user_id", "review_id", name="uq_pinned_review"),
+        Index("ix_pinned_reviews_user_position", "user_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    review_id: Mapped[int] = mapped_column(ForeignKey("reviews.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class UserSettings(Base):
+    """Per-user preferences (1:1 with User). Row is created lazily with defaults on first
+    read/write. Notification toggles gate both the in-app feed and push."""
+
+    __tablename__ = "user_settings"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    # master push switch + per-type notification toggles (apply to in-app + push)
+    push_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_likes: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_replies: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_reposts: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_follows: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_mentions: Mapped[bool] = mapped_column(Boolean, default=True)
+    notif_messages: Mapped[bool] = mapped_column(Boolean, default=True)
+    # who may @-mention this user (separate from notif_mentions, which gates the ping)
+    mention_policy: Mapped[MentionPolicy] = mapped_column(
+        SQLEnum(MentionPolicy, name="mentionpolicy"), default=MentionPolicy.EVERYONE
+    )
+    # marketing/product emails (security emails are always sent, not gated here)
+    email_marketing: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

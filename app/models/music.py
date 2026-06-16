@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint
+from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,10 @@ class ProjectType(str, enum.Enum):
 
 class Song(SearchableMixin, Base):
     __tablename__ = "songs"
+    __table_args__ = (
+        # partial: only user-added songs set added_by_id, so deleting a user doesn't seq-scan
+        Index("ix_songs_added_by_id", "added_by_id", postgresql_where=text("added_by_id IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     apple_music_id: Mapped[str | None] = mapped_column(String(255), unique=True)
@@ -63,7 +67,10 @@ class Song(SearchableMixin, Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Streaming links
     spotify: Mapped[str | None] = mapped_column(String(500))
@@ -95,6 +102,9 @@ class SongArtist(Base):
 
 class Project(SearchableMixin, Base):
     __tablename__ = "projects"
+    __table_args__ = (
+        Index("ix_projects_added_by_id", "added_by_id", postgresql_where=text("added_by_id IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     apple_music_id: Mapped[str | None] = mapped_column(String(255), unique=True)
@@ -103,6 +113,10 @@ class Project(SearchableMixin, Base):
     title: Mapped[str] = mapped_column(String(500), index=True)
     length: Mapped[int] = mapped_column(Integer, default=0)
     number_of_songs: Mapped[int] = mapped_column(Integer)
+    # Declared tracklist length from MusicBrainz (sum of the chosen release's non-video
+    # medium track counts). Distinct from number_of_songs, which is what we actually
+    # imported - the gap is rendered as gray, unrateable placeholders. Null = unknown.
+    expected_track_count: Mapped[int | None] = mapped_column(Integer)
     release_date: Mapped[str] = mapped_column(String(10), index=True)  # ISO date string
     project_type: Mapped[ProjectType] = mapped_column(
         SQLEnum(ProjectType, name="projecttype"), index=True
@@ -127,7 +141,10 @@ class Project(SearchableMixin, Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Streaming links
     spotify: Mapped[str | None] = mapped_column(String(500))

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import Computed, Text
+from sqlalchemy import Computed, String, Text
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,3 +20,20 @@ class SearchableMixin:
     search_vector = mapped_column(
         TSVECTOR, Computed(TSVECTOR_EXPR, persisted=True), nullable=True
     )
+
+
+class AdaptiveColorsMixin:
+    """The 12 adaptive UI colors (matches Cover): 4 backgrounds, each with a text
+    and a star companion. Filled by app.utils.colors; same field names everywhere."""
+    primary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    primary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_light: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_dark: Mapped[str] = mapped_column(String(7), default="")
+    primary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    primary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    primary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    primary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_light_text: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_light_star: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_dark_text: Mapped[str] = mapped_column(String(7), default="")
+    secondary_color_dark_star: Mapped[str] = mapped_column(String(7), default="")

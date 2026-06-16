@@ -1,11 +1,34 @@
+import os
 from collections.abc import AsyncGenerator
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
-engine = create_async_engine(settings.DATABASE_URL, echo=settings.DEBUG)
+# In Lambda we connect through RDS Proxy, which transaction-pools connections.
+# Two adjustments are required for asyncpg behind a pooler:
+#  - NullPool: the proxy owns pooling; a SQLAlchemy pool in a frozen Lambda just
+#    holds dead sockets between invocations.
+#  - kill prepared statements: asyncpg prepares by default, which the proxy can't
+#    safely multiplex (it pins the session, defeating the proxy). Disable the cache
+#    and give each statement a unique name so multiplexed conns never collide.
+_IN_LAMBDA = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+
+if _IN_LAMBDA:
+    engine = create_async_engine(
+        settings.DATABASE_URL,
+        echo=settings.DEBUG,
+        poolclass=NullPool,
+        connect_args={
+            "prepared_statement_cache_size": 0,
+            "prepared_statement_name_func": lambda: f"__asyncpg_{uuid4()}__",
+        },
+    )
+else:
+    engine = create_async_engine(settings.DATABASE_URL, echo=settings.DEBUG)
 
 async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 

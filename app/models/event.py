@@ -1,10 +1,11 @@
 import enum
+from datetime import datetime
 
-from sqlalchemy import Enum as SQLEnum, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-from app.models.mixins import SearchableMixin
+from app.models.mixins import AdaptiveColorsMixin, SearchableMixin
 
 
 class EventType(str, enum.Enum):
@@ -17,7 +18,7 @@ class EventType(str, enum.Enum):
     OTHER = "OTHER"
 
 
-class EventSeries(SearchableMixin, Base):
+class EventSeries(SearchableMixin, AdaptiveColorsMixin, Base):
     __tablename__ = "event_series"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -28,17 +29,17 @@ class EventSeries(SearchableMixin, Base):
     description: Mapped[str] = mapped_column(Text, default="")
     picture: Mapped[str | None] = mapped_column(String(500))
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
+    # Series aren't reviewed directly; this is recomputed (Reddit-hot) from reviews on
+    # their events in the async roll-up (workers.rating_tasks). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")
     picture_is_confirmed: Mapped[bool] = mapped_column(default=False)
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
 
-    primary_color: Mapped[str] = mapped_column(String(7), default="")
-    secondary_color: Mapped[str] = mapped_column(String(7), default="")
 
-
-class Event(SearchableMixin, Base):
+class Event(SearchableMixin, AdaptiveColorsMixin, Base):
     __tablename__ = "events"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -66,12 +67,12 @@ class Event(SearchableMixin, Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
-
-    primary_color: Mapped[str] = mapped_column(String(7), default="")
-    secondary_color: Mapped[str] = mapped_column(String(7), default="")

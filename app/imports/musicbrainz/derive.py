@@ -121,14 +121,16 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
             if iso:
                 rg_first_iso[d["id"]] = iso
 
-        # Non-video media -> disc numbers.
+        # Non-video media -> disc numbers, plus each release's declared track count.
         medium_to_release: dict[int, int] = {}
         medium_disc: dict[int, int] = {}
+        expected_by_release: dict[int, int] = defaultdict(int)
         for m in await mq.fetch_media(mdb, release_ids):
             if m["format"] and m["format"] in VIDEO_MEDIUM_FORMAT_NAMES:
                 continue
             medium_to_release[m["id"]] = m["release"]
             medium_disc[m["id"]] = m["position"]
+            expected_by_release[m["release"]] += m["track_count"] or 0
 
         # Valid tracks per release, plus recording detail.
         valid_tracks_by_release: dict[int, list[dict]] = defaultdict(list)
@@ -333,6 +335,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     artist_credit_id=rg["artist_credit"],
                     record_label=label_by_release.get(rel_id),
                     barcode=(rel.get("barcode") or None),
+                    expected_track_count=(expected_by_release.get(rel_id) or None),
                     links=classify_music_links(_link_rows(
                         rel_links.get(rel_id, []) + rg_links.get(rg_id, [])
                     )),

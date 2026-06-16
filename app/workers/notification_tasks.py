@@ -1,0 +1,272 @@
+"""Push-notification fan-out via FCM (high-priority queue).
+
+Call enqueue_push(...) from anywhere; the worker looks up the user's device
+tokens, sends one multicast, and prunes any dead tokens.
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from app.core.config import settings
+from app.core.database import async_session_factory
+from app.core.redis import last_push_ts, mark_pushed, push_cap_ok
+from app.integrations.fcm import send_to_tokens
+from app.models.social import NotificationType, Review
+from app.models.user import User
+from app.services.devices import clear_fcm_tokens, get_user_fcm_tokens
+from app.services.notifications import (
+    get_or_create_settings, notif_type_enabled, record_notification, should_push,
+)
+from app.services.relationships import follows, is_blocked_either, is_muting
+from app.workers.celery_app import celery_app, run_async
+
+logger = logging.getLogger(__name__)
+
+
+@celery_app.task(bind=True, name="app.workers.notification_tasks.send_push", max_retries=3)
+def send_push(self, user_id: int, title: str, body: str, data: dict | None = None) -> None:
+    try:
+        run_async(_send_push(user_id, title, body, data))
+    except Exception as exc:  # transient FCM/DB error, retry a few times
+        raise self.retry(countdown=10, exc=exc)
+
+
+async def _send_push(user_id: int, title: str, body: str, data: dict | None) -> None:
+    async with async_session_factory() as session:
+        tokens = await get_user_fcm_tokens(session, user_id)
+    if not tokens:
+        return
+    dead = send_to_tokens(tokens, title, body, data)
+    if dead:
+        async with async_session_factory() as session:
+            await clear_fcm_tokens(session, dead)
+
+
+def enqueue_push(
+    user_id: int, title: str, body: str, data: dict | None = None
+) -> None:
+    """Fire-and-forget a push to all of a user's devices."""
+    send_push.apply_async(args=[user_id, title, body, data], queue="high_priority")
+
+
+# Like / reply notifications: coalesce in-app (always), throttle push (Redis).
+
+def enqueue_like_notification(actor_id: int, review_id: int) -> None:
+    notify_like.apply_async(args=[actor_id, review_id], queue="high_priority")
+
+
+def enqueue_reply_notification(reply_id: int) -> None:
+    notify_reply.apply_async(args=[reply_id], queue="high_priority")
+
+
+def enqueue_repost_notification(actor_id: int, original_id: int) -> None:
+    notify_repost.apply_async(args=[actor_id, original_id], queue="high_priority")
+
+
+def enqueue_follow_notification(actor_id: int, recipient_id: int) -> None:
+    notify_follow.apply_async(args=[actor_id, recipient_id], queue="high_priority")
+
+
+def enqueue_mention_notification(actor_id: int, review_id: int, recipient_id: int) -> None:
+    notify_mention.apply_async(args=[actor_id, review_id, recipient_id], queue="high_priority")
+
+
+async def _actor_name(session, actor_id: int) -> str:
+    user = await session.get(User, actor_id)
+    if user is None:
+        return "Someone"
+    return user.display_name or user.username
+
+
+_VERBS = {NotificationType.LIKE: "liked", NotificationType.REPLY: "replied to",
+          NotificationType.REPOST: "reposted", NotificationType.FOLLOW: "followed",
+          NotificationType.MENTION: "mentioned"}
+_TITLES = {NotificationType.LIKE: ("New like", "New likes"),
+           NotificationType.REPLY: ("New reply", "New replies"),
+           NotificationType.REPOST: ("New repost", "New reposts"),
+           NotificationType.FOLLOW: ("New follower", "New followers"),
+           NotificationType.MENTION: ("New mention", "New mentions")}
+
+
+async def _maybe_push(recipient_id, ntype, target_id, count, actor_name, target_kind,
+                      cooldown, bypass) -> None:
+    """Decide (Redis) whether to actually buzz the device, honoring the global per-minute cap.
+    target_id is None for targetless types (FOLLOW)."""
+    key = f"notifpush:{recipient_id}:{ntype.value}:{target_id or 0}"
+    if not bypass:
+        if not should_push(await last_push_ts(key), time.time(), count, cooldown):
+            return
+    if not await push_cap_ok(recipient_id, settings.NOTIF_GLOBAL_PUSH_CAP, settings.NOTIF_GLOBAL_PUSH_WINDOW_SEC):
+        return
+    await mark_pushed(key, settings.NOTIF_PUSH_STATE_TTL_SEC)
+
+    single = count <= 1
+    title = _TITLES[ntype][0 if single else 1]
+    if ntype == NotificationType.FOLLOW:
+        body = (f"{actor_name} followed you" if single
+                else f"{actor_name} and {count - 1} others followed you")
+    elif ntype == NotificationType.MENTION:
+        body = (f"{actor_name} mentioned you in a {target_kind}" if single
+                else f"{actor_name} and {count - 1} others mentioned you")
+    else:
+        verb = _VERBS[ntype]
+        body = (f"{actor_name} {verb} your {target_kind}" if single
+                else f"{actor_name} and {count - 1} others {verb} your {target_kind}")
+    enqueue_push(recipient_id, title, body,
+                 {"type": ntype.value.lower(), "target_review_id": target_id})
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_like")
+def notify_like(actor_id: int, review_id: int) -> None:
+    run_async(_notify_like(actor_id, review_id))
+
+
+async def _notify_like(actor_id: int, review_id: int) -> None:
+    async with async_session_factory() as session:
+        target = await session.get(Review, review_id)
+        if target is None or target.is_deleted:
+            return
+        recipient_id = target.user_id
+        if recipient_id == actor_id:
+            return
+        if await is_blocked_either(session, actor_id, recipient_id):
+            return
+        if await is_muting(session, recipient_id, actor_id):
+            return
+        prefs = await get_or_create_settings(session, recipient_id)
+        if not notif_type_enabled(prefs, NotificationType.LIKE):
+            return
+        row = await record_notification(session, recipient_id, NotificationType.LIKE, review_id, actor_id)
+        count = row.count
+        actor_name = await _actor_name(session, actor_id)
+        target_kind = ("review" if target.content_type
+                       else "repost" if target.repost_of_id else "post")
+        push_ok = prefs.push_enabled
+        await session.commit()
+    if push_ok:
+        await _maybe_push(recipient_id, NotificationType.LIKE, review_id, count, actor_name,
+                          target_kind, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_reply")
+def notify_reply(reply_id: int) -> None:
+    run_async(_notify_reply(reply_id))
+
+
+async def _notify_reply(reply_id: int) -> None:
+    async with async_session_factory() as session:
+        reply = await session.get(Review, reply_id)
+        if reply is None or reply.is_deleted or reply.parent_id is None:
+            return
+        parent = await session.get(Review, reply.parent_id)
+        if parent is None or parent.is_deleted:
+            return
+        recipient_id, actor_id = parent.user_id, reply.user_id
+        if recipient_id == actor_id:
+            return
+        if await is_blocked_either(session, actor_id, recipient_id):
+            return
+        if await is_muting(session, recipient_id, actor_id):
+            return
+        prefs = await get_or_create_settings(session, recipient_id)
+        if not notif_type_enabled(prefs, NotificationType.REPLY):
+            return
+        row = await record_notification(session, recipient_id, NotificationType.REPLY, parent.id, actor_id)
+        count = row.count
+        actor_name = await _actor_name(session, actor_id)
+        target_kind = "review" if parent.content_type else "post"
+        # replies from someone the recipient follows skip the per-target throttle
+        bypass = await follows(session, recipient_id, actor_id)
+        push_ok = prefs.push_enabled
+        await session.commit()
+    if push_ok:
+        await _maybe_push(recipient_id, NotificationType.REPLY, parent.id, count, actor_name,
+                          target_kind, settings.NOTIF_REPLY_PUSH_COOLDOWN_SEC, bypass=bypass)
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_follow")
+def notify_follow(actor_id: int, recipient_id: int) -> None:
+    run_async(_notify_follow(actor_id, recipient_id))
+
+
+async def _notify_follow(actor_id: int, recipient_id: int) -> None:
+    if recipient_id == actor_id:
+        return
+    async with async_session_factory() as session:
+        if await is_blocked_either(session, actor_id, recipient_id):
+            return
+        if await is_muting(session, recipient_id, actor_id):
+            return
+        prefs = await get_or_create_settings(session, recipient_id)
+        if not notif_type_enabled(prefs, NotificationType.FOLLOW):
+            return
+        row = await record_notification(session, recipient_id, NotificationType.FOLLOW, None, actor_id)
+        count = row.count
+        actor_name = await _actor_name(session, actor_id)
+        push_ok = prefs.push_enabled
+        await session.commit()
+    if push_ok:
+        await _maybe_push(recipient_id, NotificationType.FOLLOW, None, count, actor_name,
+                          None, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_repost")
+def notify_repost(actor_id: int, original_id: int) -> None:
+    run_async(_notify_repost(actor_id, original_id))
+
+
+async def _notify_repost(actor_id: int, original_id: int) -> None:
+    async with async_session_factory() as session:
+        original = await session.get(Review, original_id)
+        if original is None or original.is_deleted:
+            return
+        recipient_id = original.user_id
+        if recipient_id == actor_id:
+            return
+        if await is_blocked_either(session, actor_id, recipient_id):
+            return
+        if await is_muting(session, recipient_id, actor_id):
+            return
+        prefs = await get_or_create_settings(session, recipient_id)
+        if not notif_type_enabled(prefs, NotificationType.REPOST):
+            return
+        row = await record_notification(session, recipient_id, NotificationType.REPOST, original_id, actor_id)
+        count = row.count
+        actor_name = await _actor_name(session, actor_id)
+        target_kind = "review" if original.content_type else "post"
+        push_ok = prefs.push_enabled
+        await session.commit()
+    if push_ok:
+        await _maybe_push(recipient_id, NotificationType.REPOST, original_id, count, actor_name,
+                          target_kind, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_mention")
+def notify_mention(actor_id: int, review_id: int, recipient_id: int) -> None:
+    run_async(_notify_mention(actor_id, review_id, recipient_id))
+
+
+async def _notify_mention(actor_id: int, review_id: int, recipient_id: int) -> None:
+    if recipient_id == actor_id:
+        return
+    async with async_session_factory() as session:
+        target = await session.get(Review, review_id)
+        if target is None or target.is_deleted:
+            return
+        if await is_blocked_either(session, actor_id, recipient_id):
+            return
+        if await is_muting(session, recipient_id, actor_id):
+            return
+        prefs = await get_or_create_settings(session, recipient_id)
+        if not notif_type_enabled(prefs, NotificationType.MENTION):
+            return
+        row = await record_notification(session, recipient_id, NotificationType.MENTION, review_id, actor_id)
+        count = row.count
+        actor_name = await _actor_name(session, actor_id)
+        target_kind = "review" if target.content_type else "post"
+        push_ok = prefs.push_enabled
+        await session.commit()
+    if push_ok:
+        await _maybe_push(recipient_id, NotificationType.MENTION, review_id, count, actor_name,
+                          target_kind, settings.NOTIF_REPLY_PUSH_COOLDOWN_SEC, bypass=False)

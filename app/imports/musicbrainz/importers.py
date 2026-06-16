@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.genre import ArtistGenresOrdered, MusicGenre, ProjectGenresOrdered, SongGenresOrdered
-from app.models.media import Cover
+from app.models.media import Cover, CoverStatus
 from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist
 from app.models.artist import Artist
@@ -68,6 +68,7 @@ class ParsedProject:
     artist_credit_id: int
     record_label: str | None
     barcode: str | None = None              # UPC/EAN from chosen release (Apple album lookups)
+    expected_track_count: int | None = None  # declared tracklist length (None = unknown)
     links: dict[str, str] = field(default_factory=dict)  # streaming columns
     tracks: list[ParsedTrack] = field(default_factory=list)
     search_text: str = ""       # title + artist names, for Postgres FTS
@@ -281,6 +282,9 @@ async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
     if parsed.barcode:
         values["barcode"] = parsed.barcode
         set_["barcode"] = parsed.barcode
+    if parsed.expected_track_count is not None:  # don't blank a known value when unknown
+        values["expected_track_count"] = parsed.expected_track_count
+        set_["expected_track_count"] = parsed.expected_track_count
     for col, url in parsed.links.items():
         if url:
             values[col] = url
@@ -312,7 +316,7 @@ async def upsert_cover(
             object_id=project_id,
             image=cloudinary_url,
             position=1,
-            is_confirmed=True,
+            status=CoverStatus.APPROVED,
             **colors,
         )
         .on_conflict_do_update(

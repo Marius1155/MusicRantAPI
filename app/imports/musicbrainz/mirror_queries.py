@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.imports.musicbrainz.constants import ALLOWED_PRIMARY_TYPE_IDS, MB_STATUS_OFFICIAL
+from app.imports.musicbrainz.constants import (
+    ALLOWED_PRIMARY_TYPE_IDS,
+    MB_STATUS_OFFICIAL,
+    VIDEO_MEDIUM_FORMAT_NAMES,
+)
 
 _ALLOWED_TYPE_IDS = sorted(ALLOWED_PRIMARY_TYPE_IDS)
+_VIDEO_FORMATS = sorted(VIDEO_MEDIUM_FORMAT_NAMES)
 
 
 async def _rows(
@@ -174,13 +180,13 @@ async def fetch_release_dates(session: AsyncSession, release_ids: list[int]) -> 
 
 
 async def fetch_media(session: AsyncSession, release_ids: list[int]) -> list[dict]:
-    """id, release, position, format (name) - caller drops video formats."""
+    """id, release, position, track_count, format (name) - caller drops video formats."""
     if not release_ids:
         return []
     return await _rows(
         session,
         """
-        SELECT m.id, m.release, m.position, mf.name AS format
+        SELECT m.id, m.release, m.position, m.track_count, mf.name AS format
         FROM medium m
         LEFT JOIN medium_format mf ON mf.id = m.format
         WHERE m.release IN :release_ids
@@ -188,6 +194,30 @@ async def fetch_media(session: AsyncSession, release_ids: list[int]) -> list[dic
         expanding=["release_ids"],
         release_ids=release_ids,
     )
+
+
+async def fetch_release_expected_tracks(
+    session: AsyncSession, release_gids: list[str]
+) -> dict[str, int]:
+    """release gid -> declared tracklist length (sum of track_count over non-video media)."""
+    if not release_gids:
+        return {}
+    rows = await _rows(
+        session,
+        """
+        SELECT r.gid::text AS gid, COALESCE(SUM(m.track_count), 0) AS expected
+        FROM release r
+        JOIN medium m ON m.release = r.id
+        LEFT JOIN medium_format mf ON mf.id = m.format
+        WHERE r.gid::text IN :gids
+          AND (mf.name IS NULL OR mf.name NOT IN :video_formats)
+        GROUP BY r.gid
+        """,
+        expanding=["gids", "video_formats"],
+        gids=release_gids,
+        video_formats=_VIDEO_FORMATS,
+    )
+    return {r["gid"]: int(r["expected"]) for r in rows}
 
 
 async def fetch_tracks(session: AsyncSession, medium_ids: list[int]) -> list[dict]:
@@ -381,3 +411,143 @@ async def fetch_release_group_url_links(session: AsyncSession, rg_ids: list[int]
 
 async def fetch_artist_url_links(session: AsyncSession, artist_ids: list[int]) -> list[dict]:
     return await _fetch_url_links(session, "l_artist_url", artist_ids)
+
+
+# Incremental change detection (dump-based sync)
+#
+# Map every kept table that carries last_updated back to the release group / artist whose
+# derived data depends on it, so a refresh re-derives only what changed since `since`.
+# (Tables without last_updated - isrc, release_country, release_group_meta, artist_credit* -
+# are caught via the release/recording rows that reference them.)
+
+async def fetch_changed_release_group_mbids(session: AsyncSession, since: datetime) -> set[str]:
+    """Release group gids whose derived data may have changed since `since`."""
+    rows = await _rows(
+        session,
+        """
+        SELECT DISTINCT gid FROM (
+            SELECT rg.gid::text AS gid
+            FROM release_group rg WHERE rg.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM release r JOIN release_group rg ON rg.id = r.release_group
+            WHERE r.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM recording rec
+            JOIN track t   ON t.recording = rec.id
+            JOIN medium m  ON m.id = t.medium
+            JOIN release r ON r.id = m.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE rec.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM track t
+            JOIN medium m  ON m.id = t.medium
+            JOIN release r ON r.id = m.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE t.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM medium m
+            JOIN release r ON r.id = m.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE m.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM release_group_tag rgt JOIN release_group rg ON rg.id = rgt.release_group
+            WHERE rgt.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM recording_tag rt
+            JOIN track t   ON t.recording = rt.recording
+            JOIN medium m  ON m.id = t.medium
+            JOIN release r ON r.id = m.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE rt.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM release_label rl
+            JOIN release r ON r.id = rl.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE rl.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM label l
+            JOIN release_label rl ON rl.label = l.id
+            JOIN release r ON r.id = rl.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE l.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM l_release_url lu
+            JOIN release r ON r.id = lu.entity0
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE lu.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM l_release_group_url lu
+            JOIN release_group rg ON rg.id = lu.entity0
+            WHERE lu.last_updated > :since
+
+            UNION
+            SELECT rg.gid::text
+            FROM l_recording_url lu
+            JOIN recording rec ON rec.id = lu.entity0
+            JOIN track t   ON t.recording = rec.id
+            JOIN medium m  ON m.id = t.medium
+            JOIN release r ON r.id = m.release
+            JOIN release_group rg ON rg.id = r.release_group
+            WHERE lu.last_updated > :since
+        ) s
+        """,
+        since=since,
+    )
+    return {r["gid"] for r in rows}
+
+
+async def fetch_changed_artist_mbids(session: AsyncSession, since: datetime) -> set[str]:
+    """Artist gids whose own attributes/tags/links changed since `since`."""
+    rows = await _rows(
+        session,
+        """
+        SELECT DISTINCT gid FROM (
+            SELECT a.gid::text AS gid FROM artist a WHERE a.last_updated > :since
+            UNION
+            SELECT a.gid::text FROM artist_tag at JOIN artist a ON a.id = at.artist
+            WHERE at.last_updated > :since
+            UNION
+            SELECT a.gid::text FROM l_artist_url lu JOIN artist a ON a.id = lu.entity0
+            WHERE lu.last_updated > :since
+        ) s
+        """,
+        since=since,
+    )
+    return {r["gid"] for r in rows}
+
+
+async def fetch_max_last_updated(session: AsyncSession) -> datetime | None:
+    """Newest last_updated across the core tables - the dump's effective freshness (= new high-water-mark)."""
+    rows = await _rows(
+        session,
+        """
+        SELECT max(m) AS t FROM (
+            SELECT max(last_updated) AS m FROM release_group
+            UNION ALL SELECT max(last_updated) FROM release
+            UNION ALL SELECT max(last_updated) FROM recording
+            UNION ALL SELECT max(last_updated) FROM track
+            UNION ALL SELECT max(last_updated) FROM artist
+        ) s
+        """,
+    )
+    return rows[0]["t"] if rows else None

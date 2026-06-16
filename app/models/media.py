@@ -1,8 +1,17 @@
-from sqlalchemy import Column, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint
+import enum
+from datetime import datetime
+
+from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-from app.models.mixins import SearchableMixin
+from app.models.mixins import AdaptiveColorsMixin, SearchableMixin
+
+
+class CoverStatus(str, enum.Enum):
+    PENDING = "pending"          # user-uploaded, awaiting admin review
+    APPROVED = "approved"        # imported from MusicBrainz, or admin-approved
+    DISAPPROVED = "disapproved"  # admin-rejected; asset deleted from Cloudinary, row kept
 
 music_video_songs = Table(
     "music_video_songs",
@@ -26,13 +35,12 @@ performance_video_songs = Table(
 )
 
 
-class MusicVideo(SearchableMixin, Base):
+class MusicVideo(SearchableMixin, AdaptiveColorsMixin, Base):
     __tablename__ = "music_videos"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     youtube_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     title: Mapped[str] = mapped_column(String(500), index=True)
-    channel_name: Mapped[str] = mapped_column(String(500), index=True)
     number_of_songs: Mapped[int] = mapped_column(Integer)
     release_date: Mapped[str] = mapped_column(String(10), index=True)  # ISO date string
     length: Mapped[int] = mapped_column(Integer)
@@ -52,25 +60,24 @@ class MusicVideo(SearchableMixin, Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
 
-    primary_color: Mapped[str] = mapped_column(String(7), default="")
-    secondary_color: Mapped[str] = mapped_column(String(7), default="")
 
-
-class PerformanceVideo(SearchableMixin, Base):
+class PerformanceVideo(SearchableMixin, AdaptiveColorsMixin, Base):
     __tablename__ = "performance_videos"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     youtube_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     title: Mapped[str] = mapped_column(String(500), index=True)
     event_id: Mapped[int | None] = mapped_column(ForeignKey("events.id", ondelete="SET NULL"))
-    channel_name: Mapped[str] = mapped_column(String(500), index=True)
     number_of_songs: Mapped[int] = mapped_column(Integer)
     release_date: Mapped[str] = mapped_column(String(10), index=True)  # ISO date string
     length: Mapped[int] = mapped_column(Integer)
@@ -90,15 +97,15 @@ class PerformanceVideo(SearchableMixin, Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
-
-    primary_color: Mapped[str] = mapped_column(String(7), default="")
-    secondary_color: Mapped[str] = mapped_column(String(7), default="")
 
 
 class Cover(Base):
@@ -111,13 +118,19 @@ class Cover(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     image: Mapped[str] = mapped_column(String(500), unique=True)
+    # Cloudinary public id, set on user uploads so a disapproval can delete the asset.
+    # Null for MusicBrainz-imported covers (uploaded via a different path).
+    public_id: Mapped[str | None] = mapped_column(String(255))
 
     # Polymorphic target - content_type is the table name ("projects" or "songs")
     content_type: Mapped[str] = mapped_column(String(50))
     object_id: Mapped[int] = mapped_column(Integer)
 
+    # Position 1 is reserved for the imported primary cover; user uploads start at 2.
     position: Mapped[int] = mapped_column(Integer, default=1)
-    is_confirmed: Mapped[bool] = mapped_column(default=False, index=True)
+    status: Mapped[CoverStatus] = mapped_column(
+        SQLEnum(CoverStatus, name="coverstatus"), default=CoverStatus.PENDING, index=True
+    )
 
     # Denormalized review distribution
     reviews_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -132,7 +145,10 @@ class Cover(Base):
     reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
     star_average: Mapped[float] = mapped_column(Float, default=0.0)
-    popularity_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Reddit-hot: log10(reviews_count) + a "last reviewed" time term, recomputed in-tx on
+    # every review post/delete (services.ratings). See app.services.popularity.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")

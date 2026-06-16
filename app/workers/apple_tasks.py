@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core.sqs import send_enrichment
 from app.core.throttle import acquire
 from app.integrations.apple_music import (
     AppleRateLimited,
@@ -41,14 +42,14 @@ def enqueue_song_enrichment(
     song_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or apple_enrichment_due(checked_at):
-        enrich_song.apply_async(args=[song_id], queue="enrichment")
+        send_enrichment("enrich_song", song_id)
 
 
 def enqueue_album_enrichment(
     project_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or apple_enrichment_due(checked_at):
-        enrich_album.apply_async(args=[project_id], queue="enrichment")
+        send_enrichment("enrich_album", project_id)
 
 
 # Tasks

@@ -128,7 +128,20 @@ def _star_on(bg_hex: str) -> str:
     return _text_on(bg_hex)
 
 
+def companions_for(bg_hex: str) -> tuple[str, str]:
+    """The recommended (text, star) companions for an arbitrary background color, used when
+    a DEAFENING user picks a custom background and we auto-fill / suggest its companions."""
+    return _text_on(bg_hex), _star_on(bg_hex)
+
+
 _BG_FIELDS = ("primary_color_light", "primary_color_dark", "secondary_color_light", "secondary_color_dark")
+
+# The 12 field names process_album_colors produces, in a stable order: each of the
+# 4 backgrounds plus its _text and _star companion. Reused wherever these colors
+# are stored/cleared (covers, profile pictures, banners).
+COLOR_FIELDS: tuple[str, ...] = tuple(
+    name for bg in _BG_FIELDS for name in (bg, f"{bg}_text", f"{bg}_star")
+)
 
 
 def _base_backgrounds(cloudinary_colors: list[list]) -> dict[str, str]:
@@ -161,3 +174,11 @@ def process_album_colors(cloudinary_colors: list[list]) -> dict[str, str]:
         result[f"{field}_text"] = _text_on(bg)
         result[f"{field}_star"] = _star_on(bg)
     return result
+
+
+def colors_from_rgb_palette(palette: list[tuple[int, int, int]]) -> dict[str, str]:
+    """Same 12 colors, but from a dominance-ordered RGB palette (e.g. ColourThief on a
+    YouTube thumbnail) instead of Cloudinary. The selector only uses hue/lightness and
+    list order, so a placeholder weight is fine."""
+    cloudinary_like = [[_rgb_to_hex(r / 255.0, g / 255.0, b / 255.0), 0.0] for r, g, b in palette]
+    return process_album_colors(cloudinary_like)

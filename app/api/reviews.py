@@ -1,0 +1,1019 @@
+"""Posts, replies, and reviews - all one Review row, Twitter-style.
+
+A post/reply carries text + (an ordering XOR media); a review carries stars + optional
+title/text/sub-ratings + (for project reviews) a song ranking. Re-reviewing an object
+supersedes the old one (is_latest); editing is allowed for 24h, then delete-only. Object
+and user rating aggregates update in the request tx; artist/series roll-ups go async.
+"""
+from __future__ import annotations
+
+import logging
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import delete, exists, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import get_current_user, get_current_user_optional
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.ratelimit import rate_limit
+from app.integrations.cloudinary_uploads import (
+    CloudinaryError,
+    build_signed_media_upload,
+    destroy_media,
+    fetch_media,
+    public_id_for_post,
+    verify_notification_signature,
+)
+from app.models.event import Event
+from app.models.mixins import build_search_text
+from app.models.music import ProjectSong, Song
+from app.models.social import (
+    MediaKind, RankedItem, RankedList, Review, ReviewArtist, ReviewMedia, ReviewMention,
+    SubReview, review_likes,
+)
+from app.models.user import SubscriptionTier, User, user_follows
+from app.schemas.review import (
+    CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest,
+    MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
+    OrderingItemResponse, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
+    SignedUpload, SongRankingEntry, SongRankingResponse, SubReviewResponse,
+)
+from app.services import ratings
+from app.services.ranking import rank_reviews
+from app.services.affinity import bump_user_affinity
+from app.services.mentions import sync_review_mentions
+from app.services.popularity import hot_score, review_hot_score
+from app.services.relationships import is_blocked_either
+from app.workers.feed_tasks import (
+    enqueue_affinity_cache_sync, enqueue_artist_affinity_update,
+    enqueue_fanout_network_like, enqueue_fanout_post,
+)
+from app.workers.notification_tasks import (
+    enqueue_like_notification, enqueue_mention_notification, enqueue_reply_notification,
+    enqueue_repost_notification,
+)
+from app.workers.rating_tasks import enqueue_artist_rating_recompute, enqueue_series_rating_recompute
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["reviews"])
+
+EDIT_WINDOW = timedelta(hours=24)
+
+
+def _text_limit(user: User, is_review: bool) -> int:
+    tier = user.subscription_tier
+    if is_review:
+        return {
+            SubscriptionTier.FREE: settings.REVIEW_TEXT_LIMIT_FREE,
+            SubscriptionTier.BASIC: settings.REVIEW_TEXT_LIMIT_LOUD,
+            SubscriptionTier.PRO: settings.REVIEW_TEXT_LIMIT_DEAFENING,
+        }[tier]
+    return {
+        SubscriptionTier.FREE: settings.POST_TEXT_LIMIT_FREE,
+        SubscriptionTier.BASIC: settings.POST_TEXT_LIMIT_LOUD,
+        SubscriptionTier.PRO: settings.POST_TEXT_LIMIT_DEAFENING,
+    }[tier]
+
+
+def _enforce_text_limit(text: str, user: User, is_review: bool) -> None:
+    if len(text) > _text_limit(user, is_review):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Text exceeds your tier's limit of {_text_limit(user, is_review)} characters.",
+        )
+
+
+def _kind(review: Review) -> str:
+    if review.repost_of_id is not None:
+        return "repost"
+    if review.content_type is not None:
+        return "review"
+    return "reply" if review.parent_id is not None else "post"
+
+
+async def build_review_response(
+    db: AsyncSession, review: Review, with_repost: bool = True, with_parent: bool = True
+) -> ReviewResponse:
+    media_rows = (await db.execute(
+        select(ReviewMedia).where(ReviewMedia.review_id == review.id).order_by(ReviewMedia.position)
+    )).scalars().all()
+    sub_rows = (await db.execute(
+        select(SubReview).where(SubReview.review_id == review.id).order_by(SubReview.position)
+    )).scalars().all()
+    ordering = None
+    if review.ranked_list_id is not None:
+        items = (await db.execute(
+            select(RankedItem).where(RankedItem.ranked_list_id == review.ranked_list_id).order_by(RankedItem.position)
+        )).scalars().all()
+        ordering = [
+            OrderingItemResponse(position=i.position, content_type=i.content_type,
+                                 object_id=i.object_id, description=i.description)
+            for i in items
+        ]
+    mention_rows = (await db.execute(
+        select(ReviewMention, User.username, User.display_name)
+        .join(User, User.id == ReviewMention.mentioned_user_id)
+        .where(ReviewMention.review_id == review.id)
+        .order_by(ReviewMention.offset)
+    )).all()
+    mentions = [
+        MentionOut(user_id=m.mentioned_user_id, username=username, display_name=display_name,
+                   offset=m.offset, length=m.length)
+        for (m, username, display_name) in mention_rows
+    ]
+
+    repost_of = None
+    if with_repost and review.repost_of_id is not None:
+        original = await db.get(Review, review.repost_of_id)
+        if original is not None:
+            repost_of = await build_review_response(db, original, with_repost=False, with_parent=False)
+
+    # The post/reply a reply is answering, embedded shallow so the client can show it
+    # next to the reply (Twitter-style "replying to").
+    parent = None
+    if with_parent and review.parent_id is not None:
+        parent_row = await db.get(Review, review.parent_id)
+        if parent_row is not None:
+            parent = await build_review_response(db, parent_row, with_repost=False, with_parent=False)
+
+    return ReviewResponse(
+        id=review.id,
+        user_id=review.user_id,
+        kind=_kind(review),
+        stars=float(review.stars) if review.stars is not None else None,
+        title=review.title,
+        text=review.text,
+        content_type=review.content_type,
+        object_id=review.object_id,
+        parent_id=review.parent_id,
+        root_id=review.root_id,
+        repost_of_id=review.repost_of_id,
+        is_latest=review.is_latest,
+        is_deleted=review.is_deleted,
+        likes_count=review.likes_count,
+        comments_count=review.comments_count,
+        reposts_count=review.reposts_count,
+        bookmarks_count=review.bookmarks_count,
+        date_created=review.date_created,
+        date_updated=review.date_updated,
+        media=[MediaResponse(kind=m.kind, url=m.url, width=m.width, height=m.height) for m in media_rows],
+        ordering=ordering,
+        subreviews=[
+            SubReviewResponse(topic=s.topic, stars=float(s.stars), text=s.text, position=s.position)
+            for s in sub_rows
+        ],
+        repost_of=repost_of,
+        parent=parent,
+        mentions=mentions,
+    )
+
+
+# Media upload
+
+@router.post(
+    "/posts/media/upload-url",
+    response_model=MediaUploadResponse,
+    dependencies=[Depends(rate_limit(20, 300, "postmediaupload"))],
+)
+async def post_media_upload_url(
+    body: MediaUploadRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Signed Cloudinary params for each photo/video, before creating the post."""
+    items = []
+    for kind in body.kinds:
+        token = secrets.token_hex(8)
+        public_id = public_id_for_post(current_user.id, token)
+        try:
+            params = build_signed_media_upload(public_id, kind)
+        except CloudinaryError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Media uploads are not available right now.",
+            )
+        items.append(SignedUpload(token=token, kind=kind, **params))
+    return MediaUploadResponse(items=items)
+
+
+async def _resolve_media(user: User, body: CreatePostRequest) -> list[dict]:
+    """Read back uploaded assets (trust Cloudinary, not the client); destroy everything
+    and fail the post if any asset is missing/rejected/too long."""
+    media: list[dict] = []
+    fetched: list[tuple[str, str]] = []  # (public_id, resource_type) to clean up on failure
+
+    def fail(code: int, detail: str):
+        return HTTPException(status_code=code, detail=detail)
+
+    try:
+        if body.gif is not None:
+            media.append({"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
+                          "width": body.gif.width, "height": body.gif.height})
+        elif body.video is not None:
+            pid = public_id_for_post(user.id, body.video)
+            res = await fetch_media(pid, "video")
+            if res is None:
+                raise fail(status.HTTP_400_BAD_REQUEST, "Uploaded video not found.")
+            url, w, h, duration, moderation = res
+            fetched.append((pid, "video"))
+            if duration and duration > settings.POST_VIDEO_MAX_SECONDS:
+                raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                           f"Video exceeds {settings.POST_VIDEO_MAX_SECONDS}s.")
+            if moderation == "rejected":
+                raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY, "Video rejected by moderation.")
+            media.append({"kind": MediaKind.VIDEO, "url": url, "public_id": pid, "width": w, "height": h})
+        elif body.photos:
+            for i, token in enumerate(body.photos):
+                pid = public_id_for_post(user.id, token)
+                res = await fetch_media(pid, "image")
+                if res is None:
+                    raise fail(status.HTTP_400_BAD_REQUEST, "An uploaded photo was not found.")
+                url, w, h, _dur, moderation = res
+                fetched.append((pid, "image"))
+                if moderation == "rejected":
+                    raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY, "A photo was rejected by moderation.")
+                media.append({"kind": MediaKind.IMAGE, "url": url, "public_id": pid,
+                              "width": w, "height": h, "position": i})
+    except CloudinaryError:
+        for pid, rt in fetched:
+            await destroy_media(pid, rt)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read uploaded media.")
+    except HTTPException:
+        for pid, rt in fetched:
+            await destroy_media(pid, rt)
+        raise
+    return media
+
+
+async def _create_ordering(db: AsyncSession, items: list[tuple[str, int, str]]) -> int:
+    """items = [(content_type, object_id, description), ...] in order. Returns ranked_list_id."""
+    rl = RankedList()
+    db.add(rl)
+    await db.flush()
+    for pos, (ct, oid, desc) in enumerate(items, start=1):
+        db.add(RankedItem(ranked_list_id=rl.id, position=pos, content_type=ct, object_id=oid, description=desc))
+    return rl.id
+
+
+# Create post / reply
+
+@router.post(
+    "/posts",
+    response_model=ReviewResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit(30, 300, "createpost"))],
+)
+async def create_post(
+    body: CreatePostRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _enforce_text_limit(body.text, current_user, is_review=False)
+
+    root_id = None
+    parent = None
+    body_parent_id = body.parent_id
+    if body.parent_id is not None:
+        parent = await db.get(Review, body.parent_id)
+        if parent is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Parent not found.")
+        # replies to a repost attach to the original (replies pool to the original)
+        if parent.repost_of_id is not None:
+            parent = await db.get(Review, parent.repost_of_id)
+            if parent is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Parent not found.")
+        if await is_blocked_either(db, current_user.id, parent.user_id):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't reply to this.")
+        body_parent_id = parent.id
+        root_id = parent.root_id or parent.id
+
+    if body.ordering:
+        if not settings.ORDERING_MIN_ITEMS <= len(body.ordering) <= settings.ORDERING_MAX_ITEMS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"An ordering needs {settings.ORDERING_MIN_ITEMS}-{settings.ORDERING_MAX_ITEMS} items.")
+        for item in body.ordering:
+            if not await ratings.object_exists(db, item.content_type, item.object_id):
+                raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                    f"{item.content_type}#{item.object_id} not found.")
+
+    # Cloudinary reads happen before any DB writes.
+    media = await _resolve_media(current_user, body)
+
+    review = Review(
+        user_id=current_user.id,
+        text=body.text,
+        parent_id=body_parent_id,
+        search_text=build_search_text(body.text, current_user.username, current_user.display_name),
+    )
+    db.add(review)
+    await db.flush()
+    review.root_id = root_id  # null for a top-level post
+    review.popularity_score = hot_score(0, datetime.now(timezone.utc))
+
+    if body.ordering:
+        review.ranked_list_id = await _create_ordering(
+            db, [(i.content_type, i.object_id, i.description) for i in body.ordering]
+        )
+    for pos, m in enumerate(media):
+        db.add(ReviewMedia(review_id=review.id, position=m.get("position", pos), kind=m["kind"],
+                           url=m["url"], public_id=m["public_id"], width=m["width"], height=m["height"]))
+    if parent is not None:
+        parent.comments_count += 1
+        parent.popularity_score = review_hot_score(parent)
+        # A reply is the strongest engagement signal toward the parent's author.
+        await bump_user_affinity(db, current_user.id, parent.user_id, settings.AFFINITY_WEIGHT_COMMENT)
+
+    # The parent's author already gets a reply notification, so don't also mention-ping them.
+    mention_notify = []
+    if body.mentions:
+        exclude = frozenset({parent.user_id}) if parent is not None else frozenset()
+        mention_notify = await sync_review_mentions(db, review, current_user, body.mentions, exclude_notify=exclude)
+
+    await db.commit()
+    await db.refresh(review)
+    if parent is not None:
+        enqueue_reply_notification(review.id)
+        enqueue_affinity_cache_sync(current_user.id)  # affinity toward the parent's author changed
+    for uid in mention_notify:
+        enqueue_mention_notification(current_user.id, review.id, uid)
+    enqueue_fanout_post(review.id)                    # fan posts AND replies out to followers
+    return await build_review_response(db, review)
+
+
+# Create review
+
+@router.post(
+    "/reviews",
+    response_model=ReviewResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit(30, 300, "createreview"))],
+)
+async def create_review(
+    body: CreateReviewRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _enforce_text_limit(body.text, current_user, is_review=True)
+
+    entity = await ratings.load_entity(db, body.content_type, body.object_id)
+    if entity is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Object not found.")
+    if not ratings.is_released(entity, body.content_type):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This isn't out yet.")
+
+    # Sub-ratings are a DEAFENING-only feature.
+    if body.subreviews:
+        if current_user.subscription_tier != SubscriptionTier.PRO:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Category ratings require DEAFENING.")
+        allowed = ratings.TOPICS_BY_TYPE.get(body.content_type, set())
+        for sr in body.subreviews:
+            if sr.topic not in allowed:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    f"{sr.topic.value} is not a category for {body.content_type}.")
+
+    # Optional song ranking (project reviews only).
+    ranking_items: list[tuple[str, int, str]] | None = None
+    if body.song_ranking is not None:
+        song_ids = (await db.execute(
+            select(ProjectSong.song_id).where(ProjectSong.project_id == body.object_id)
+        )).scalars().all()
+        project_songs = set(song_ids)
+        if len(project_songs) > settings.ORDERING_MAX_ITEMS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                "This project has too many songs to rank.")
+        if set(body.song_ranking) != project_songs or len(body.song_ranking) != len(set(body.song_ranking)):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                "A song ranking must contain each of the project's songs exactly once.")
+        ranking_items = [("songs", sid, "") for sid in body.song_ranking]
+
+    # Re-review: supersede the previous latest (retract its contribution).
+    previous = await db.scalar(
+        select(Review).where(
+            Review.user_id == current_user.id,
+            Review.content_type == body.content_type,
+            Review.object_id == body.object_id,
+            Review.is_latest.is_(True),
+            Review.is_deleted.is_(False),
+        )
+    )
+    if previous is not None:
+        prev_pairs = await ratings.subreview_pairs(db, previous.id)
+        await ratings.retract_contributions(
+            db, body.content_type, body.object_id, current_user, float(previous.stars), prev_pairs
+        )
+        previous.is_latest = False
+
+    review = Review(
+        user_id=current_user.id,
+        stars=body.stars,
+        title=body.title,
+        text=body.text,
+        content_type=body.content_type,
+        object_id=body.object_id,
+        is_latest=True,
+    )
+    db.add(review)
+    await db.flush()
+    review.popularity_score = hot_score(0, datetime.now(timezone.utc))
+
+    category_pairs = []
+    if body.subreviews:
+        for pos, sr in enumerate(body.subreviews, start=1):
+            db.add(SubReview(review_id=review.id, topic=sr.topic, stars=sr.stars, text=sr.text, position=pos))
+            category_pairs.append((sr.topic, float(sr.stars)))
+    if ranking_items is not None:
+        review.ranked_list_id = await _create_ordering(db, ranking_items)
+
+    artist_ids = await ratings.resolve_artist_ids(db, body.content_type, body.object_id)
+    for aid in artist_ids:
+        db.add(ReviewArtist(review_id=review.id, artist_id=aid))
+
+    await ratings.apply_contributions(
+        db, body.content_type, body.object_id, current_user, float(body.stars), category_pairs
+    )
+
+    series_ids = set()
+    if body.content_type == "events" and getattr(entity, "series_id", None):
+        series_ids.add(entity.series_id)
+
+    review.search_text = await ratings.build_review_search_text(db, review, current_user)
+
+    mention_notify = []
+    if body.mentions:
+        mention_notify = await sync_review_mentions(db, review, current_user, body.mentions)
+
+    await db.commit()
+    await db.refresh(review)
+
+    enqueue_artist_rating_recompute(artist_ids)
+    enqueue_series_rating_recompute(series_ids)
+    enqueue_artist_affinity_update(current_user.id, artist_ids)
+    for uid in mention_notify:
+        enqueue_mention_notification(current_user.id, review.id, uid)
+    enqueue_fanout_post(review.id)
+    return await build_review_response(db, review)
+
+
+# Song ranking scaffold (prepopulated, not persisted)
+
+@router.get("/projects/{project_id}/song-ranking", response_model=SongRankingResponse)
+async def song_ranking_scaffold(
+    project_id: int,
+    _user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Songs in track order, for the client to drag-reorder and submit with a project review."""
+    rows = (await db.execute(
+        select(ProjectSong.song_id, Song.title)
+        .join(Song, Song.id == ProjectSong.song_id)
+        .where(ProjectSong.project_id == project_id)
+        .order_by(ProjectSong.disc_number, ProjectSong.position)
+    )).all()
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found or has no songs.")
+    if len(rows) > settings.ORDERING_MAX_ITEMS:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This project has too many songs to rank.")
+    return SongRankingResponse(
+        project_id=project_id,
+        items=[SongRankingEntry(position=i, song_id=sid, title=title) for i, (sid, title) in enumerate(rows, start=1)],
+    )
+
+
+# Edit (24h window)
+
+def _ensure_owner_and_window(review: Review, user: User) -> None:
+    if review.user_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not your content.")
+    if review.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Deleted.")
+    age = datetime.now(timezone.utc) - review.date_created
+    if age > EDIT_WINDOW:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "The 24-hour edit window has passed; you can delete it.")
+
+
+@router.patch("/posts/{review_id}", response_model=ReviewResponse)
+async def edit_post(
+    review_id: int,
+    body: EditPostRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    review = await db.get(Review, review_id)
+    if review is None or review.content_type is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Post not found.")
+    _ensure_owner_and_window(review, current_user)
+    _enforce_text_limit(body.text, current_user, is_review=False)
+    review.text = body.text
+    review.search_text = build_search_text(body.text, current_user.username, current_user.display_name)
+    mention_notify = []
+    if body.mentions is not None:
+        mention_notify = await sync_review_mentions(db, review, current_user, body.mentions)
+    await db.commit()
+    await db.refresh(review)
+    for uid in mention_notify:
+        enqueue_mention_notification(current_user.id, review.id, uid)
+    return await build_review_response(db, review)
+
+
+@router.patch("/reviews/{review_id}", response_model=ReviewResponse)
+async def edit_review(
+    review_id: int,
+    body: EditReviewRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    review = await db.get(Review, review_id)
+    if review is None or review.content_type is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Review not found.")
+    _ensure_owner_and_window(review, current_user)
+    if not review.is_latest:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This review was superseded by a newer one.")
+    if body.text is not None:
+        _enforce_text_limit(body.text, current_user, is_review=True)
+
+    rating_change = body.stars is not None or body.subreviews is not None
+    if rating_change:
+        if body.subreviews and current_user.subscription_tier != SubscriptionTier.PRO:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Category ratings require DEAFENING.")
+        if body.subreviews:
+            allowed = ratings.TOPICS_BY_TYPE.get(review.content_type, set())
+            for sr in body.subreviews:
+                if sr.topic not in allowed:
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                        f"{sr.topic.value} is not a category for {review.content_type}.")
+        old_pairs = await ratings.subreview_pairs(db, review.id)
+        await ratings.retract_contributions(
+            db, review.content_type, review.object_id, current_user, float(review.stars), old_pairs
+        )
+        if body.stars is not None:
+            review.stars = body.stars
+        new_pairs = old_pairs
+        if body.subreviews is not None:
+            await db.execute(delete(SubReview).where(SubReview.review_id == review.id))
+            new_pairs = []
+            for pos, sr in enumerate(body.subreviews, start=1):
+                db.add(SubReview(review_id=review.id, topic=sr.topic, stars=sr.stars, text=sr.text, position=pos))
+                new_pairs.append((sr.topic, float(sr.stars)))
+        await ratings.apply_contributions(
+            db, review.content_type, review.object_id, current_user, float(review.stars), new_pairs
+        )
+
+    if body.title is not None:
+        review.title = body.title
+    if body.text is not None:
+        review.text = body.text
+    review.search_text = await ratings.build_review_search_text(db, review, current_user)
+
+    mention_notify = []
+    if body.mentions is not None:
+        mention_notify = await sync_review_mentions(db, review, current_user, body.mentions)
+
+    await db.commit()
+    await db.refresh(review)
+
+    if rating_change:
+        artist_ids = await ratings.resolve_artist_ids(db, review.content_type, review.object_id)
+        enqueue_artist_rating_recompute(artist_ids)
+        if review.content_type == "events":
+            ev = await db.get(Event, review.object_id)
+            if ev and ev.series_id:
+                enqueue_series_rating_recompute([ev.series_id])
+    for uid in mention_notify:
+        enqueue_mention_notification(current_user.id, review.id, uid)
+    return await build_review_response(db, review)
+
+
+# Delete (tombstone if it has replies, else hard-delete)
+
+async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[int]]:
+    """Shared by the delete endpoint and the moderation webhook. Returns affected
+    (artist_ids, series_ids) for async roll-up."""
+    affected_artists: set[int] = set()
+    affected_series: set[int] = set()
+
+    # Reposts are disposable: drop any pointing at this review, and if this row is itself
+    # a repost, decrement the original's count.
+    if review.repost_of_id is not None:
+        original_of_repost = await db.get(Review, review.repost_of_id)
+        if original_of_repost is not None and original_of_repost.reposts_count > 0:
+            original_of_repost.reposts_count -= 1
+            original_of_repost.popularity_score = review_hot_score(original_of_repost)
+    await db.execute(delete(Review).where(Review.repost_of_id == review.id))
+
+    if (review.content_type is not None and review.is_latest
+            and not review.is_deleted and review.stars is not None):
+        author = await db.get(User, review.user_id)
+        pairs = await ratings.subreview_pairs(db, review.id)
+        await ratings.retract_contributions(
+            db, review.content_type, review.object_id, author, float(review.stars), pairs
+        )
+        affected_artists = await ratings.resolve_artist_ids(db, review.content_type, review.object_id)
+        if review.content_type == "events":
+            ev = await db.get(Event, review.object_id)
+            if ev and ev.series_id:
+                affected_series.add(ev.series_id)
+        review.is_latest = False
+        previous = await db.scalar(
+            select(Review).where(
+                Review.user_id == review.user_id,
+                Review.content_type == review.content_type,
+                Review.object_id == review.object_id,
+                Review.is_latest.is_(False),
+                Review.is_deleted.is_(False),
+                Review.id != review.id,
+            ).order_by(Review.date_created.desc())
+        )
+        if previous is not None:
+            previous.is_latest = True
+            prev_pairs = await ratings.subreview_pairs(db, previous.id)
+            await ratings.apply_contributions(
+                db, previous.content_type, previous.object_id, author, float(previous.stars), prev_pairs
+            )
+
+    # Destroy Cloudinary assets for this review's media.
+    media_rows = (await db.execute(select(ReviewMedia).where(ReviewMedia.review_id == review.id))).scalars().all()
+    for m in media_rows:
+        if m.public_id:
+            await destroy_media(m.public_id, "video" if m.kind == MediaKind.VIDEO else "image")
+
+    rl_id = review.ranked_list_id
+    review.ranked_list_id = None
+    await db.flush()
+
+    has_children = await db.scalar(select(exists().where(Review.parent_id == review.id)))
+    if has_children:
+        review.is_deleted = True
+        review.title = ""
+        review.text = ""
+        review.search_text = ""
+        await db.execute(delete(ReviewMedia).where(ReviewMedia.review_id == review.id))
+        await db.execute(delete(SubReview).where(SubReview.review_id == review.id))
+        await db.execute(delete(ReviewArtist).where(ReviewArtist.review_id == review.id))
+    else:
+        if review.parent_id is not None:
+            parent = await db.get(Review, review.parent_id)
+            if parent is not None and parent.comments_count > 0:
+                parent.comments_count -= 1
+                parent.popularity_score = review_hot_score(parent)
+        await db.delete(review)
+        await db.flush()
+
+    if rl_id is not None:
+        rl = await db.get(RankedList, rl_id)
+        if rl is not None:
+            await db.delete(rl)
+    return affected_artists, affected_series
+
+
+@router.delete("/reviews/{review_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a post/reply/review. Owner only (GDPR self-delete)."""
+    review = await db.get(Review, review_id)
+    if review is None or review.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    if review.user_id != current_user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not your content.")
+    artists, series = await _take_down(db, review)
+    await db.commit()
+    enqueue_artist_rating_recompute(artists)
+    enqueue_series_rating_recompute(series)
+
+
+# Likes (any Review row)
+
+@router.post("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT)
+async def like_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    review = await db.get(Review, review_id)
+    if review is None or review.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    # A like on a repost pools to the original; the reposter gets a separate notification.
+    if review.repost_of_id is not None:
+        original = await db.get(Review, review.repost_of_id)
+        if original is None or original.is_deleted:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+        reposter_id, repost_id = review.user_id, review.id
+    else:
+        original, reposter_id, repost_id = review, None, None
+    if await is_blocked_either(db, current_user.id, original.user_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't interact with this.")
+    res = await db.execute(
+        pg_insert(review_likes).values(user_id=current_user.id, review_id=original.id).on_conflict_do_nothing()
+    )
+    if res.rowcount:
+        original.likes_count += 1
+        original.popularity_score = review_hot_score(original)
+        await bump_user_affinity(db, current_user.id, original.user_id, settings.AFFINITY_WEIGHT_LIKE)
+    await db.commit()
+    if res.rowcount:
+        if original.user_id != current_user.id:
+            enqueue_like_notification(current_user.id, original.id)
+        if reposter_id is not None and reposter_id != current_user.id:
+            enqueue_like_notification(current_user.id, repost_id)  # "X liked your repost"
+        enqueue_affinity_cache_sync(current_user.id)              # top-affinity set may have shifted
+        enqueue_fanout_network_like(current_user.id, original.id)  # push to my fans' network-likes
+
+
+@router.delete("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT)
+async def unlike_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    review = await db.get(Review, review_id)
+    if review is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    original = review
+    if review.repost_of_id is not None:
+        original = await db.get(Review, review.repost_of_id)
+        if original is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    res = await db.execute(
+        delete(review_likes).where(
+            review_likes.c.user_id == current_user.id, review_likes.c.review_id == original.id
+        )
+    )
+    if res.rowcount:
+        if original.likes_count > 0:
+            original.likes_count -= 1
+        original.popularity_score = review_hot_score(original)
+    await db.commit()
+
+
+# Reposts (plain pointers; likes/replies pool to the original)
+
+@router.post("/reviews/{review_id}/repost", response_model=ReviewResponse,
+             status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(rate_limit(30, 300, "repost"))])
+async def repost_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = await db.get(Review, review_id)
+    if target is None or target.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    # reposting a repost collapses to the underlying original
+    original = target if target.repost_of_id is None else await db.get(Review, target.repost_of_id)
+    if original is None or original.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    if await is_blocked_either(db, current_user.id, original.user_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't interact with this.")
+
+    existing = await db.scalar(
+        select(Review).where(Review.user_id == current_user.id, Review.repost_of_id == original.id)
+    )
+    if existing is not None:  # idempotent toggle-on
+        return await build_review_response(db, existing)
+
+    repost = Review(
+        user_id=current_user.id, repost_of_id=original.id, text="", search_text="",
+        popularity_score=hot_score(0, datetime.now(timezone.utc)),
+    )
+    db.add(repost)
+    original.reposts_count += 1
+    original.popularity_score = review_hot_score(original)
+    await bump_user_affinity(db, current_user.id, original.user_id, settings.AFFINITY_WEIGHT_REPOST)
+    await db.commit()
+    await db.refresh(repost)
+    if original.user_id != current_user.id:
+        enqueue_repost_notification(current_user.id, original.id)
+    enqueue_affinity_cache_sync(current_user.id)
+    enqueue_fanout_post(repost.id)  # followers see "X reposted" -> circle growth
+    return await build_review_response(db, repost)
+
+
+@router.delete("/reviews/{review_id}/repost", status_code=status.HTTP_204_NO_CONTENT)
+async def unrepost_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove the current user's repost of this post (id may be the original or a repost of it)."""
+    target = await db.get(Review, review_id)
+    if target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    original_id = target.repost_of_id or target.id
+    repost = await db.scalar(
+        select(Review).where(Review.user_id == current_user.id, Review.repost_of_id == original_id)
+    )
+    if repost is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "You haven't reposted this.")
+    original = await db.get(Review, original_id)
+    if original is not None and original.reposts_count > 0:
+        original.reposts_count -= 1
+        original.popularity_score = review_hot_score(original)
+    await db.delete(repost)
+    await db.commit()
+
+
+# Reads (minimal; the feed will drive the rest later)
+
+@router.get("/reviews/{review_id}", response_model=ReviewResponse)
+async def get_review(review_id: int, db: AsyncSession = Depends(get_db)):
+    review = await db.get(Review, review_id)
+    if review is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    return await build_review_response(db, review)
+
+
+_REPLY_ORDER = {"recent": Review.date_created.desc(), "oldest": Review.date_created.asc()}
+
+
+@router.get("/reviews/{review_id}/replies", response_model=RepliesResponse)
+async def review_replies(
+    review_id: int,
+    sort: str = Query("top", pattern="^(top|recent|oldest)$"),
+    cursor: int = Query(0, ge=0, description="offset from a previous next_cursor"),
+    limit: int = Query(20, ge=1, le=50),
+    viewer: User | None = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
+    """Replies to a post/review, feed-style. `top` ranks by popularity with the usual boosts
+    (followed + top-affinity + premium); each reply also carries the original author's first
+    reply to it (inlined). Replies pool to the original if this id is a repost."""
+    post = await db.get(Review, review_id)
+    if post is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    target_id = post.repost_of_id or post.id
+    target = await db.get(Review, target_id)
+    op_author_id = target.user_id if target is not None else None
+    base = Review.parent_id == target_id
+
+    if sort == "top":
+        cand = (await db.execute(
+            select(Review).where(base, Review.is_deleted.is_(False))
+            .order_by(Review.popularity_score.desc()).limit(settings.REVIEW_RANK_CANDIDATES)
+        )).scalars().all()
+        ranked = await rank_reviews(db, cand, viewer.id if viewer else None)
+        page = ranked[cursor:cursor + limit]
+        next_cursor = cursor + limit if len(ranked) > cursor + limit else None
+    else:
+        rows = (await db.execute(
+            select(Review).where(base, Review.is_deleted.is_(False))
+            .order_by(_REPLY_ORDER[sort]).limit(limit + 1).offset(cursor)
+        )).scalars().all()
+        page = rows[:limit]
+        next_cursor = cursor + limit if len(rows) > limit else None
+
+    # the OP's earliest reply to each shown reply (one level deeper), inlined for context
+    op_replies: dict[int, Review] = {}
+    if page and op_author_id is not None:
+        for orr in (await db.execute(
+            select(Review).where(
+                Review.parent_id.in_([r.id for r in page]),
+                Review.user_id == op_author_id, Review.is_deleted.is_(False),
+            ).order_by(Review.parent_id, Review.id)
+        )).scalars().all():
+            op_replies.setdefault(orr.parent_id, orr)
+
+    items = []
+    for r in page:
+        opr = op_replies.get(r.id)
+        items.append(ReplyItem(
+            reply=await build_review_response(db, r),
+            op_reply=await build_review_response(db, opr) if opr is not None else None,
+        ))
+    return RepliesResponse(items=items, next_cursor=next_cursor)
+
+
+@router.get("/reviews/{review_id}/versions", response_model=ReviewVersionsResponse)
+async def review_versions(
+    review_id: int,
+    cursor: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=30),
+    db: AsyncSession = Depends(get_db),
+):
+    """Older, superseded versions of this user's review of the same object (newest first).
+    Powers the 'see my earlier take' arrow on a review."""
+    review = await db.get(Review, review_id)
+    if review is None or review.content_type is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Review not found.")
+    rows = (await db.execute(
+        select(Review).where(
+            Review.user_id == review.user_id,
+            Review.content_type == review.content_type,
+            Review.object_id == review.object_id,
+            Review.id < review.id,
+            Review.is_deleted.is_(False),
+        ).order_by(Review.id.desc()).limit(limit + 1).offset(cursor)
+    )).scalars().all()
+    items = [await build_review_response(db, r) for r in rows[:limit]]
+    next_cursor = cursor + limit if len(rows) > limit else None
+    return ReviewVersionsResponse(items=items, next_cursor=next_cursor)
+
+
+_OBJECT_REVIEW_ORDER = {
+    "recent": [Review.date_created.desc()],
+    "oldest": [Review.date_created.asc()],
+    "highest": [Review.stars.desc(), Review.date_created.desc()],
+    "lowest": [Review.stars.asc(), Review.date_created.desc()],
+}
+
+
+@router.get("/objects/{content_type}/{object_id}/reviews", response_model=ObjectReviewsResponse)
+async def object_reviews(
+    content_type: str,
+    object_id: int,
+    sort: str = Query("popular", pattern="^(popular|recent|oldest|highest|lowest)$"),
+    stars: int | None = Query(None, ge=1, le=5, description="bucket: 1 -> 0.5&1.0, 2 -> 1.5&2.0, ..."),
+    following_only: bool = Query(False),
+    cursor: int = Query(0, ge=0, description="offset from a previous next_cursor"),
+    limit: int = Query(20, ge=1, le=50),
+    viewer: User | None = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reviews of a reviewable object. `popular` blends popularity with follow/affinity/premium
+    boosts; recent/oldest/highest/lowest are plain orders. Filter by star bucket or follows."""
+    if content_type not in ratings.REVIEWABLE_TYPES:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not a reviewable type.")
+
+    conds = [
+        Review.content_type == content_type, Review.object_id == object_id,
+        Review.is_latest.is_(True), Review.is_deleted.is_(False), Review.stars.isnot(None),
+    ]
+    if stars is not None:
+        conds.append(Review.stars.in_([stars - 0.5, float(stars)]))
+    if following_only:
+        if viewer is None:
+            return ObjectReviewsResponse(items=[], next_cursor=None)
+        conds.append(Review.user_id.in_(
+            select(user_follows.c.followed_id).where(user_follows.c.follower_id == viewer.id)
+        ))
+
+    if sort == "popular":
+        cand = (await db.execute(
+            select(Review).where(*conds)
+            .order_by(Review.popularity_score.desc()).limit(settings.REVIEW_RANK_CANDIDATES)
+        )).scalars().all()
+        # make sure followed authors' reviews are in the pool even past the popularity window
+        if viewer is not None and not following_only:
+            have = {r.id for r in cand}
+            extra = (await db.execute(
+                select(Review).where(
+                    *conds,
+                    Review.user_id.in_(
+                        select(user_follows.c.followed_id).where(user_follows.c.follower_id == viewer.id)
+                    ),
+                    Review.id.notin_(have or {-1}),
+                )
+            )).scalars().all()
+            cand += extra
+        ranked = await rank_reviews(db, cand, viewer.id if viewer else None)
+        page = ranked[cursor:cursor + limit]
+        next_cursor = cursor + limit if len(ranked) > cursor + limit else None
+    else:
+        rows = (await db.execute(
+            select(Review).where(*conds)
+            .order_by(*_OBJECT_REVIEW_ORDER[sort]).limit(limit + 1).offset(cursor)
+        )).scalars().all()
+        page = rows[:limit]
+        next_cursor = cursor + limit if len(rows) > limit else None
+
+    items = [await build_review_response(db, r) for r in page]
+    return ObjectReviewsResponse(items=items, next_cursor=next_cursor)
+
+
+# Cloudinary moderation webhook (async NSFW takedown)
+
+@router.post("/webhooks/cloudinary", include_in_schema=False)
+async def cloudinary_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    """Cloudinary calls us when async moderation finishes. A 'rejected' verdict takes the
+    post down (it went live optimistically). Signed with X-Cld-Signature, so we trust it."""
+    raw = (await request.body()).decode()
+    timestamp = request.headers.get("X-Cld-Timestamp", "")
+    signature = request.headers.get("X-Cld-Signature", "")
+    if not verify_notification_signature(raw, timestamp, signature):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bad signature.")
+
+    payload = await request.json()
+    if payload.get("notification_type") != "moderation" or payload.get("moderation_status") != "rejected":
+        return {"ok": True}
+    public_id = payload.get("public_id")
+    if not public_id:
+        return {"ok": True}
+
+    media = await db.scalar(select(ReviewMedia).where(ReviewMedia.public_id == public_id))
+    if media is None:
+        return {"ok": True}
+    review = await db.get(Review, media.review_id)
+    if review is None or review.is_deleted:
+        return {"ok": True}
+
+    artists, series = await _take_down(db, review)
+    await db.commit()
+    enqueue_artist_rating_recompute(artists)
+    enqueue_series_rating_recompute(series)
+    logger.info("Took down review %s after moderation rejected %s", media.review_id, public_id)
+    return {"ok": True}

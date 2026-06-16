@@ -1,0 +1,137 @@
+"""Serialize messages and conversation rows to plain dicts, shared by the REST endpoints
+(validated into response models) and the WS events (published as-is). Batched: one query
+per relationship, no N+1."""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.messaging import (
+    Conversation, ConversationParticipant, Message, MessageReaction, MessageType,
+)
+from app.models.user import User
+from app.services.share import hydrate_shared
+from app.utils.colors import COLOR_FIELDS
+
+
+def _reply_preview(reply: Message | None) -> dict | None:
+    if reply is None:
+        return None
+    return {
+        "id": reply.id, "sender_id": reply.sender_id, "type": reply.message_type.value,
+        "text": None if reply.is_deleted else (reply.text or ""), "is_deleted": reply.is_deleted,
+    }
+
+
+def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shared: dict | None) -> dict:
+    deleted = m.is_deleted
+    return {
+        "id": m.id, "conversation_id": m.conversation_id, "sender_id": m.sender_id,
+        "type": m.message_type.value,
+        "text": None if deleted else m.text,
+        "media_url": None if deleted else m.media_url,
+        "width": m.width, "height": m.height,
+        "time": m.time, "edited_at": m.edited_at, "is_deleted": deleted,
+        "replying_to_id": m.replying_to_id, "reply_preview": _reply_preview(reply),
+        "shared": shared,
+        "client_msg_id": m.client_msg_id, "reactions": reactions,
+    }
+
+
+async def _shared_by_message(db: AsyncSession, messages: list[Message]) -> dict[int, dict]:
+    """Compact preview cards for SHARE messages, keyed by message id. A reference whose
+    target is gone yields an `available: False` placeholder."""
+    shares = [m for m in messages
+              if m.message_type == MessageType.SHARE and not m.is_deleted and m.shared_object_id]
+    if not shares:
+        return {}
+    previews = await hydrate_shared(db, [(m.shared_content_type, m.shared_object_id) for m in shares])
+    out: dict[int, dict] = {}
+    for m in shares:
+        key = (m.shared_content_type, m.shared_object_id)
+        out[m.id] = previews.get(key) or {
+            "content_type": m.shared_content_type, "object_id": m.shared_object_id, "available": False,
+        }
+    return out
+
+
+async def serialize_messages(db: AsyncSession, messages: list[Message]) -> list[dict]:
+    ids = [m.id for m in messages]
+    reactions: dict[int, list[dict]] = defaultdict(list)
+    if ids:
+        for r in (await db.execute(
+            select(MessageReaction).where(MessageReaction.message_id.in_(ids))
+        )).scalars():
+            reactions[r.message_id].append({"user_id": r.user_id, "emoji": r.emoji})
+    reply_ids = [m.replying_to_id for m in messages if m.replying_to_id]
+    replies: dict[int, Message] = {}
+    if reply_ids:
+        replies = {rm.id: rm for rm in (await db.execute(
+            select(Message).where(Message.id.in_(reply_ids))
+        )).scalars()}
+    shared = await _shared_by_message(db, messages)
+    return [
+        _message_dict(m, reactions.get(m.id, []), replies.get(m.replying_to_id), shared.get(m.id))
+        for m in messages
+    ]
+
+
+async def serialize_message(db: AsyncSession, message: Message) -> dict:
+    return (await serialize_messages(db, [message]))[0]
+
+
+def _user_mini(u: User | None) -> dict | None:
+    if u is None:
+        return None
+    return {"id": u.id, "username": u.username, "display_name": u.display_name,
+            "profile_picture": u.profile_picture}
+
+
+async def serialize_conversations(
+    db: AsyncSession, rows: list[tuple[ConversationParticipant, Conversation]], viewer_id: int
+) -> list[dict]:
+    """rows = (my participant, conversation). For DMs the title/avatar come from the other
+    member; group rows carry name/picture and a member count."""
+    convs = [c for _, c in rows]
+    dm_ids = [c.id for c in convs if not c.is_group]
+    others: dict[int, User] = {}
+    if dm_ids:
+        for cid, u in (await db.execute(
+            select(ConversationParticipant.conversation_id, User)
+            .join(User, User.id == ConversationParticipant.user_id)
+            .where(ConversationParticipant.conversation_id.in_(dm_ids),
+                   ConversationParticipant.user_id != viewer_id,
+                   ConversationParticipant.left_at.is_(None))
+        )).all():
+            others.setdefault(cid, u)
+    group_ids = [c.id for c in convs if c.is_group]
+    counts: dict[int, int] = {}
+    if group_ids:
+        for cid, n in (await db.execute(
+            select(ConversationParticipant.conversation_id, func.count())
+            .where(ConversationParticipant.conversation_id.in_(group_ids),
+                   ConversationParticipant.left_at.is_(None))
+            .group_by(ConversationParticipant.conversation_id)
+        )).all():
+            counts[cid] = n
+    out = []
+    for me, c in rows:
+        other = others.get(c.id) if not c.is_group else None
+        out.append({
+            "id": c.id, "is_group": c.is_group,
+            "name": c.name if c.is_group else (other.display_name or other.username if other else None),
+            "picture": c.picture,
+            **{f: getattr(c, f) for f in COLOR_FIELDS},
+            "other_user": _user_mini(other) if not c.is_group else None,
+            "member_count": counts.get(c.id) if c.is_group else 2,
+            "latest_message_id": c.latest_message_id,
+            "latest_message_text": c.latest_message_text,
+            "latest_message_sender_id": c.latest_message_sender_id,
+            "latest_message_time": c.latest_message_time,
+            "last_activity_at": c.last_activity_at,
+            "unread_count": me.unread_count, "muted": me.muted,
+            "accepted": me.accepted, "role": me.role.value,
+        })
+    return out

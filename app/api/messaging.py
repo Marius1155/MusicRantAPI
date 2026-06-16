@@ -1,0 +1,586 @@
+"""Messaging REST surface: inbox, requests, history, sending, reactions, receipts, and
+group management. Real-time sends also come over the WebSocket (app/ws.py), which reuses
+`process_send` / `dispatch_message` here so both paths persist + fan out identically."""
+from __future__ import annotations
+
+import secrets
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from app.api.auth import get_current_user
+from app.core import realtime
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.ratelimit import rate_limit
+from app.integrations.cloudinary_uploads import (
+    CloudinaryError, build_signed_media_upload, build_signed_upload, destroy_image,
+    destroy_media, fetch_image, fetch_media, public_id_for_conversation,
+)
+from app.models.messaging import (
+    Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
+)
+from app.models.user import User, UserBlock
+from app.schemas.messaging import (
+    AddMembersRequest, ConversationDetail, ConversationsResponse,
+    CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest,
+    MessageHistoryResponse, MessageResponse, ParticipantOut, ReactionRequest,
+    SendMessageRequest, ShareRequest, ShareResponse, ShareResult, StartDMRequest,
+    UpdateGroupRequest, UserMini,
+)
+from app.schemas.profile import UploadSignatureResponse
+from app.services import messaging as svc
+from app.services import messaging_serialize as ser
+from app.services import share as share_svc
+from app.services.relationships import is_blocked_either
+
+router = APIRouter(tags=["messaging"])
+
+
+def _msg_public_id(user_id: int, token: str) -> str:
+    return f"{settings.MESSAGE_UPLOAD_FOLDER}/u{user_id}_{token}"
+
+
+# Shared send pipeline (used by REST + WS)
+
+async def _resolve_media(sender: User, body: SendMessageRequest) -> dict:
+    """Turn a send request into the message's stored fields, reading media back from
+    Cloudinary (no NSFW moderation on DMs). Returns kwargs for svc.send_message."""
+    mtype = MessageType(body.type)
+    if mtype == MessageType.TEXT:
+        return {"message_type": mtype, "text": body.text}
+    if mtype == MessageType.GIF:
+        if not body.gif_url:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "A GIF message needs gif_url.")
+        return {"message_type": mtype, "media_url": body.gif_url,
+                "width": body.width, "height": body.height}
+    # IMAGE / VIDEO: read the uploaded asset back for the real url + dimensions
+    if not body.media_token:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Media messages need a media_token.")
+    resource_type = "image" if mtype == MessageType.IMAGE else "video"
+    public_id = _msg_public_id(sender.id, body.media_token)
+    try:
+        result = await fetch_media(public_id, resource_type)
+    except CloudinaryError:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded media.")
+    if result is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No uploaded media found.")
+    url, width, height, duration, _moderation = result
+    if resource_type == "video" and duration and duration > settings.MESSAGE_VIDEO_MAX_SECONDS:
+        await destroy_media(public_id, resource_type)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"Videos can be at most {settings.MESSAGE_VIDEO_MAX_SECONDS}s.")
+    return {"message_type": mtype, "media_url": url, "public_id": public_id,
+            "width": width, "height": height}
+
+
+async def dispatch_message(db: AsyncSession, conv: Conversation, sender: User, message: Message) -> dict:
+    """Serialize a freshly-committed message and fan it out (WS + push). Returns the dict."""
+    msg_dict = await ser.serialize_message(db, message)
+    event = {"type": realtime.EV_MESSAGE, "conversation_id": conv.id, "message": msg_dict}
+    await svc.deliver(db, conv, event, sender, push_preview=svc.message_preview(message))
+    return msg_dict
+
+
+async def process_send(db: AsyncSession, conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
+    if body.replying_to_id is not None:
+        parent = await db.get(Message, body.replying_to_id)
+        if parent is None or parent.conversation_id != conv.id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Replied-to message not in this conversation.")
+    fields = await _resolve_media(sender, body)
+    message, created = await svc.send_message(
+        db, conv, sender, replying_to_id=body.replying_to_id,
+        client_msg_id=body.client_msg_id, **fields,
+    )
+    await db.commit()
+    if not created:
+        return await ser.serialize_message(db, message)
+    await db.refresh(message)
+    return await dispatch_message(db, conv, sender, message)
+
+
+# Inbox / requests
+
+async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
+    # Blocking is mutually severing, so a DM with a blocked user is hidden from the list
+    # entirely (inbox + the share-target picker the client builds from it). Groups stay.
+    other = aliased(ConversationParticipant)
+    blocked_dm = (
+        select(other.user_id)
+        .join(UserBlock, or_(
+            and_(UserBlock.blocker_id == user_id, UserBlock.blocked_id == other.user_id),
+            and_(UserBlock.blocker_id == other.user_id, UserBlock.blocked_id == user_id),
+        ))
+        .where(other.conversation_id == Conversation.id, other.user_id != user_id)
+        .exists()
+    )
+    where = [
+        ConversationParticipant.user_id == user_id,
+        ConversationParticipant.left_at.is_(None),
+        ConversationParticipant.accepted.is_(not requests),
+        or_(Conversation.is_group.is_(True), ~blocked_dm),
+    ]
+    stmt = (
+        select(ConversationParticipant, Conversation)
+        .join(Conversation, Conversation.id == ConversationParticipant.conversation_id)
+        .where(*where)
+        .order_by(Conversation.last_activity_at.desc().nullslast(), Conversation.id.desc())
+        .limit(limit + 1)
+    )
+    if cursor:
+        from datetime import datetime
+        stmt = stmt.where(Conversation.last_activity_at < datetime.fromisoformat(cursor))
+    rows = (await db.execute(stmt)).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = await ser.serialize_conversations(db, [(p, c) for p, c in rows], user_id)
+    last = rows[-1][1].last_activity_at if rows and has_more else None
+    return items, (last.isoformat() if last else None)
+
+
+@router.get("/conversations", response_model=ConversationsResponse)
+async def list_conversations(
+    cursor: str | None = Query(None),
+    limit: int = Query(settings.CONVERSATIONS_PAGE_SIZE, ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    items, next_cursor = await _list_conversations(db, current_user.id, requests=False, cursor=cursor, limit=limit)
+    return ConversationsResponse(items=items, next_cursor=next_cursor)
+
+
+@router.get("/conversations/requests", response_model=ConversationsResponse)
+async def list_requests(
+    cursor: str | None = Query(None),
+    limit: int = Query(settings.CONVERSATIONS_PAGE_SIZE, ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    items, next_cursor = await _list_conversations(db, current_user.id, requests=True, cursor=cursor, limit=limit)
+    return ConversationsResponse(items=items, next_cursor=next_cursor)
+
+
+# Create
+
+@router.post("/conversations/dm", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED)
+async def start_dm(
+    body: StartDMRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv, _created = await svc.find_or_create_dm(db, current_user, body.user_id)
+    await db.commit()
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+@router.post("/conversations/group", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED)
+async def create_group(
+    body: CreateGroupRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await svc.create_group(db, current_user, body.name, body.member_ids)
+    await db.commit()
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+# Detail
+
+async def _conversation_detail(db: AsyncSession, conv: Conversation, viewer_id: int) -> ConversationDetail:
+    mine = await svc.require_member(db, conv.id, viewer_id)
+    summary = (await ser.serialize_conversations(db, [(mine, conv)], viewer_id))[0]
+    rows = (await db.execute(
+        select(ConversationParticipant, User)
+        .join(User, User.id == ConversationParticipant.user_id)
+        .where(ConversationParticipant.conversation_id == conv.id,
+               ConversationParticipant.left_at.is_(None))
+    )).all()
+    participants = [
+        ParticipantOut(
+            user=UserMini(id=u.id, username=u.username, display_name=u.display_name,
+                          profile_picture=u.profile_picture),
+            role=p.role.value, accepted=p.accepted,
+            last_read_message_id=p.last_read_message_id,
+            last_delivered_message_id=p.last_delivered_message_id,
+        )
+        for p, u in rows
+    ]
+    return ConversationDetail(**summary, participants=participants)
+
+
+@router.get("/conversations/{conv_id}", response_model=ConversationDetail)
+async def get_conversation(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+@router.post("/conversations/{conv_id}/accept", status_code=status.HTTP_204_NO_CONTENT)
+async def accept_request(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await svc.accept_request(db, conv_id, current_user)
+    await db.commit()
+
+
+@router.post("/conversations/{conv_id}/decline", status_code=status.HTTP_204_NO_CONTENT)
+async def decline_request(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await svc.decline_request(db, conv_id, current_user)
+    await db.commit()
+
+
+# Mute
+
+@router.put("/conversations/{conv_id}/mute", status_code=status.HTTP_204_NO_CONTENT)
+async def mute_conversation(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    p = await svc.require_member(db, conv_id, current_user.id)
+    p.muted = True
+    await db.commit()
+
+
+@router.delete("/conversations/{conv_id}/mute", status_code=status.HTTP_204_NO_CONTENT)
+async def unmute_conversation(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    p = await svc.require_member(db, conv_id, current_user.id)
+    p.muted = False
+    await db.commit()
+
+
+# Messages: history + send + media
+
+@router.get("/conversations/{conv_id}/messages", response_model=MessageHistoryResponse)
+async def message_history(
+    conv_id: int,
+    cursor: int | None = Query(None, ge=1, description="oldest id from the previous page; omit to start"),
+    limit: int = Query(settings.MESSAGES_PAGE_SIZE, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Most-recent-first page of messages; pass the last item's id as cursor to load older."""
+    await svc.require_member(db, conv_id, current_user.id)
+    stmt = (
+        select(Message).where(Message.conversation_id == conv_id)
+        .order_by(Message.id.desc()).limit(limit + 1)
+    )
+    if cursor is not None:
+        stmt = stmt.where(Message.id < cursor)
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = await ser.serialize_messages(db, rows)
+    return MessageHistoryResponse(
+        items=[MessageResponse(**m) for m in items],
+        next_cursor=rows[-1].id if has_more and rows else None,
+    )
+
+
+@router.post("/conversations/{conv_id}/messages", response_model=MessageResponse,
+             dependencies=[Depends(rate_limit(120, 60, "sendmsg"))])
+async def send_message(
+    conv_id: int, body: SendMessageRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await svc.require_member(db, conv_id, current_user.id)
+    msg_dict = await process_send(db, conv, current_user, body)
+    return MessageResponse(**msg_dict)
+
+
+@router.post("/conversations/{conv_id}/messages/upload-url",
+             dependencies=[Depends(rate_limit(60, 300, "msgupload"))])
+async def message_upload_url(
+    conv_id: int, body: MediaUploadRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Signed Cloudinary params for a DM photo/video (compressed, NOT NSFW-moderated)."""
+    await svc.require_member(db, conv_id, current_user.id)
+    token = secrets.token_urlsafe(16)
+    resource_type = "image" if body.kind == "image" else "video"
+    try:
+        signed = build_signed_media_upload(_msg_public_id(current_user.id, token), resource_type,
+                                            with_moderation=False)
+    except CloudinaryError:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Uploads are unavailable right now.")
+    return {"media_token": token, **signed}
+
+
+# Edit / delete
+
+@router.patch("/messages/{message_id}", response_model=MessageResponse)
+async def edit_message(
+    message_id: int, body: EditMessageRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    message = await db.get(Message, message_id)
+    if message is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    conv = await db.get(Conversation, message.conversation_id)
+    await svc.edit_message(db, message, current_user, body.text)
+    await db.commit()
+    await db.refresh(message)
+    msg_dict = await ser.serialize_message(db, message)
+    await svc.deliver(db, conv, {"type": realtime.EV_MESSAGE_EDITED, "conversation_id": conv.id,
+                                 "message": msg_dict}, current_user)
+    return MessageResponse(**msg_dict)
+
+
+@router.delete("/messages/{message_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_message(
+    message_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    message = await db.get(Message, message_id)
+    if message is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    if message.sender_id != current_user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only delete your own messages.")
+    conv = await db.get(Conversation, message.conversation_id)
+    to_destroy = await svc.delete_message(db, message)
+    await db.commit()
+    if to_destroy is not None:
+        await destroy_media(*to_destroy)  # remove the Cloudinary asset
+    await svc.deliver(db, conv, {"type": realtime.EV_MESSAGE_DELETED, "conversation_id": conv.id,
+                                 "message_id": message.id}, current_user)
+
+
+# Reactions
+
+@router.put("/messages/{message_id}/reaction", status_code=status.HTTP_204_NO_CONTENT)
+async def react(
+    message_id: int, body: ReactionRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    message = await db.get(Message, message_id)
+    if message is None or message.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    conv = await db.get(Conversation, message.conversation_id)
+    await svc.require_member(db, conv.id, current_user.id)
+    await svc.set_reaction(db, message, current_user, body.emoji)
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_REACTION, "conversation_id": conv.id,
+                                 "message_id": message.id, "user_id": current_user.id,
+                                 "emoji": body.emoji}, current_user,
+                      push_preview=None)
+
+
+@router.delete("/messages/{message_id}/reaction", status_code=status.HTTP_204_NO_CONTENT)
+async def unreact(
+    message_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    message = await db.get(Message, message_id)
+    if message is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    conv = await db.get(Conversation, message.conversation_id)
+    await svc.remove_reaction(db, message, current_user)
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_REACTION, "conversation_id": conv.id,
+                                 "message_id": message.id, "user_id": current_user.id,
+                                 "emoji": None}, current_user)
+
+
+# Receipts
+
+@router.post("/conversations/{conv_id}/read", status_code=status.HTTP_204_NO_CONTENT)
+async def mark_read(
+    conv_id: int, body: MarkReadRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    await svc.require_member(db, conv_id, current_user.id)
+    await svc.mark_read(db, conv_id, current_user, body.up_to_message_id)
+    await db.commit()
+    conv = await db.get(Conversation, conv_id)
+    await svc.deliver(db, conv, {"type": realtime.EV_READ, "conversation_id": conv_id,
+                                 "user_id": current_user.id, "last_read_message_id": body.up_to_message_id},
+                      current_user)
+
+
+# Group management (admin)
+
+async def _require_admin(db: AsyncSession, conv: Conversation, user_id: int) -> None:
+    if not conv.is_group:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Not a group conversation.")
+    p = await svc.require_member(db, conv.id, user_id)
+    if p.role != ParticipantRole.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admins only.")
+
+
+@router.post("/conversations/{conv_id}/members", response_model=ConversationDetail)
+async def add_members(
+    conv_id: int, body: AddMembersRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await _require_admin(db, conv, current_user.id)
+    await svc.add_members(db, conv, current_user, body.user_ids)
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+@router.delete("/conversations/{conv_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_member(
+    conv_id: int, user_id: int,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    if user_id != current_user.id:  # removing someone else requires admin; leaving doesn't
+        await _require_admin(db, conv, current_user.id)
+    await svc.remove_member(db, conv_id, user_id)
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+
+
+@router.post("/conversations/{conv_id}/members/{user_id}/admin", status_code=status.HTTP_204_NO_CONTENT)
+async def promote_admin(
+    conv_id: int, user_id: int,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await _require_admin(db, conv, current_user.id)
+    await svc.promote_admin(db, conv_id, user_id)
+    await db.commit()
+
+
+@router.patch("/conversations/{conv_id}", response_model=ConversationDetail)
+async def update_group(
+    conv_id: int, body: UpdateGroupRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await _require_admin(db, conv, current_user.id)
+    if body.name is not None:
+        conv.name = body.name.strip() or None
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+# Group picture (admin; signed Cloudinary upload + 12 adaptive colors, like event images)
+
+async def _admin_group(conv_id: int, user_id: int, db: AsyncSession) -> Conversation:
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await _require_admin(db, conv, user_id)
+    return conv
+
+
+@router.post("/conversations/{conv_id}/picture/upload-url", response_model=UploadSignatureResponse,
+             dependencies=[Depends(rate_limit(20, 300, "convpic"))])
+async def conversation_picture_upload_url(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    await _admin_group(conv_id, current_user.id, db)
+    try:
+        return UploadSignatureResponse(**build_signed_upload(public_id_for_conversation(conv_id)))
+    except CloudinaryError:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "Image uploads are not available right now.")
+
+
+@router.put("/conversations/{conv_id}/picture", response_model=ConversationDetail)
+async def set_conversation_picture(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    from app.utils.colors import COLOR_FIELDS, process_album_colors
+
+    conv = await _admin_group(conv_id, current_user.id, db)
+    public_id = public_id_for_conversation(conv_id)
+    try:
+        result = await fetch_image(public_id)
+    except CloudinaryError:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded image.")
+    if result is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "No uploaded image found; upload to Cloudinary first.")
+    url, colors, moderation = result
+    if moderation == "rejected":
+        await destroy_image(public_id)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "That image was rejected by content moderation.")
+    palette = process_album_colors(colors)
+    conv.picture = url
+    for field in COLOR_FIELDS:
+        setattr(conv, field, palette[field])
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+@router.delete("/conversations/{conv_id}/picture", response_model=ConversationDetail)
+async def delete_conversation_picture(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    from app.utils.colors import COLOR_FIELDS
+
+    conv = await _admin_group(conv_id, current_user.id, db)
+    try:
+        await destroy_image(public_id_for_conversation(conv_id))
+    except CloudinaryError:
+        pass  # asset already gone / Cloudinary unconfigured; clear the row regardless
+    conv.picture = None
+    for field in COLOR_FIELDS:
+        setattr(conv, field, "")
+    await db.commit()
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+    return await _conversation_detail(db, conv, current_user.id)
+
+
+# Sharing (post/review, profile, or catalog object into one or more conversations)
+
+@router.post("/share", response_model=ShareResponse,
+             dependencies=[Depends(rate_limit(30, 300, "share"))])
+async def share_to_conversations(
+    body: ShareRequest, current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if body.content_type not in share_svc.SHAREABLE_TYPES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"content_type must be one of {sorted(share_svc.SHAREABLE_TYPES)}")
+    if not await share_svc.entity_exists(db, body.content_type, body.object_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That item can't be shared (not found).")
+
+    conv_ids = list(dict.fromkeys(body.conversation_ids))  # dedup, preserve order
+    convs = []
+    # Validate membership AND DM blocks up front so a bad target doesn't leave a partial
+    # fan-out (some conversations already sent to, then a later one 403s).
+    for cid in conv_ids:
+        conv = await db.get(Conversation, cid)
+        if conv is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Conversation {cid} not found.")
+        await svc.require_member(db, conv.id, current_user.id)
+        if not conv.is_group:
+            other = await db.scalar(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conv.id,
+                    ConversationParticipant.user_id != current_user.id,
+                )
+            )
+            if other is not None and await is_blocked_either(db, current_user.id, other):
+                raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                    f"You can't message in conversation {cid}.")
+        convs.append(conv)
+
+    results = []
+    for conv in convs:
+        message, _ = await svc.send_message(
+            db, conv, current_user, message_type=MessageType.SHARE, text=body.text,
+            shared_content_type=body.content_type, shared_object_id=body.object_id,
+        )
+        await db.commit()
+        await db.refresh(message)
+        await dispatch_message(db, conv, current_user, message)
+        results.append(ShareResult(conversation_id=conv.id, message_id=message.id))
+    return ShareResponse(results=results)

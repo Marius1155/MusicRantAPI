@@ -77,12 +77,13 @@ async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
     await derive_artists(artist_mbids)
 
 
-# Incremental sync (Stage A applies packets to the mirror; we re-derive)
+# Incremental sync. Pre-launch this runs as an on-demand script after a dump reload
+# (scripts/sync_from_dump.py); this task is the future automated/ECS hook for the same flow.
 
 @celery_app.task(name="app.workers.import_tasks.process_mb_replication")
 def process_mb_replication() -> None:
-    """Hourly incremental re-derivation hook. No-op until the mbdata change feed is wired."""
-    logger.info("process_mb_replication: incremental derivation not yet wired")
+    """Automated incremental-sync hook. No-op for now; biweekly sync runs via sync_from_dump.py."""
+    logger.info("process_mb_replication: no-op; run scripts/sync_from_dump.py after a dump reload")
 
 
 def enqueue_incremental_derivation(

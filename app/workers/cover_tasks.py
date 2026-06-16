@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core.sqs import send_enrichment
 from app.imports.musicbrainz.covers import CoverUploadError, upload_release_group_cover
 from app.imports.musicbrainz.importers import upsert_cover
 from app.models.music import Project
@@ -26,7 +27,7 @@ def enqueue_cover_upload(
     project_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or cover_upload_due(checked_at):
-        upload_album_cover.apply_async(args=[project_id], queue="enrichment")
+        send_enrichment("upload_album_cover", project_id)
 
 
 @celery_app.task(

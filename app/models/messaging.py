@@ -1,24 +1,13 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum as SQLEnum, ForeignKey, Integer, String, Table, Text, func
+from sqlalchemy import (
+    Boolean, DateTime, Enum as SQLEnum, ForeignKey, Index, Integer, String, Text, func, text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-
-conversation_participants = Table(
-    "conversation_participants",
-    Base.metadata,
-    Column("conversation_id", Integer, ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True),
-    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
-)
-
-message_likes = Table(
-    "message_likes",
-    Base.metadata,
-    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
-    Column("message_id", Integer, ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True),
-)
+from app.models.mixins import AdaptiveColorsMixin
 
 
 class MessageType(str, enum.Enum):
@@ -26,51 +15,108 @@ class MessageType(str, enum.Enum):
     IMAGE = "IMAGE"
     VIDEO = "VIDEO"
     GIF = "GIF"
+    SHARE = "SHARE"  # a shared post/review, user, or catalog object (polymorphic ref)
 
 
-class Conversation(Base):
+class ParticipantRole(str, enum.Enum):
+    MEMBER = "MEMBER"
+    ADMIN = "ADMIN"  # can add/remove members, rename, set picture, promote (groups only)
+
+
+class Conversation(AdaptiveColorsMixin, Base):
     __tablename__ = "conversations"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    is_group: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
 
-    # Group chat fields - null means it's a DM, set means it's a named group
+    # Group chat fields - null for a DM, set for a named group. The picture drives the 12
+    # adaptive colors (AdaptiveColorsMixin), same as covers/events.
     name: Mapped[str | None] = mapped_column(String(255))
     picture: Mapped[str | None] = mapped_column(String(500))
 
-    # Denormalized for fast inbox rendering
+    # Denormalized for fast inbox rendering. latest_message_* tracks the actual last message;
+    # last_activity_at also moves on reactions, and is what the inbox is sorted by.
     latest_message_id: Mapped[int | None] = mapped_column(
         ForeignKey("messages.id", ondelete="SET NULL", use_alter=True)
     )
     latest_message_text: Mapped[str] = mapped_column(Text, default="")
-    latest_message_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    latest_message_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     latest_message_sender_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
 
-    color: Mapped[str] = mapped_column(String(7), default="")
+
+class ConversationParticipant(Base):
+    """A user's membership in a conversation, with their per-conversation state."""
+
+    __tablename__ = "conversation_participants"
+    __table_args__ = (
+        Index("ix_conv_participants_user_conv", "user_id", "conversation_id"),
+    )
+
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    role: Mapped[ParticipantRole] = mapped_column(
+        SQLEnum(ParticipantRole, name="participantrole"), default=ParticipantRole.MEMBER
+    )
+    # false = a pending message request (recipient hasn't accepted yet)
+    accepted: Mapped[bool] = mapped_column(Boolean, default=True)
+    muted: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
+    # receipt high-water marks: read/delivered up to this message id (cheap group receipts)
+    last_read_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    last_delivered_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    unread_count: Mapped[int] = mapped_column(Integer, default=0)
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        Index("ix_messages_conversation_id_id", "conversation_id", "id"),
+        # idempotency: dedup a sender's retried send
+        Index(
+            "uq_messages_sender_client_id", "sender_id", "client_msg_id", unique=True,
+            postgresql_where=text("client_msg_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     conversation_id: Mapped[int] = mapped_column(
-        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+        ForeignKey("conversations.id", ondelete="CASCADE")
     )
     sender_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     message_type: Mapped[MessageType] = mapped_column(
         SQLEnum(MessageType, name="messagetype"), default=MessageType.TEXT
     )
     text: Mapped[str | None] = mapped_column(Text)
+    # SHARE messages: a polymorphic reference to the shared post/review, user, or catalog
+    # object (null for every other message type). The text field carries an optional caption.
+    shared_content_type: Mapped[str | None] = mapped_column(String(50))
+    shared_object_id: Mapped[int | None] = mapped_column(Integer)
     media_url: Mapped[str | None] = mapped_column(String(500))
+    # Cloudinary public id for an image/video message (null for text/gif), so the asset can
+    # be destroyed when the message is deleted / the sender is purged.
+    public_id: Mapped[str | None] = mapped_column(String(255))
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    is_delivered: Mapped[bool] = mapped_column(default=False)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)  # unsend / report takedown
     replying_to_id: Mapped[int | None] = mapped_column(ForeignKey("messages.id", ondelete="SET NULL"))
+    # client-generated id for idempotent at-least-once sends + optimistic UI
+    client_msg_id: Mapped[str | None] = mapped_column(String(64))
 
 
-class MessageReceipt(Base):
-    """Per-user read receipts - required for group chats where each member reads independently."""
+class MessageReaction(Base):
+    """One emoji reaction per (user, message); re-reacting replaces the emoji."""
 
-    __tablename__ = "message_receipts"
+    __tablename__ = "message_reactions"
 
     message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    emoji: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

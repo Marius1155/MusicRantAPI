@@ -1,3 +1,13 @@
+# SAM deploy config (holds the live DatabaseUrl with DB password; .example is tracked)
+infra/sam/samconfig.toml
+
+# macOS
+.DS_Store
+
+# Thesis / academic artifacts (not part of the API)
+THESIS_NOTES.md
+PostRecommendationAlgorithm.pdf
+
 # Claude Code Directories & Configs
 .claude/
 .claudecode/
@@ -217,3 +227,12 @@ __marimo__/
 
 # Full-import resume checkpoint
 .full_import_checkpoint
+.expected_tracks_checkpoint
+
+IMPORT_SCALING_JOURNEY.md
+
+# Local email previews / generated header asset (throwaway)
+sample_verification_email.html
+email_header_gradient.png
+
+MIGRATIONS.md

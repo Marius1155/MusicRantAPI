@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     APPLE_MUSIC_RATE_PER_SEC: float = 5.0       # global polite request rate (token bucket)
     APPLE_MUSIC_TOKEN_TTL_DAYS: int = 150       # developer-token lifetime (Apple max ~180d)
     APPLE_ENRICH_TTL_DAYS: int = 30             # re-check gate (skip if checked within this window)
+    # Artist photos (lazy, from Apple Music, re-hosted on Cloudinary). Apple artist art is
+    # square+framed, so we fetch a high-quality master and let Cloudinary serve it downscaled.
+    ARTIST_PHOTO_SIZE: int = 1000               # square master we request from Apple's artwork template
+    ARTIST_PHOTO_MISS_TTL_DAYS: int = 30        # retry gate when an artist has no photo yet
+    ARTIST_PHOTO_HIT_TTL_DAYS: int = 90         # refresh gate once a photo exists (artists rarely change it)
 
     # MusicBrainz
     MB_DUMP_S3_PREFIX: str = "mbdump/"
@@ -49,6 +54,177 @@ class Settings(BaseSettings):
 
     # Celery / import tuning
     IMPORT_BATCH_SIZE: int = 100
+
+    # transactional email (provider in app/integrations/email.py)
+    EMAIL_PROVIDER: str = "resend"              # "resend" | "sendgrid" | "ses" | "console"
+    EMAIL_FROM: str = "MusicRANT <noreply@musicrant.app>"
+    RESEND_API_KEY: str = ""
+    SENDGRID_API_KEY: str = ""                  # only if EMAIL_PROVIDER="sendgrid"
+
+    # signup verification codes (stored in Valkey, never Postgres)
+    EMAIL_CODE_TTL_MIN: int = 10               # how long a code is valid (Valkey TTL on every code)
+    EMAIL_CODE_MAX_ATTEMPTS: int = 5           # wrong tries before the code is burned
+    EMAIL_CODE_RESEND_COOLDOWN_SEC: int = 60   # min gap between resend requests
+
+    # Social sign-in (verified server-side against each provider's JWKS)
+    # Comma-separated so one backend accepts iOS + Android + Web client IDs.
+    GOOGLE_CLIENT_IDS: str = ""                 # OAuth client IDs (…apps.googleusercontent.com)
+    APPLE_CLIENT_IDS: str = ""                  # app bundle ID(s) + Service ID for web
+
+    # Account lifecycle / profile
+    ACCOUNT_DELETION_GRACE_DAYS: int = 30      # soft-deleted accounts are purged after this
+    USER_UPLOAD_FOLDER: str = "user_uploads"   # Cloudinary folder for profile/banner images
+    COVER_UPLOAD_FOLDER: str = "cover_uploads" # Cloudinary folder for user-submitted album covers
+    EVENT_UPLOAD_FOLDER: str = "event_uploads" # Cloudinary folder for admin event/series images
+    ARTIST_PHOTO_FOLDER: str = "artist_photos" # Cloudinary folder for lazy artist photos
+    ENABLE_DEV_ENDPOINTS: bool = False         # local-only debug routes (e.g. /dev/artist-photo)
+    YOUTUBE_API_KEY: str = ""                  # YouTube Data API v3 key (video metadata on import)
+    # Cloudinary moderation add-on ("" = off; e.g. "aws_rek", "webpurify").
+    # Costs per asset past the free quota (see CLAUDE.md media section).
+    IMAGE_MODERATION: str = ""
+
+    # Sessions / devices
+    MAX_DEVICES_PER_USER: int = 10             # concurrent sessions; oldest evicted past this
+
+    # Push notifications (Firebase Cloud Messaging, HTTP v1)
+    FCM_PROJECT_ID: str = ""
+    FCM_CREDENTIALS_JSON: str = ""             # service-account JSON contents (from Secrets Manager)
+    FCM_CREDENTIALS_PATH: str = ""             # alternative: path to the JSON file (local dev)
+
+    # Rate limiting (fixed-window, per client IP, in Valkey)
+    RATE_LIMIT_ENABLED: bool = True
+    LOGIN_MAX_FAILURES: int = 5                # failed logins before a temporary lock
+    LOGIN_LOCKOUT_SECONDS: int = 900           # how long the account/identifier stays locked
+
+    # Posts & reviews
+    POST_TEXT_LIMIT_FREE: int = 560
+    POST_TEXT_LIMIT_LOUD: int = 1000        # basic
+    POST_TEXT_LIMIT_DEAFENING: int = 2000   # pro
+    REVIEW_TEXT_LIMIT_FREE: int = 5000
+    REVIEW_TEXT_LIMIT_LOUD: int = 10000
+    REVIEW_TEXT_LIMIT_DEAFENING: int = 20000
+    SUBREVIEW_TEXT_LIMIT: int = 5000        # per category, flat (DEAFENING-only feature)
+    REVIEW_TITLE_LIMIT: int = 255
+    ORDERING_MAX_ITEMS: int = 50            # also: project reviews with >50 songs can't have a ranking
+    ORDERING_MIN_ITEMS: int = 2
+
+    # Post media (Cloudinary; either 1 gif OR 1 video OR up to 4 photos)
+    POST_UPLOAD_FOLDER: str = "post_media"
+    POST_MAX_PHOTOS: int = 4
+    POST_IMAGE_MAX_DIM: int = 2048          # incoming transform caps the stored master
+    POST_VIDEO_MAX_DIM: int = 1280
+    POST_VIDEO_MAX_SECONDS: int = 60
+    VIDEO_MODERATION: str = ""              # e.g. "aws_rek_video"; blank = off
+
+    # Notifications (in-app coalesced in Postgres; push throttle state in Redis)
+    NOTIF_PUSH_COOLDOWN_SEC: int = 900         # like digests: 15 min between pushes per target
+    NOTIF_REPLY_PUSH_COOLDOWN_SEC: int = 180   # replies are higher-value -> shorter cooldown
+    NOTIF_PUSH_STATE_TTL_SEC: int = 604800     # throttle state expires after a week of quiet
+    NOTIF_GLOBAL_PUSH_CAP: int = 1             # max pushes per recipient per window (across all content)
+    NOTIF_GLOBAL_PUSH_WINDOW_SEC: int = 60
+    NOTIF_RECENT_ACTORS: int = 3               # sampled names for "X, Y and N others"
+
+    # Mentions
+    MENTION_MAX_PER_POST: int = 10             # mentions that notify per post (extras render but don't ping)
+    MENTION_SUGGEST_LIMIT: int = 20            # picker default size (top affinity) and search cap
+
+    # Browse (discovery page; CDN-cached, non-personalized)
+    BROWSE_FEATURED_SIZE: int = 20             # featured rail size (mixed types, popularity-sorted)
+    BROWSE_POPULAR_SIZE: int = 40              # popular-now size (type-interleaved)
+    BROWSE_HOT_POSTS_SIZE: int = 30            # global hot posts pulled from Valkey
+
+    # Ads (client-side AdMob; server only exposes tunable cadence/enablement via /app-config)
+    ADS_ENABLED: bool = True                   # master kill-switch for in-feed ads
+    AD_FEED_INTERVAL: int = 10                 # free users see a native ad every N feed items
+
+    # Feed & recommendation (Stage-1 candidate pool + ranking; see CLAUDE.md)
+    FEED_TTL_SEC: int = 1800                    # current_feed list lifetime (30 min)
+    FEED_PAGE_SIZE: int = 30                    # items served per page
+    FEED_SEEN_MAX: int = 1500                   # capped per-user seen sorted set
+    # candidate-pool caps per bucket
+    FEED_IN_NETWORK_MAX: int = 750
+    FEED_NETWORK_LIKES_MAX: int = 225
+    FEED_GLOBAL_MAX: int = 30
+    FEED_DISCOVERY_TOP_ARTISTS: int = 20        # top artist affinities seeded into discovery
+    FEED_DISCOVERY_SIMILAR_PER_ARTIST: int = 3  # similar artists pulled per seed artist
+    FEED_DISCOVERY_REVIEWS_PER_ARTIST: int = 5  # hot reviews pulled per similar artist
+    FEED_IN_NETWORK_DAYS: int = 30              # how far back in-network posts are pulled
+    FEED_CELEBRITY_DAYS: int = 7                # window for celebrity (pull-on-read) posts
+    FEED_NETWORK_LIKES_DAYS: int = 30           # window for network-likes pull
+    FEED_CELEBRITY_FOLLOWERS: int = 10000       # followers above which an author is pulled, not fanned out
+    FEED_TOP_AFFINITY_USERS: int = 20           # most-interacted accounts seeding the network-likes bucket
+    # Phase 2 fan-out-on-write
+    FEED_FANOUT_TTL_SEC: int = 2592000          # 30d TTL on primary / network_likes / fans (reset on fetch)
+    FEED_NETWORK_LIKES_CELEBRITY_FOLLOWERS: int = 5000  # likers above this skip the network-likes push
+    FEED_CELEBRITY_MAX: int = 100               # cap on celebrity (pull-on-read) in-network posts
+    FEED_FANOUT_CHUNK: int = 500                # follower/fan ids per fan-out pipeline batch
+    # ranking factors
+    FEED_BUCKET_WEIGHT_IN_NETWORK: float = 1.5
+    FEED_BUCKET_WEIGHT_NETWORK_LIKES: float = 1.2
+    FEED_BUCKET_WEIGHT_DISCOVERY: float = 1.0
+    FEED_BUCKET_WEIGHT_GLOBAL: float = 0.8
+    FEED_RECENCY_DECAY_K: float = 0.1           # recency = 1 / (1 + k * hours_old)
+    FEED_CONTENT_BOOST: float = 1.2             # extra weight for discovery-bucket reviews
+    # diversity caps in the final list
+    FEED_MAX_PER_AUTHOR: int = 3
+    FEED_MAX_PER_ARTIST: int = 5                # reviews per artist (a review counts for all its artists)
+    # discovery per-artist hot-reviews cache
+    FEED_ARTIST_HOT_REVIEWS_SIZE: int = 100
+    FEED_ARTIST_HOT_REVIEWS_TTL_SEC: int = 86400   # 24h
+    # popularity (Reddit-hot) interaction weights: comment > repost > like
+    POPULARITY_WEIGHT_LIKE: float = 1.0
+    POPULARITY_WEIGHT_REPOST: float = 3.0
+    POPULARITY_WEIGHT_COMMENT: float = 4.0
+    # Review/reply "popular" ranking boosts (multiplicative on popularity_score). Premium
+    # gets a thumb on the scale; followed authors are lifted, top-affinity ones more so.
+    REVIEW_BOOST_LOUD: float = 1.15
+    REVIEW_BOOST_DEAFENING: float = 1.4
+    REVIEW_BOOST_FOLLOW: float = 1.6
+    REVIEW_BOOST_TOP_AFFINITY: float = 1.5      # extra factor, stacks on the follow boost
+    REVIEW_RANK_CANDIDATES: int = 300           # popularity-window size re-ranked in-app per page
+    PINNED_REVIEWS_CAP: int = 5                  # max posts/reviews a user can pin to their profile
+    # Messaging
+    MESSAGE_UPLOAD_FOLDER: str = "message_media"
+    MESSAGE_TEXT_MAX: int = 5000
+    MESSAGE_IMAGE_MAX_DIM: int = 2048
+    MESSAGE_VIDEO_MAX_DIM: int = 1280
+    MESSAGE_VIDEO_MAX_SECONDS: int = 60
+    MESSAGES_PAGE_SIZE: int = 30
+    CONVERSATIONS_PAGE_SIZE: int = 20
+    MAX_GROUP_PARTICIPANTS: int = 100
+    PRESENCE_TTL_SEC: int = 60                    # focus/presence heartbeat expiry in Redis
+    WS_HEARTBEAT_SEC: int = 25                    # server ping interval to keep the socket alive
+    # user-to-user affinity EMA: score = (1-alpha)*old + alpha*weight
+    AFFINITY_EMA_ALPHA: float = 0.08
+    AFFINITY_WEIGHT_LIKE: float = 1.0
+    AFFINITY_WEIGHT_REPOST: float = 3.0
+    AFFINITY_WEIGHT_COMMENT: float = 4.0
+    # global hot-posts Beat job
+    GLOBAL_HOT_WINDOW_DAYS: int = 7
+    GLOBAL_HOT_SIZE: int = 1000
+    GLOBAL_HOT_MAX_PER_ARTIST: int = 3          # diversity cap in the global viral set
+
+    # Bookmarks / reports
+    BOOKMARK_CATEGORY_CAP: int = 50            # folders per user
+    BOOKMARK_FOLDER_ITEM_CAP: int = 100        # bookmarks per folder
+    REPORT_REASON_MAX: int = 1000
+
+    # Sharing / deep links (served by app/api/links.py, behind Cloudflare)
+    APP_BASE_URL: str = "https://musicrant.app"
+    IOS_APP_ID: str = ""                        # "TEAMID.com.musicrant.app" (for apple-app-site-association)
+    IOS_APP_STORE_ID: str = ""                  # numeric App Store id (App Store URL)
+    ANDROID_PACKAGE_NAME: str = ""              # "app.musicrant" (assetlinks.json)
+    ANDROID_CERT_FINGERPRINTS: str = ""         # comma-separated SHA-256 signing fingerprints
+    APP_STORE_URL: str = "https://apps.apple.com/app/musicrant"
+    PLAY_STORE_URL: str = "https://play.google.com/store/apps/details?id=app.musicrant"
+    OG_SITE_NAME: str = "MusicRANT"
+    OG_SHARE_IMAGE_URL: str = ""               # PLACEHOLDER: paste the 1200x630 Cloudinary URL here
+
+    # Subscriptions (RevenueCat webhooks set the subscription_* columns)
+    REVENUECAT_WEBHOOK_AUTH: str = ""          # shared secret expected in the webhook Authorization header
+    REVENUECAT_ENTITLEMENT_BASIC: str = "loud"      # RevenueCat entitlement id for LOUD (basic)
+    REVENUECAT_ENTITLEMENT_PRO: str = "deafening"   # RevenueCat entitlement id for DEAFENING (pro)
+    FOUNDER_CUTOFF: str = ""                    # ISO date (YYYY-MM-DD); purchases on/before get is_founder. "" = disabled
 
 
 settings = Settings()

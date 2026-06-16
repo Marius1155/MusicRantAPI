@@ -1,3 +1,5 @@
+import time
+
 from redis.asyncio import Redis
 
 from app.core.config import settings
@@ -8,8 +10,19 @@ redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
 _REFRESH_TTL = REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
 
 
+# refresh tokens by jti, plus a per-user index for revoke-all
+# (password change, logout-all, account deletion)
+
+def _user_jtis_key(user_id: int) -> str:
+    return f"user:{user_id}:refresh_jtis"
+
+
 async def store_refresh_token(jti: str, user_id: int) -> None:
-    await redis.set(f"refresh:{jti}", user_id, ex=_REFRESH_TTL)
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.set(f"refresh:{jti}", user_id, ex=_REFRESH_TTL)
+        pipe.sadd(_user_jtis_key(user_id), jti)
+        pipe.expire(_user_jtis_key(user_id), _REFRESH_TTL)
+        await pipe.execute()
 
 
 async def is_refresh_token_valid(jti: str) -> bool:
@@ -18,3 +31,150 @@ async def is_refresh_token_valid(jti: str) -> bool:
 
 async def revoke_refresh_token(jti: str) -> None:
     await redis.delete(f"refresh:{jti}")
+
+
+async def revoke_all_refresh_tokens(user_id: int) -> None:
+    """Invalidate every refresh token for a user (forces re-login everywhere)."""
+    key = _user_jtis_key(user_id)
+    jtis = await redis.smembers(key)
+    async with redis.pipeline(transaction=True) as pipe:
+        for jti in jtis:
+            pipe.delete(f"refresh:{jti}")
+        pipe.delete(key)
+        await pipe.execute()
+
+
+# one-time codes (verification, password reset): HMAC-hashed in a Valkey hash
+# with an attempt counter and TTL
+
+def _emailverify_key(email: str) -> str:
+    return f"emailverify:{email.lower()}"
+
+
+def _pwreset_key(email: str) -> str:
+    return f"pwreset:{email.lower()}"
+
+
+def _emailchange_key(user_id: int) -> str:
+    return f"emailchange:{user_id}"
+
+
+def _cooldown_key(scope: str, ident: str) -> str:
+    return f"{scope}:cooldown:{ident}"
+
+
+async def _store_code(key: str, code_hash: str, extra: dict[str, str] | None = None) -> None:
+    ttl = settings.EMAIL_CODE_TTL_MIN * 60
+    mapping = {"hash": code_hash, "attempts": 0, **(extra or {})}
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.delete(key)
+        pipe.hset(key, mapping=mapping)
+        pipe.expire(key, ttl)
+        await pipe.execute()
+
+
+async def _get_code(key: str) -> dict[str, str] | None:
+    data = await redis.hgetall(key)
+    return data or None
+
+
+async def _incr_attempts(key: str) -> int:
+    return await redis.hincrby(key, "attempts", 1)
+
+
+# Email verification (signup)
+
+async def store_verification_code(email: str, code_hash: str) -> None:
+    await _store_code(_emailverify_key(email), code_hash)
+
+
+async def get_verification_code(email: str) -> tuple[str, int] | None:
+    data = await _get_code(_emailverify_key(email))
+    return (data["hash"], int(data.get("attempts", 0))) if data else None
+
+
+async def increment_verification_attempts(email: str) -> int:
+    return await _incr_attempts(_emailverify_key(email))
+
+
+async def clear_verification_code(email: str) -> None:
+    await redis.delete(_emailverify_key(email))
+
+
+# Password reset (logged-out)
+
+async def store_password_reset_code(email: str, code_hash: str) -> None:
+    await _store_code(_pwreset_key(email), code_hash)
+
+
+async def get_password_reset_code(email: str) -> tuple[str, int] | None:
+    data = await _get_code(_pwreset_key(email))
+    return (data["hash"], int(data.get("attempts", 0))) if data else None
+
+
+async def increment_password_reset_attempts(email: str) -> int:
+    return await _incr_attempts(_pwreset_key(email))
+
+
+async def clear_password_reset_code(email: str) -> None:
+    await redis.delete(_pwreset_key(email))
+
+
+# email change: also stores the pending new address
+
+async def store_email_change_code(user_id: int, new_email: str, code_hash: str) -> None:
+    await _store_code(_emailchange_key(user_id), code_hash, {"new_email": new_email.lower()})
+
+
+async def get_email_change(user_id: int) -> tuple[str, str, int] | None:
+    """Return (new_email, code_hash, attempts) for a pending change, or None."""
+    data = await _get_code(_emailchange_key(user_id))
+    if not data:
+        return None
+    return data["new_email"], data["hash"], int(data.get("attempts", 0))
+
+
+async def increment_email_change_attempts(user_id: int) -> int:
+    return await _incr_attempts(_emailchange_key(user_id))
+
+
+async def clear_email_change(user_id: int) -> None:
+    await redis.delete(_emailchange_key(user_id))
+
+
+# Resend cooldowns (shared across code types via a scope label).
+
+async def start_cooldown(scope: str, ident: str) -> None:
+    await redis.set(_cooldown_key(scope, ident), 1, ex=settings.EMAIL_CODE_RESEND_COOLDOWN_SEC)
+
+
+async def cooldown_remaining(scope: str, ident: str) -> int:
+    ttl = await redis.ttl(_cooldown_key(scope, ident))
+    return ttl if ttl and ttl > 0 else 0
+
+
+# Generic one-shot marker (atomic): True if newly claimed, False if already set.
+
+async def mark_once(key: str, ttl_seconds: int) -> bool:
+    return bool(await redis.set(key, 1, ex=ttl_seconds, nx=True))
+
+
+# Notification push throttle (ephemeral; loss = at most a stray/missed buzz).
+
+async def last_push_ts(key: str) -> float | None:
+    """Unix ts of the last push for a (recipient,type,target), or None."""
+    val = await redis.get(key)
+    return float(val) if val is not None else None
+
+
+async def mark_pushed(key: str, ttl_seconds: int) -> None:
+    await redis.set(key, time.time(), ex=ttl_seconds)
+
+
+async def push_cap_ok(recipient_id: int, limit: int, window_sec: int) -> bool:
+    """Global per-recipient push cap (fixed window). True if under the cap."""
+    key = f"pushcap:{recipient_id}"
+    n = await redis.incr(key)
+    if n == 1:
+        await redis.expire(key, window_sec)
+    return n <= limit

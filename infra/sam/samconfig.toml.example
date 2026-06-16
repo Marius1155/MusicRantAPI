@@ -1,0 +1,33 @@
+# Copy this to samconfig.toml (gitignored) and fill in real values before deploying.
+# samconfig.toml holds the live DatabaseUrl (with the DB password) and is never committed.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "musicrant-serverless"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_image_repos = true   # let SAM create/manage the ECR repo for the image
+region = "us-east-1"         # set to your region
+# Fill these in (or pass --parameter-overrides on the CLI). DatabaseUrl is set in a
+# SECOND deploy: first deploy creates the proxy, read the DBProxyEndpoint output,
+# then put the proxy host here and deploy again.
+parameter_overrides = [
+  "VpcSubnetIds=subnet-AAAA,subnet-BBBB",
+  "LambdaSecurityGroupId=sg-LAMBDA",
+  "DBProxySecurityGroupId=sg-PROXY",
+  "RdsDbInstanceIdentifier=musicrant-app-db",
+  "DBSecretArn=arn:aws:secretsmanager:us-east-1:ACCT:secret:musicrant/appdb-XXXX",
+  "DatabaseUrl=postgresql+asyncpg://USER:PASS@PROXY-ENDPOINT:5432/musicrant",
+  "MirrorDatabaseUrl=postgresql+asyncpg://unused:unused@localhost:5432/unused",
+  "EnrichmentQueueArn=arn:aws:sqs:us-east-1:ACCT:musicrant-enrichment",
+  "EnrichmentQueueUrl=https://sqs.us-east-1.amazonaws.com/ACCT/musicrant-enrichment",
+  "HighPriorityQueueArn=arn:aws:sqs:us-east-1:ACCT:musicrant-high-priority",
+  "HighPriorityQueueUrl=https://sqs.us-east-1.amazonaws.com/ACCT/musicrant-high-priority",
+  "EnrichmentReservedConcurrency=5",
+]

@@ -47,3 +47,6 @@ class ImportState(Base):
     last_full_import_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_replication_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_replication_error: Mapped[str] = mapped_column(Text, default="")
+    # High-water-mark for the dump-based incremental sync: rows in the mirror with
+    # last_updated after this were re-derived in the last run. Null until the first sync.
+    last_dump_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

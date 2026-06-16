@@ -15,3 +15,9 @@ kombu[sqs]==5.4.0
 boto3==1.38.0
 smart-open[s3]==7.1.0
 httpx==0.28.1
+firebase-admin==6.5.0
+colorthief==0.2.1
+Pillow==11.1.0
+
+# dev / test
+pytest==8.3.4

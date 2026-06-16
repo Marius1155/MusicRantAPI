@@ -1,0 +1,45 @@
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict
+
+from app.models.social import NotificationType
+
+
+class NotificationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    type: NotificationType
+    target_review_id: int
+    count: int
+    recent_actor_ids: list[int]
+    is_read: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class NotificationFeedResponse(BaseModel):
+    items: list[NotificationResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class UnreadCountResponse(BaseModel):
+    unread: int
+
+
+class MarkReadRequest(BaseModel):
+    ids: list[int] | None = None  # None -> mark all read
+
+
+class UserSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    display_name: str | None
+
+
+class RelationshipListResponse(BaseModel):
+    items: list[UserSummary]
