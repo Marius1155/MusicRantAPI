@@ -1,0 +1,38 @@
+# VCS / virtualenv / caches
+.git
+.gitignore
+.venv
+venv
+**/__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# local tooling (not for the image)
+.claude
+.idea
+.vscode
+graphify-out
+.graphify*
+.code-review-graph
+
+# secrets and local state (never in an image)
+.env
+*.env
+dump.rdb
+.full_import_checkpoint*
+.expected_tracks_checkpoint
+
+# docs / thesis / throwaway assets
+*.md
+*.pdf
+*.png
+*.html
+test_main.http
+
+# tests aren't needed at runtime
+tests
+
+# the Lambda image is built from its own Dockerfile
+infra

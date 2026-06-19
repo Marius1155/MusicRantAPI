@@ -21,6 +21,7 @@ from app.models.artist import Artist
 from app.models.feed import ArtistAffinity, UserAffinity
 from app.models.social import Review, ReviewArtist
 from app.models.user import User, user_follows
+from app.services.affinity import decayed_score_sql
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -279,9 +280,9 @@ async def _sync_user_affinity_cache(user_id: int) -> None:
     later like by one of those accounts fans out to this user. Runs off the interaction tx."""
     async with async_session_factory() as db:
         rows = (await db.execute(
-            select(UserAffinity.user_b, UserAffinity.score)
+            select(UserAffinity.user_b, decayed_score_sql())
             .where(UserAffinity.user_a == user_id)
-            .order_by(UserAffinity.score.desc())
+            .order_by(decayed_score_sql().desc())
             .limit(settings.FEED_TOP_AFFINITY_USERS)
         )).all()
 

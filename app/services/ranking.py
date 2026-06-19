@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.models.feed import UserAffinity
 from app.models.social import Review
 from app.models.user import SubscriptionTier, User, user_follows
+from app.services.affinity import decayed_score_sql
 
 _TIER_BOOST = {
     SubscriptionTier.BASIC: settings.REVIEW_BOOST_LOUD,
@@ -48,7 +49,7 @@ async def _viewer_context(
     )).scalars().all())
     top = set((await db.execute(
         select(UserAffinity.user_b).where(UserAffinity.user_a == viewer_id)
-        .order_by(UserAffinity.score.desc()).limit(settings.FEED_TOP_AFFINITY_USERS)
+        .order_by(decayed_score_sql().desc()).limit(settings.FEED_TOP_AFFINITY_USERS)
     )).scalars().all())
     return followed, top & author_ids
 

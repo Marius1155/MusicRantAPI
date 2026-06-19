@@ -15,6 +15,7 @@ from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.models.feed import UserAffinity
 from app.models.user import User
+from app.services.affinity import decayed_score_sql
 from app.schemas.review import MentionSuggestion, MentionSuggestionsResponse
 from app.search.fts import search_users
 from app.services.relationships import is_blocked_either
@@ -39,7 +40,7 @@ async def mention_suggestions(
         ids = (await db.execute(
             select(UserAffinity.user_b)
             .where(UserAffinity.user_a == current_user.id)
-            .order_by(UserAffinity.score.desc())
+            .order_by(decayed_score_sql().desc())
             .limit(limit)
         )).scalars().all()
         users = []

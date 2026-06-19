@@ -141,14 +141,17 @@ class Settings(BaseSettings):
     FEED_TTL_SEC: int = 1800                    # current_feed list lifetime (30 min)
     FEED_PAGE_SIZE: int = 30                    # items served per page
     FEED_SEEN_MAX: int = 1500                   # capped per-user seen sorted set
-    # candidate-pool caps per bucket
-    FEED_IN_NETWORK_MAX: int = 750
+    # candidate-pool caps per bucket (~1500 total: 43% in-network, 7% affinity-authored,
+    # 15% network-likes, 33% discovery, 2% global)
+    FEED_IN_NETWORK_MAX: int = 645
+    FEED_AFFINITY_AUTHORED_MAX: int = 105       # posts by top-affinity accounts you don't follow
     FEED_NETWORK_LIKES_MAX: int = 225
     FEED_GLOBAL_MAX: int = 30
     FEED_DISCOVERY_TOP_ARTISTS: int = 20        # top artist affinities seeded into discovery
     FEED_DISCOVERY_SIMILAR_PER_ARTIST: int = 3  # similar artists pulled per seed artist
-    FEED_DISCOVERY_REVIEWS_PER_ARTIST: int = 5  # hot reviews pulled per similar artist
+    FEED_DISCOVERY_REVIEWS_PER_ARTIST: int = 8  # hot reviews pulled per similar artist (20*3*8=480)
     FEED_IN_NETWORK_DAYS: int = 30              # how far back in-network posts are pulled
+    FEED_AFFINITY_AUTHORED_DAYS: int = 30       # window for the affinity-authored pull
     FEED_CELEBRITY_DAYS: int = 7                # window for celebrity (pull-on-read) posts
     FEED_NETWORK_LIKES_DAYS: int = 30           # window for network-likes pull
     FEED_CELEBRITY_FOLLOWERS: int = 10000       # followers above which an author is pulled, not fanned out
@@ -160,6 +163,7 @@ class Settings(BaseSettings):
     FEED_FANOUT_CHUNK: int = 500                # follower/fan ids per fan-out pipeline batch
     # ranking factors
     FEED_BUCKET_WEIGHT_IN_NETWORK: float = 1.5
+    FEED_BUCKET_WEIGHT_AFFINITY_AUTHORED: float = 1.3  # above network-likes, below an explicit follow
     FEED_BUCKET_WEIGHT_NETWORK_LIKES: float = 1.2
     FEED_BUCKET_WEIGHT_DISCOVERY: float = 1.0
     FEED_BUCKET_WEIGHT_GLOBAL: float = 0.8
@@ -194,11 +198,15 @@ class Settings(BaseSettings):
     MAX_GROUP_PARTICIPANTS: int = 100
     PRESENCE_TTL_SEC: int = 60                    # focus/presence heartbeat expiry in Redis
     WS_HEARTBEAT_SEC: int = 25                    # server ping interval to keep the socket alive
-    # user-to-user affinity EMA: score = (1-alpha)*old + alpha*weight
-    AFFINITY_EMA_ALPHA: float = 0.08
+    # user-to-user affinity: additive, time-decayed. On each interaction
+    # score = score*exp(-ln2 * dt / halflife) + weight; decayed again on read.
+    AFFINITY_HALFLIFE_DAYS: float = 14.0
     AFFINITY_WEIGHT_LIKE: float = 1.0
     AFFINITY_WEIGHT_REPOST: float = 3.0
     AFFINITY_WEIGHT_COMMENT: float = 4.0
+    # saturating squash for the ranking multiplier: mult = 1 + K * s/(s+C) (bounded 1..1+K)
+    AFFINITY_MULT_K: float = 4.0
+    AFFINITY_MULT_C: float = 8.0
     # global hot-posts Beat job
     GLOBAL_HOT_WINDOW_DAYS: int = 7
     GLOBAL_HOT_SIZE: int = 1000

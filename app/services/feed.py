@@ -1,7 +1,7 @@
 """Feed assembly (Phase 1, pull-based).
 
-Stage 1 collects a candidate pool from four buckets (in-network, network-likes,
-discovery, global viral), Stage 2 ranks it, Stage 3 filters + diversifies and stores the
+Stage 1 collects a candidate pool from five buckets (in-network, affinity-authored,
+network-likes, discovery, global viral), Stage 2 ranks it, Stage 3 filters + diversifies and stores the
 ranked id list in Redis to serve a page at a time. A reply's parent is embedded when the
 row is hydrated (ReviewResponse.parent), so replies carry their context without a separate
 feed row.
@@ -28,15 +28,18 @@ from app.models.artist import ArtistSimilarity
 from app.models.feed import ArtistAffinity, UserAffinity
 from app.models.social import Review, ReviewArtist, review_likes
 from app.models.user import User, UserBlock, UserMute, user_follows
+from app.services.affinity import affinity_multiplier, decayed_score, decayed_score_sql
 
 # Bucket labels (also the keys into the weight table).
 IN_NETWORK = "in_network"
+AFFINITY_AUTHORED = "affinity_authored"
 NETWORK_LIKES = "network_likes"
 DISCOVERY = "discovery"
 GLOBAL = "global"
 
 _BUCKET_WEIGHT = {
     IN_NETWORK: lambda: settings.FEED_BUCKET_WEIGHT_IN_NETWORK,
+    AFFINITY_AUTHORED: lambda: settings.FEED_BUCKET_WEIGHT_AFFINITY_AUTHORED,
     NETWORK_LIKES: lambda: settings.FEED_BUCKET_WEIGHT_NETWORK_LIKES,
     DISCOVERY: lambda: settings.FEED_BUCKET_WEIGHT_DISCOVERY,
     GLOBAL: lambda: settings.FEED_BUCKET_WEIGHT_GLOBAL,
@@ -76,6 +79,7 @@ async def collect_candidates(db: AsyncSession, user_id: int) -> list[tuple[int, 
     candidate ROW id (a repost id stays a repost). Dedup happens after hydration."""
     out: list[tuple[int, str]] = []
     out += [(i, IN_NETWORK) for i in await _in_network(db, user_id)]
+    out += [(i, AFFINITY_AUTHORED) for i in await _affinity_authored(db, user_id)]
     out += [(i, NETWORK_LIKES) for i in await _network_likes(db, user_id)]
     out += [(i, DISCOVERY) for i in await _discovery(db, user_id)]
     out += [(i, GLOBAL) for i in await _global_viral()]
@@ -143,6 +147,30 @@ async def _celebrity_posts(db: AsyncSession, user_id: int) -> list[int]:
     return list(rows)
 
 
+async def _affinity_authored(db: AsyncSession, user_id: int) -> list[int]:
+    """Recent posts authored by the user's top-affinity accounts they do NOT follow (followed
+    ones are already in-network). Pull-based."""
+    followed = select(user_follows.c.followed_id).where(user_follows.c.follower_id == user_id)
+    top = (
+        select(UserAffinity.user_b)
+        .where(UserAffinity.user_a == user_id, UserAffinity.user_b.not_in(followed))
+        .order_by(decayed_score_sql().desc())
+        .limit(settings.FEED_TOP_AFFINITY_USERS)
+    )
+    window = datetime.now(timezone.utc) - timedelta(days=settings.FEED_AFFINITY_AUTHORED_DAYS)
+    rows = (await db.execute(
+        select(Review.id)
+        .where(
+            Review.user_id.in_(top),
+            Review.is_deleted.is_(False),
+            Review.date_created >= window,
+        )
+        .order_by(Review.date_created.desc())
+        .limit(settings.FEED_AFFINITY_AUTHORED_MAX)
+    )).scalars().all()
+    return list(rows)
+
+
 async def _network_likes(db: AsyncSession, user_id: int) -> list[int]:
     """Posts the user's top-affinity accounts liked - from the materialized network_likes
     ZSET (fan-out-on-like), rebuilt from Postgres on a miss."""
@@ -159,7 +187,7 @@ async def _rebuild_network_likes(db: AsyncSession, user_id: int) -> list[int]:
     (review_likes records the like on the original, so these are always originals)."""
     top = select(UserAffinity.user_b).where(
         UserAffinity.user_a == user_id
-    ).order_by(UserAffinity.score.desc()).limit(settings.FEED_TOP_AFFINITY_USERS)
+    ).order_by(decayed_score_sql().desc()).limit(settings.FEED_TOP_AFFINITY_USERS)
     liked = select(review_likes.c.review_id).where(review_likes.c.user_id.in_(top))
     window = datetime.now(timezone.utc) - timedelta(days=settings.FEED_NETWORK_LIKES_DAYS)
     rows = (await db.execute(
@@ -388,22 +416,27 @@ async def generate_feed(db: AsyncSession, user_id: int) -> int:
     already_seen = await get_seen(user_id)
     filtered = [c for c in candidates if passes_hard_filters(c, blocked, muted, already_seen, user_id)]
 
-    # Ranking: affinity prefetched in one query (author = reposter for reposts).
+    # Ranking: affinity prefetched in one query (author = reposter for reposts), decayed on
+    # read so a cold pair fades even if it was never written again.
     author_ids = {c.author_id for c in filtered}
-    affinity = dict((await db.execute(
-        select(UserAffinity.user_b, UserAffinity.score).where(
-            UserAffinity.user_a == user_id, UserAffinity.user_b.in_(author_ids or {-1})
-        )
-    )).all())
     now = datetime.now(timezone.utc)
+    affinity = {
+        ub: decayed_score(sc, ua, now) for ub, sc, ua in (await db.execute(
+            select(UserAffinity.user_b, UserAffinity.score, UserAffinity.updated_at).where(
+                UserAffinity.user_a == user_id, UserAffinity.user_b.in_(author_ids or {-1})
+            )
+        )).all()
+    }
 
     def score(c: Candidate) -> float:
         hours_old = (now - c.row.date_created).total_seconds() / 3600
         boost = settings.FEED_CONTENT_BOOST if (
             c.source == DISCOVERY and c.original.content_type is not None
         ) else 1.0
+        # squash the decayed affinity into the (1 + affinity) factor rank_score expects
+        affinity_factor = affinity_multiplier(affinity.get(c.author_id, 0.0)) - 1.0
         return rank_score(
-            c.original.popularity_score, affinity.get(c.author_id, 0.0),
+            c.original.popularity_score, affinity_factor,
             _BUCKET_WEIGHT[c.source](), recency(hours_old), boost,
         )
 

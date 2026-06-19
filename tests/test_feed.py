@@ -7,8 +7,11 @@ DB/Redis-bound pipeline (collect_candidates, generate_feed) is left for an integ
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from app.core.config import settings
 from app.services import feed
+from app.services.affinity import affinity_multiplier, decayed_score
 from app.services.feed import Candidate
 from app.services.popularity import hot_score, review_hot_score, review_term, weighted_interactions
 from app.workers.feed_tasks import affinity_score, diversify_by_artist
@@ -55,6 +58,38 @@ def test_affinity_score_rises_with_rating_and_coverage():
 
 def test_affinity_score_decays_with_time():
     assert affinity_score(4.0, 3, 10, 365) < affinity_score(4.0, 3, 10, 0)
+
+
+# User-to-user affinity: additive time-decay + squash
+
+def test_decayed_score_halves_after_one_half_life():
+    h = settings.AFFINITY_HALFLIFE_DAYS
+    older = NOW - timedelta(days=h)
+    assert decayed_score(8.0, older, NOW) == pytest.approx(4.0)
+
+
+def test_decayed_score_no_decay_for_a_fresh_pair():
+    assert decayed_score(4.0, NOW, NOW) == 4.0
+
+
+def test_decayed_score_keeps_decaying_over_more_time():
+    h = settings.AFFINITY_HALFLIFE_DAYS
+    one = decayed_score(8.0, NOW - timedelta(days=h), NOW)
+    two = decayed_score(8.0, NOW - timedelta(days=2 * h), NOW)
+    assert two < one < 8.0
+
+
+def test_affinity_multiplier_is_bounded_and_monotonic():
+    assert affinity_multiplier(0.0) == 1.0
+    # bounded in [1, 1+K], rising with the score
+    assert affinity_multiplier(4.0) < affinity_multiplier(12.0)
+    assert affinity_multiplier(1e9) < 1.0 + settings.AFFINITY_MULT_K + 1e-6
+    assert affinity_multiplier(1e9) > 1.0 + settings.AFFINITY_MULT_K - 0.01
+
+
+def test_affinity_multiplier_burst_beats_single_interaction():
+    # 3 quick comments (score 12) lift content more than a single one (score 4)
+    assert affinity_multiplier(12.0) > affinity_multiplier(4.0) > 1.0
 
 
 # Ranking
@@ -110,6 +145,18 @@ def test_dedup_collapses_a_repost_and_the_original_to_one_keeping_first_bucket()
     c = out[0]
     assert c.source == feed.IN_NETWORK          # the in-network repost won
     assert c.author_id == 9 and c.original_id == 1  # reposter is author; underlying content is the original
+
+
+def test_dedup_in_network_beats_affinity_authored_for_a_followed_top_affinity_author():
+    # someone you follow AND interact with is collected by both buckets; in-network wins
+    post = _review(1, user=5)
+    raw = [(1, feed.IN_NETWORK), (1, feed.AFFINITY_AUTHORED)]
+    out = feed.dedup_candidates(raw, {1: post}, {1: post})
+    assert len(out) == 1 and out[0].source == feed.IN_NETWORK
+
+
+def test_affinity_authored_bucket_has_a_ranking_weight():
+    assert feed._BUCKET_WEIGHT[feed.AFFINITY_AUTHORED]() == settings.FEED_BUCKET_WEIGHT_AFFINITY_AUTHORED
 
 
 def test_dedup_drops_a_repost_whose_target_is_missing():
