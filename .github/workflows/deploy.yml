@@ -1,0 +1,53 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write   # assume the AWS role via OIDC
+  contents: read
+
+env:
+  AWS_REGION: eu-central-1
+  ECR_REPO: 314415809566.dkr.ecr.eu-central-1.amazonaws.com/musicrant
+  CLUSTER: musicrant
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # dummy values so Settings() and the redis client construct; tests use fakes, no real connections
+      DATABASE_URL: postgresql+asyncpg://u:p@localhost:5432/test
+      MIRROR_DATABASE_URL: postgresql+asyncpg://u:p@localhost:5432/test
+      REDIS_URL: redis://localhost:6379/0
+      SECRET_KEY: ci-test-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::314415809566:role/musicrant-github-actions
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push image
+        run: |
+          docker build -t $ECR_REPO:latest -t $ECR_REPO:${{ github.sha }} .
+          docker push $ECR_REPO:latest
+          docker push $ECR_REPO:${{ github.sha }}
+      - name: Redeploy services
+        run: |
+          for svc in musicrant-api musicrant-worker musicrant-beat; do
+            aws ecs update-service --cluster $CLUSTER --service $svc --force-new-deployment --region $AWS_REGION
+          done

@@ -1,6 +1,9 @@
 # SAM deploy config (holds the live DatabaseUrl with DB password; .example is tracked)
 infra/sam/samconfig.toml
 
+# Local file used to seed the Secrets Manager secret (holds prod env values)
+aws-secrets.json
+
 # macOS
 .DS_Store
 

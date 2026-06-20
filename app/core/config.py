@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     SQS_IMPORT_URL: str = ""
     # Lazy on-access enrichment queue: Apple Music lookups + Cloudinary cover uploads.
     SQS_ENRICHMENT_URL: str = ""
+    # True: enrichment runs on the Celery worker and crons run on Celery Beat (lean/no-NAT).
+    # False: enrichment producers send raw JSON to the SQS queue for the Lambda consumer,
+    # and the crons move to EventBridge (production path; needs NAT + RDS Proxy).
+    JOBS_VIA_CELERY: bool = True
 
     # Apple Music API (lazy enrichment: previews + canonical links)
     APPLE_MUSIC_KEY_ID: str = ""

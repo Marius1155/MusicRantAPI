@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from app.core.config import settings
 from app.core.sqs import send_enrichment
 from app.integrations.apple_music import AppleRateLimited
 from app.integrations.cloudinary_uploads import CloudinaryError
@@ -21,7 +22,10 @@ def enqueue_artist_photo(
     force: bool = False,
 ) -> None:
     if force or artist_photo_due(checked_at, has_photo):
-        send_enrichment("fetch_artist_photo", artist_id)
+        if settings.JOBS_VIA_CELERY:
+            fetch_artist_photo.delay(artist_id)
+        else:
+            send_enrichment("fetch_artist_photo", artist_id)
 
 
 @celery_app.task(

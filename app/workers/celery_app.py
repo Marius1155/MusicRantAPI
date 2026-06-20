@@ -54,17 +54,35 @@ celery_app.conf.update(
     result_backend=None,           # fire-and-forget; no result storage needed
     worker_prefetch_multiplier=1,  # important: don't prefetch for long-running import tasks
     task_acks_late=True,           # re-queue task if worker crashes mid-execution
-    # The housekeeping crons (purge accounts, artist similarity, comp expiry, trial
-    # reminders, global-hot refresh) and the lazy enrichment tasks moved to Lambda:
-    # EventBridge Scheduler -> cron Lambda, and the enrichment SQS queue -> enrichment
-    # Lambda (see infra/). Only mb-replication stays on Beat (import-category, heavy).
-    beat_schedule={
-        "mb-replication-hourly": {
-            "task": "app.workers.import_tasks.process_mb_replication",
-            "schedule": crontab(minute=5),   # fires at :05 past each hour
-            "options": {"queue": "import"},
-        },
-    },
+    # Housekeeping crons. With JOBS_VIA_CELERY (thesis, lean/no-NAT) they run on Beat; in
+    # production set JOBS_VIA_CELERY=false and they move to EventBridge -> cron Lambda.
+    # Dump-based MB derivation is always run manually from the EC2 (sync_from_dump.py).
+    beat_schedule=(
+        {
+            "purge-deleted-accounts": {
+                "task": "app.workers.account_tasks.purge_deleted_accounts",
+                "schedule": crontab(hour=3, minute=30),
+            },
+            "expire-comped-subscriptions": {
+                "task": "app.workers.subscription_tasks.expire_comped_subscriptions",
+                "schedule": crontab(hour=3, minute=45),
+            },
+            "notify-expiring-trials": {
+                "task": "app.workers.subscription_tasks.notify_expiring_trials",
+                "schedule": crontab(hour=16, minute=0),
+            },
+            "refresh-global-hot-posts": {
+                "task": "app.workers.feed_tasks.refresh_global_hot_posts",
+                "schedule": crontab(minute="*/15"),
+            },
+            "refresh-artist-similarity": {
+                "task": "app.workers.similarity_tasks.refresh_artist_similarity",
+                "schedule": crontab(hour=4, minute=0),
+            },
+        }
+        if settings.JOBS_VIA_CELERY
+        else {}
+    ),
 )
 
 

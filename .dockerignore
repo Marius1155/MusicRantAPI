@@ -20,6 +20,7 @@ graphify-out
 # secrets and local state (never in an image)
 .env
 *.env
+aws-secrets.json
 dump.rdb
 .full_import_checkpoint*
 .expected_tracks_checkpoint

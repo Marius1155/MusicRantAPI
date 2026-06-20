@@ -42,14 +42,20 @@ def enqueue_song_enrichment(
     song_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or apple_enrichment_due(checked_at):
-        send_enrichment("enrich_song", song_id)
+        if settings.JOBS_VIA_CELERY:
+            enrich_song.delay(song_id)
+        else:
+            send_enrichment("enrich_song", song_id)
 
 
 def enqueue_album_enrichment(
     project_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or apple_enrichment_due(checked_at):
-        send_enrichment("enrich_album", project_id)
+        if settings.JOBS_VIA_CELERY:
+            enrich_album.delay(project_id)
+        else:
+            send_enrichment("enrich_album", project_id)
 
 
 # Tasks
