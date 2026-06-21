@@ -1,10 +1,17 @@
 """Postgres full-text + trigram search over the searchable models.
 
 Every model carries a `search_text` column with a GIN tsvector index (FTS) plus a GIN
-trigram index on immutable_unaccent(search_text) (fuzzy). A query matches on either and is
-ranked by ts_rank + trigram similarity, so the OR lets Postgres bitmap-OR both indexes.
+trigram index on immutable_unaccent(search_text) (fuzzy).
+
+Two-phase, for speed on the multi-million-row catalog tables:
+  1. Prefix FTS (`word:*`) - fast and handles both full and still-being-typed words.
+  2. Trigram word_similarity - only as a typo fallback, run when phase 1 is thin.
+Running the trigram on every search (the old behavior) cost ~1s/table because the GIN
+trigram scan touches huge posting lists; the prefix FTS path is index-bound and cheap.
 """
 from __future__ import annotations
+
+import re
 
 from sqlalchemy import func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,16 +42,35 @@ def _unaccent(value):
     return func.immutable_unaccent(value)
 
 
-def _match(model, tsquery, qq):
-    return or_(
-        model.search_vector.op("@@")(tsquery),
-        _unaccent(model.search_text).op("%")(qq),
+def _prefix_tsquery(query: str):
+    """Build a prefix tsquery from raw input: each word becomes a `word:*` term, ANDed,
+    so 'ariana gra' still matches 'ariana grande' mid-type. Tokens are alphanumeric runs
+    (no to_tsquery operators can leak in); 1-char tokens stay exact to avoid pathological
+    prefix expansion. Returns None when the query has no usable tokens."""
+    tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+    if not tokens:
+        return None
+    terms = " & ".join(f"{t}:*" if len(t) >= 2 else t for t in tokens)
+    # immutable_unaccent only strips accents from the lexemes; the :* and & survive.
+    return func.to_tsquery("simple", _unaccent(terms))
+
+
+def _fts_only(model, prefix_tsq):
+    """Fast path: prefix full-text match, ranked by ts_rank."""
+    return (
+        model.search_vector.op("@@")(prefix_tsq),
+        func.ts_rank(model.search_vector, prefix_tsq),
     )
 
 
-def _score(model, tsquery, qq):
-    return func.ts_rank(model.search_vector, tsquery) + func.similarity(
-        _unaccent(model.search_text), qq
+def _with_fuzzy(model, prefix_tsq, qq):
+    """Typo fallback: prefix FTS OR word_similarity (<%), ranked by ts_rank + word_similarity.
+    word_similarity matches the query against a contiguous extent of the text, so it stays
+    selective; plain similarity (%) matched a third of the catalog on common trigrams."""
+    where, score = _fts_only(model, prefix_tsq)
+    return (
+        or_(where, qq.op("<%")(_unaccent(model.search_text))),
+        score + func.word_similarity(qq, _unaccent(model.search_text)),
     )
 
 
@@ -57,50 +83,61 @@ async def search(
     offset: int = 0,
     extra_where=None,
 ) -> list:
-    """Search one model by full-text rank plus trigram similarity, accent-insensitive."""
-    q = (query or "").strip()
-    if not q:
+    """Search one model: prefix FTS first (fast), trigram typo-fallback only if that's thin."""
+    prefix_tsq = _prefix_tsquery(query or "")
+    if prefix_tsq is None:
         return []
-    qq = _unaccent(q)
-    tsquery = func.websearch_to_tsquery("simple", qq)
-    stmt = (
-        select(model)
-        .where(_match(model, tsquery, qq))
-        .order_by(_score(model, tsquery, qq).desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    for cond in extra_where or []:
-        stmt = stmt.where(cond)
-    return list((await session.execute(stmt)).scalars())
+    qq = _unaccent((query or "").strip())
+
+    async def run(fuzzy: bool) -> list:
+        where, score = (
+            _with_fuzzy(model, prefix_tsq, qq) if fuzzy else _fts_only(model, prefix_tsq)
+        )
+        stmt = select(model).where(where)
+        for cond in extra_where or []:
+            stmt = stmt.where(cond)
+        stmt = stmt.order_by(score.desc()).limit(limit).offset(offset)
+        return list((await session.execute(stmt)).scalars())
+
+    rows = await run(fuzzy=False)
+    if len(rows) >= limit or offset > 0:
+        return rows
+    return await run(fuzzy=True)
 
 
 async def search_music(
     session: AsyncSession, query: str, *, limit: int = DEFAULT_LIMIT, offset: int = 0
 ) -> list[tuple[str, int]]:
-    """Blended catalog search: returns (content_type, id) ranked across all music types,
-    most relevant first. One UNION ALL query; each branch hits its own GIN indexes."""
-    q = (query or "").strip()
-    if not q:
+    """Blended catalog search: (content_type, id) ranked across all music types. Prefix FTS
+    first (one UNION ALL hitting each table's tsvector index), trigram typo-fallback if thin."""
+    prefix_tsq = _prefix_tsquery(query or "")
+    if prefix_tsq is None:
         return []
-    qq = _unaccent(q)
-    tsquery = func.websearch_to_tsquery("simple", qq)
-    branches = [
-        select(
-            literal(label).label("type"),
-            model.id.label("id"),
-            _score(model, tsquery, qq).label("score"),
-        ).where(_match(model, tsquery, qq))
-        for label, model in MUSIC_TARGETS
-    ]
-    combined = union_all(*branches).subquery()
-    stmt = (
-        select(combined.c.type, combined.c.id)
-        .order_by(combined.c.score.desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    return [(t, i) for t, i in (await session.execute(stmt)).all()]
+    qq = _unaccent((query or "").strip())
+
+    async def run(fuzzy: bool) -> list[tuple[str, int]]:
+        branches = []
+        for label, model in MUSIC_TARGETS:
+            where, score = (
+                _with_fuzzy(model, prefix_tsq, qq) if fuzzy else _fts_only(model, prefix_tsq)
+            )
+            branches.append(
+                select(literal(label).label("type"), model.id.label("id"), score.label("score"))
+                .where(where)
+            )
+        combined = union_all(*branches).subquery()
+        stmt = (
+            select(combined.c.type, combined.c.id)
+            .order_by(combined.c.score.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return [(t, i) for t, i in (await session.execute(stmt)).all()]
+
+    rows = await run(fuzzy=False)
+    if len(rows) >= limit or offset > 0:
+        return rows
+    return await run(fuzzy=True)
 
 
 async def search_albums(session: AsyncSession, q: str, **kw) -> list:
