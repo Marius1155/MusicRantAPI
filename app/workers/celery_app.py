@@ -87,5 +87,18 @@ celery_app.conf.update(
 
 
 def run_async(coro) -> None:
-    """Run an async coroutine from a sync Celery task."""
-    asyncio.run(coro)
+    """Run an async coroutine from a sync Celery task.
+
+    Each call uses a fresh event loop, so we dispose the DB engines afterward: pooled
+    asyncpg connections are bound to the loop that opened them, and reusing one under the
+    next task's loop raises "another operation is in progress".
+    """
+    from app.core.database import dispose_engines
+
+    async def _run():
+        try:
+            await coro
+        finally:
+            await dispose_engines()
+
+    asyncio.run(_run())

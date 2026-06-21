@@ -63,3 +63,13 @@ class Base(DeclarativeBase):
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with async_session_factory() as session:
         yield session
+
+
+async def dispose_engines() -> None:
+    """Drop pooled connections. asyncpg connections are bound to the event loop that
+    opened them, so a Celery task that runs on a fresh loop per call (asyncio.run) must
+    not reuse a connection pooled under a previous, now-closed loop. Disposing after each
+    task makes the next one open fresh connections on its own loop."""
+    await engine.dispose()
+    if _mirror_engine is not None:
+        await _mirror_engine.dispose()
