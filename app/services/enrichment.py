@@ -8,10 +8,12 @@ a search or a page load.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.models.artist import Artist
 from app.workers.apple_tasks import enqueue_album_enrichment, enqueue_song_enrichment
@@ -20,12 +22,42 @@ from app.workers.cover_tasks import enqueue_cover_upload
 
 logger = logging.getLogger(__name__)
 
+# Hold references to in-flight fire-and-forget tasks; asyncio only weak-refs scheduled
+# tasks, so without this they could be GC'd mid-publish.
+_pending: set[asyncio.Task] = set()
 
-def _safe(fn, *args, **kwargs) -> None:
+
+def _run_inline(fn, *args, **kwargs) -> None:
     try:
         fn(*args, **kwargs)
     except Exception:  # never let an enrichment enqueue break a read
         logger.warning("enrichment enqueue failed", exc_info=True)
+
+
+def _safe(fn, *args, **kwargs) -> None:
+    """Enqueue without blocking the caller.
+
+    The enqueue does blocking network I/O (publishing to the SQS broker). These triggers
+    fire from read endpoints running on the async event loop, so doing it inline freezes
+    the loop and can stall the whole request (and collide with the request's in-flight DB
+    connection). When a loop is running we offload to a thread and fire-and-forget; with no
+    running loop (sync/worker contexts) we just run it inline.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _run_inline(fn, *args, **kwargs)
+        return
+
+    async def _bg() -> None:
+        try:
+            await run_in_threadpool(fn, *args, **kwargs)
+        except Exception:
+            logger.warning("enrichment enqueue failed", exc_info=True)
+
+    task = loop.create_task(_bg())
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
 
 
 def trigger_artist(artist) -> None:
