@@ -35,7 +35,7 @@ class ProjectCore(ReviewDistribution):
     record_label: str | None
     number_of_songs: int
     expected_track_count: int | None
-    popularity_score: int
+    popularity_score: float
     is_featured: bool
     featured_message: str
     spotify: str | None
@@ -71,7 +71,7 @@ class MusicVideoCore(ReviewDistribution, Colors12):
     youtube_id: str | None
     youtube: str
     thumbnail: str | None
-    popularity_score: int
+    popularity_score: float
     is_featured: bool
     featured_message: str
 
@@ -93,7 +93,7 @@ class PerformanceCore(ReviewDistribution, Colors12):
     youtube: str
     thumbnail: str | None
     event_id: int | None
-    popularity_score: int
+    popularity_score: float
     is_featured: bool
     featured_message: str
 

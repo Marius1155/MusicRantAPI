@@ -147,7 +147,7 @@ class ProjectSummary(BaseModel):
     release_date: str
     reviews_count: int
     star_average: float
-    popularity_score: int
+    popularity_score: float
     artists: list[ArtistRef] = []
     cover: CoverRef | None = None
 
@@ -171,7 +171,7 @@ class MusicVideoSummary(Colors12):
     thumbnail: str | None
     reviews_count: int
     star_average: float
-    popularity_score: int
+    popularity_score: float
 
 
 class PerformanceSummary(Colors12):
@@ -185,7 +185,7 @@ class PerformanceSummary(Colors12):
     event_id: int | None
     reviews_count: int
     star_average: float
-    popularity_score: int
+    popularity_score: float
 
 
 class EventSummary(Colors12):
@@ -200,7 +200,7 @@ class EventSummary(Colors12):
     series_id: int | None
     reviews_count: int
     star_average: float
-    popularity_score: int
+    popularity_score: float
 
 
 class EventSeriesSummary(Colors12):

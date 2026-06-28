@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
     # required; no default so a missing/broken .env fails loudly
-    ALLOW_SELF_TIER_SWITCH: bool = False
+    ALLOW_SELF_TIER_SWITCH: bool = True
     DATABASE_URL: str
     MIRROR_DATABASE_URL: str            # MusicBrainz mirror (read-only for us)
     # Schema the mirror's tables live in (mbdata/mbslave default is "musicbrainz").
