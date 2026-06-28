@@ -25,7 +25,7 @@ async def get_feed(
     db: AsyncSession = Depends(get_db),
 ):
     rows, next_cursor, version = await feed_service.serve(db, current_user.id, cursor, refresh)
-    items = [await build_review_response(db, r) for r in rows]
+    items = [await build_review_response(db, r, current_user) for r in rows]
     return FeedResponse(items=items, next_cursor=next_cursor, version=version)
 
 
@@ -39,6 +39,6 @@ async def get_following_feed(
 ):
     """Reverse-chronological timeline of top-level posts/reviews from people you follow."""
     rows = await feed_service.following_feed(db, current_user.id, cursor=cursor, limit=limit)
-    items = [await build_review_response(db, r) for r in rows]
+    items = [await build_review_response(db, r, current_user) for r in rows]
     next_cursor = rows[-1].id if len(rows) == limit else None
     return FollowingFeedResponse(items=items, next_cursor=next_cursor)

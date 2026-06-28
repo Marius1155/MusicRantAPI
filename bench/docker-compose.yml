@@ -1,0 +1,40 @@
+# Throwaway local stack for the feed-benchmark thesis work.
+# Postgres holds a ~198k-project catalog subset + synthetic social data;
+# Redis is the warm-arm cache. Nuke everything with `docker compose down -v`.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: musicrant_bench
+    ports:
+      - "5544:5432"
+    shm_size: 1gb
+    command:
+      - "-c"
+      - "shared_buffers=1GB"
+      - "-c"
+      - "work_mem=64MB"
+      - "-c"
+      - "maintenance_work_mem=1GB"
+      - "-c"
+      - "max_wal_size=4GB"
+      - "-c"
+      - "checkpoint_timeout=30min"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "pg_stat_statements.max=10000"
+      - "-c"
+      - "pg_stat_statements.track=all"
+    volumes:
+      - bench_pg:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    ports:
+      - "6399:6379"
+
+volumes:
+  bench_pg:

@@ -111,6 +111,15 @@ class ProjectRef(BaseModel):
     artists: list[ArtistRef] = []
 
 
+class OrderingObject(BaseModel):
+    """The catalog object an ordering item points at, resolved for display: a title, an
+    optional image (cover/thumbnail/picture), and the credited artists for music types
+    (empty for events/series/artists, whose name alone is enough)."""
+    title: str
+    image: str | None = None
+    artists: list[ArtistRef] = []
+
+
 # Card summaries (list items)
 
 class SongSummary(BaseModel):
@@ -125,6 +134,9 @@ class SongSummary(BaseModel):
     star_average: float
     artists: list[ArtistCredit] = []
     top_genre: GenreRef | None = None
+    # The project (most songs) this song appears on; songs have no detail view, so the
+    # client opens this project instead. None only if the song has no project link.
+    project_id: int | None = None
 
 
 class ProjectSummary(BaseModel):

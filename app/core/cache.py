@@ -3,6 +3,18 @@
 Detail + list endpoints are unauthenticated and public, so the edge can cache them.
 Each paginated page (a distinct ?limit&offset URL) is its own cache entry, so a "see
 more" request only ever reads one page from the DB. User-specific endpoints opt out.
+
+For Cloudflare to actually cache these (origin headers alone are not enough):
+1. A **Cache Rule** in the Cloudflare dashboard must mark the catalog paths
+   eligible: match `http.request.uri.path` against the `cache_public` routes
+   (`/projects/*`, `/artists/*`, `/events*`, `/event-series*`, `/music-videos/*`,
+   `/performances/*`, `/covers/*`, `/browse`, `/search/*`, `/app-config`) with
+   "Eligible for cache" + "Respect origin TTL". Cloudflare does not cache
+   extensionless/JSON paths by default.
+2. Requests must carry **no `Authorization` header** (Cloudflare bypasses cache for
+   authed requests). The mobile client strips the bearer token on exactly these
+   viewer-independent GETs (see HttpClientFactory.isCacheablePublicGet); keep the
+   two lists in sync. Anything viewer-dependent stays authed + `cache_private`.
 """
 from __future__ import annotations
 

@@ -32,17 +32,20 @@ from app.models.event import Event
 from app.models.mixins import build_search_text
 from app.models.music import ProjectSong, Song
 from app.models.social import (
-    MediaKind, RankedItem, RankedList, Review, ReviewArtist, ReviewMedia, ReviewMention,
+    Bookmark, MediaKind, RankedItem, RankedList, Review, ReviewArtist, ReviewMedia, ReviewMention,
     SubReview, review_likes,
 )
 from app.models.user import SubscriptionTier, User, user_follows
+from app.schemas.common import Colors12
 from app.schemas.review import (
     CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest,
     MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
-    OrderingItemResponse, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
+    OrderingItemResponse, PostAuthor, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
     SignedUpload, SongRankingEntry, SongRankingResponse, SubReviewResponse,
 )
 from app.services import ratings
+from app.services.catalog.orderings import resolve_orderings
+from app.services.profile_colors import effective_theme_colors
 from app.services.ranking import rank_reviews
 from app.services.affinity import bump_user_affinity
 from app.services.mentions import sync_review_mentions
@@ -96,8 +99,43 @@ def _kind(review: Review) -> str:
     return "reply" if review.parent_id is not None else "post"
 
 
+def _post_author(user: User | None) -> PostAuthor | None:
+    if user is None:
+        return None
+    return PostAuthor(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        profile_picture=user.profile_picture,
+        subscription_tier=user.subscription_tier.value,
+        is_founder=user.is_founder,
+        colors=Colors12(**effective_theme_colors(user)),
+    )
+
+
+async def _viewer_flags(
+    db: AsyncSession, review: Review, viewer: User | None
+) -> tuple[bool, bool, bool]:
+    """(liked, reposted, bookmarked) for this viewer; all False when logged out."""
+    if viewer is None:
+        return False, False, False
+    liked = bool(await db.scalar(
+        select(exists().where(
+            review_likes.c.user_id == viewer.id, review_likes.c.review_id == review.id
+        ))
+    ))
+    reposted = bool(await db.scalar(
+        select(exists().where(Review.repost_of_id == review.id, Review.user_id == viewer.id))
+    ))
+    bookmarked = bool(await db.scalar(
+        select(exists().where(Bookmark.user_id == viewer.id, Bookmark.review_id == review.id))
+    ))
+    return liked, reposted, bookmarked
+
+
 async def build_review_response(
-    db: AsyncSession, review: Review, with_repost: bool = True, with_parent: bool = True
+    db: AsyncSession, review: Review, viewer: User | None = None,
+    with_repost: bool = True, with_parent: bool = True,
 ) -> ReviewResponse:
     media_rows = (await db.execute(
         select(ReviewMedia).where(ReviewMedia.review_id == review.id).order_by(ReviewMedia.position)
@@ -110,9 +148,11 @@ async def build_review_response(
         items = (await db.execute(
             select(RankedItem).where(RankedItem.ranked_list_id == review.ranked_list_id).order_by(RankedItem.position)
         )).scalars().all()
+        resolved = await resolve_orderings(db, items)
         ordering = [
             OrderingItemResponse(position=i.position, content_type=i.content_type,
-                                 object_id=i.object_id, description=i.description)
+                                 object_id=i.object_id, description=i.description,
+                                 object=resolved.get((i.content_type, i.object_id)))
             for i in items
         ]
     mention_rows = (await db.execute(
@@ -131,7 +171,7 @@ async def build_review_response(
     if with_repost and review.repost_of_id is not None:
         original = await db.get(Review, review.repost_of_id)
         if original is not None:
-            repost_of = await build_review_response(db, original, with_repost=False, with_parent=False)
+            repost_of = await build_review_response(db, original, viewer, with_repost=False, with_parent=False)
 
     # The post/reply a reply is answering, embedded shallow so the client can show it
     # next to the reply (Twitter-style "replying to").
@@ -139,11 +179,15 @@ async def build_review_response(
     if with_parent and review.parent_id is not None:
         parent_row = await db.get(Review, review.parent_id)
         if parent_row is not None:
-            parent = await build_review_response(db, parent_row, with_repost=False, with_parent=False)
+            parent = await build_review_response(db, parent_row, viewer, with_repost=False, with_parent=False)
+
+    author = _post_author(await db.get(User, review.user_id))
+    liked, reposted, bookmarked = await _viewer_flags(db, review, viewer)
 
     return ReviewResponse(
         id=review.id,
         user_id=review.user_id,
+        author=author,
         kind=_kind(review),
         stars=float(review.stars) if review.stars is not None else None,
         title=review.title,
@@ -170,6 +214,9 @@ async def build_review_response(
         repost_of=repost_of,
         parent=parent,
         mentions=mentions,
+        liked=liked,
+        reposted=reposted,
+        bookmarked=bookmarked,
     )
 
 
@@ -341,7 +388,7 @@ async def create_post(
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)
     enqueue_fanout_post(review.id)                    # fan posts AND replies out to followers
-    return await build_review_response(db, review)
+    return await build_review_response(db, review, current_user)
 
 
 # Create review
@@ -455,7 +502,7 @@ async def create_review(
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)
     enqueue_fanout_post(review.id)
-    return await build_review_response(db, review)
+    return await build_review_response(db, review, current_user)
 
 
 # Song ranking scaffold (prepopulated, not persisted)
@@ -516,7 +563,7 @@ async def edit_post(
     await db.refresh(review)
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)
-    return await build_review_response(db, review)
+    return await build_review_response(db, review, current_user)
 
 
 @router.patch("/reviews/{review_id}", response_model=ReviewResponse)
@@ -584,7 +631,7 @@ async def edit_review(
                 enqueue_series_rating_recompute([ev.series_id])
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)
-    return await build_review_response(db, review)
+    return await build_review_response(db, review, current_user)
 
 
 # Delete (tombstone if it has replies, else hard-delete)
@@ -775,7 +822,7 @@ async def repost_review(
         select(Review).where(Review.user_id == current_user.id, Review.repost_of_id == original.id)
     )
     if existing is not None:  # idempotent toggle-on
-        return await build_review_response(db, existing)
+        return await build_review_response(db, existing, current_user)
 
     repost = Review(
         user_id=current_user.id, repost_of_id=original.id, text="", search_text="",
@@ -791,7 +838,7 @@ async def repost_review(
         enqueue_repost_notification(current_user.id, original.id)
     enqueue_affinity_cache_sync(current_user.id)
     enqueue_fanout_post(repost.id)  # followers see "X reposted" -> circle growth
-    return await build_review_response(db, repost)
+    return await build_review_response(db, repost, current_user)
 
 
 @router.delete("/reviews/{review_id}/repost", status_code=status.HTTP_204_NO_CONTENT)
@@ -821,11 +868,15 @@ async def unrepost_review(
 # Reads (minimal; the feed will drive the rest later)
 
 @router.get("/reviews/{review_id}", response_model=ReviewResponse)
-async def get_review(review_id: int, db: AsyncSession = Depends(get_db)):
+async def get_review(
+    review_id: int,
+    viewer: User | None = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
     review = await db.get(Review, review_id)
     if review is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
-    return await build_review_response(db, review)
+    return await build_review_response(db, review, viewer)
 
 
 _REPLY_ORDER = {"recent": Review.date_created.desc(), "oldest": Review.date_created.asc()}
@@ -882,8 +933,8 @@ async def review_replies(
     for r in page:
         opr = op_replies.get(r.id)
         items.append(ReplyItem(
-            reply=await build_review_response(db, r),
-            op_reply=await build_review_response(db, opr) if opr is not None else None,
+            reply=await build_review_response(db, r, viewer),
+            op_reply=await build_review_response(db, opr, viewer) if opr is not None else None,
         ))
     return RepliesResponse(items=items, next_cursor=next_cursor)
 
@@ -893,6 +944,7 @@ async def review_versions(
     review_id: int,
     cursor: int = Query(0, ge=0),
     limit: int = Query(10, ge=1, le=30),
+    viewer: User | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ):
     """Older, superseded versions of this user's review of the same object (newest first).
@@ -909,7 +961,7 @@ async def review_versions(
             Review.is_deleted.is_(False),
         ).order_by(Review.id.desc()).limit(limit + 1).offset(cursor)
     )).scalars().all()
-    items = [await build_review_response(db, r) for r in rows[:limit]]
+    items = [await build_review_response(db, r, viewer) for r in rows[:limit]]
     next_cursor = cursor + limit if len(rows) > limit else None
     return ReviewVersionsResponse(items=items, next_cursor=next_cursor)
 
@@ -981,7 +1033,7 @@ async def object_reviews(
         page = rows[:limit]
         next_cursor = cursor + limit if len(rows) > limit else None
 
-    items = [await build_review_response(db, r) for r in page]
+    items = [await build_review_response(db, r, viewer) for r in page]
     return ObjectReviewsResponse(items=items, next_cursor=next_cursor)
 
 

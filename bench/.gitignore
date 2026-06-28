@@ -1,0 +1,6 @@
+# throwaway thesis benchmark tooling — never ship data or results
+data/
+results/
+*.csv
+*.log
+__pycache__/

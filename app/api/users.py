@@ -48,7 +48,7 @@ from app.integrations.cloudinary_uploads import (
     public_id_for,
 )
 from app.models.social import Review
-from app.models.user import PinnedReview, User
+from app.models.user import PinnedReview, User, SubscriptionTier, SubscriptionStatus
 from app.schemas.common import Colors12
 from app.schemas.profile import (
     ChangeEmailRequest,
@@ -535,7 +535,7 @@ def _colors12(user: User, prefix: str) -> Colors12:
     return Colors12(**{field: getattr(user, f"{prefix}{field}") for field in COLOR_FIELDS})
 
 
-async def _pinned_responses(db: AsyncSession, user_id: int) -> list:
+async def _pinned_responses(db: AsyncSession, user_id: int, viewer: User | None) -> list:
     rows = (await db.execute(
         select(PinnedReview).where(PinnedReview.user_id == user_id).order_by(PinnedReview.position)
     )).scalars().all()
@@ -543,13 +543,23 @@ async def _pinned_responses(db: AsyncSession, user_id: int) -> list:
     for p in rows:
         review = await db.get(Review, p.review_id)
         if review is not None and not review.is_deleted:
-            out.append(await build_review_response(db, review))
+            out.append(await build_review_response(db, review, viewer))
     return out
 
 
 async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> PublicProfileResponse:
     is_self = viewer is not None and viewer.id == user.id
     other = viewer is not None and not is_self
+    # top-level original posts (excludes reviews, reposts, replies, tombstones)
+    posts_count = await db.scalar(
+        select(func.count()).select_from(Review).where(
+            Review.user_id == user.id,
+            Review.parent_id.is_(None),
+            Review.repost_of_id.is_(None),
+            Review.content_type.is_(None),
+            Review.is_deleted.is_(False),
+        )
+    ) or 0
     return PublicProfileResponse(
         id=user.id, username=user.username, display_name=user.display_name,
         bio=user.bio, pronouns=user.pronouns,
@@ -558,12 +568,12 @@ async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> 
         colors=Colors12(**effective_theme_colors(user)),
         banner_colors=_colors12(user, "banner_picture_"),
         followers_count=user.followers_count, following_count=user.following_count,
-        reviews_count=user.reviews_count,
+        reviews_count=user.reviews_count, posts_count=posts_count,
         is_self=is_self,
         is_following=other and await follows(db, viewer.id, user.id),
         follows_you=other and await follows(db, user.id, viewer.id),
         is_muted=other and await is_muting(db, viewer.id, user.id),
-        pinned=await _pinned_responses(db, user.id),
+        pinned=await _pinned_responses(db, user.id, viewer),
     )
 
 
@@ -630,8 +640,8 @@ async def user_posts(
     for r in rows:
         sr = self_replies.get(r.id)
         items.append(ProfilePostItem(
-            post=await build_review_response(db, r),
-            self_reply=await build_review_response(db, sr) if sr is not None else None,
+            post=await build_review_response(db, r, viewer),
+            self_reply=await build_review_response(db, sr, viewer) if sr is not None else None,
         ))
     next_cursor = rows[-1].id if len(rows) == limit else None
     return ProfilePostsResponse(items=items, next_cursor=next_cursor)
@@ -655,6 +665,28 @@ async def user_replies(
     if cursor is not None:
         stmt = stmt.where(Review.id < cursor)
     rows = (await db.execute(stmt)).scalars().all()
-    items = [await build_review_response(db, r) for r in rows]
+    items = [await build_review_response(db, r, viewer) for r in rows]
     next_cursor = rows[-1].id if len(rows) == limit else None
     return ProfileRepliesResponse(items=items, next_cursor=next_cursor)
+
+
+class DevTierRequest(BaseModel):
+    tier: SubscriptionTier  # "free" | "basic" | "pro"
+
+
+@router.post("/me/dev-tier", response_model=ProfileResponse)
+async def dev_set_tier(
+        data: DevTierRequest,
+        current_user: User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+):
+    """Testing-only: switch your own tier. Guarded by ALLOW_SELF_TIER_SWITCH."""
+    if not settings.ALLOW_SELF_TIER_SWITCH:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    current_user.subscription_tier = data.tier
+    current_user.subscription_status = (
+        SubscriptionStatus.NONE if data.tier == SubscriptionTier.FREE else SubscriptionStatus.COMPED
+    )
+    current_user.subscription_expires_at = None
+    await db.commit()
+    return current_user

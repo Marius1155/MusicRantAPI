@@ -213,6 +213,7 @@ class PublicProfileResponse(BaseModel):
     followers_count: int
     following_count: int
     reviews_count: int
+    posts_count: int = 0
     # viewer-relative (false when logged out)
     is_self: bool = False
     is_following: bool = False

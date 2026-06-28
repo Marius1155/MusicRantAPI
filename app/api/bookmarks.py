@@ -217,5 +217,5 @@ async def list_bookmarks(
     rows = (await db.execute(
         base.order_by(Bookmark.created_at.desc()).limit(limit).offset(offset)
     )).scalars().all()
-    items = [await build_review_response(db, r) for r in rows]
+    items = [await build_review_response(db, r, current_user) for r in rows]
     return BookmarkFeedResponse(items=items, total=total or 0, limit=limit, offset=offset)

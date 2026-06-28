@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.social import MediaKind, SubReviewTopic
+from app.schemas.common import Colors12, OrderingObject
 from app.services.ratings import ORDERABLE_TYPES, REVIEWABLE_TYPES, VALID_STARS
 
 # absolute ceilings; the endpoint enforces the tier-specific limit on top
@@ -194,6 +195,8 @@ class OrderingItemResponse(BaseModel):
     content_type: str
     object_id: int
     description: str
+    # The resolved card (title/image/artists). None if the object is gone or unresolvable.
+    object: OrderingObject | None = None
 
 
 class MentionOut(BaseModel):
@@ -204,9 +207,23 @@ class MentionOut(BaseModel):
     length: int
 
 
+class PostAuthor(BaseModel):
+    """The author of a post/review, embedded so cards render without a second lookup."""
+    id: int
+    username: str
+    display_name: str | None
+    profile_picture: str | None
+    # "free" | "basic" (LOUD) | "pro" (DEAFENING)
+    subscription_tier: str
+    is_founder: bool
+    # Effective 12-color theme: the custom palette if DEAFENING + set, else the app palette.
+    colors: Colors12
+
+
 class ReviewResponse(BaseModel):
     id: int
     user_id: int
+    author: PostAuthor | None = None
     kind: str  # "review" | "post" | "reply" | "repost"
     stars: float | None
     title: str
@@ -230,6 +247,10 @@ class ReviewResponse(BaseModel):
     mentions: list[MentionOut] = []
     repost_of: "ReviewResponse | None" = None  # embedded original for a repost
     parent: "ReviewResponse | None" = None      # the post/reply this is a reply to (shallow)
+    # viewer-relative interaction state (false when logged out)
+    liked: bool = False
+    reposted: bool = False
+    bookmarked: bool = False
 
 
 class ThreadResponse(BaseModel):

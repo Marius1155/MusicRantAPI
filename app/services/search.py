@@ -28,15 +28,18 @@ _FIELD = {
 
 
 async def _summaries_by_id(db: AsyncSession, content_type: str, ids: list[int]) -> dict[int, object]:
+    # Search must not fire lazy enrichment: a search surfaces many cards the user scrolls
+    # past, so enriching them all would fetch a ton of covers/Apple/photos for nothing.
+    # Enrichment is triggered on the detail view instead (enrich=False here).
     if content_type == "songs":
         rows = (await db.execute(select(Song).where(Song.id.in_(ids)))).scalars().all()
-        items = await builders.song_summaries(db, rows)
+        items = await builders.song_summaries(db, rows, enrich=False)
     elif content_type == "projects":
         rows = (await db.execute(select(Project).where(Project.id.in_(ids)))).scalars().all()
-        items = await builders.project_summaries(db, rows)
+        items = await builders.project_summaries(db, rows, enrich=False)
     elif content_type == "artists":
         rows = (await db.execute(select(Artist).where(Artist.id.in_(ids)))).scalars().all()
-        items = builders.artist_summaries(rows)
+        items = builders.artist_summaries(rows, enrich=False)
     elif content_type == "music_videos":
         rows = (await db.execute(select(MusicVideo).where(MusicVideo.id.in_(ids)))).scalars().all()
         items = builders.music_video_summaries(rows)

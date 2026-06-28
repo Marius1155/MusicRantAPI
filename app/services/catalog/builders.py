@@ -15,7 +15,7 @@ from app.models.artist import Artist
 from app.models.event import Event, EventSeries
 from app.models.genre import MusicGenre, SongGenresOrdered
 from app.models.media import Cover, CoverStatus, MusicVideo, PerformanceVideo
-from app.models.music import Project, ProjectArtist, Song, SongArtist
+from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist
 from app.services import enrichment
 from app.schemas.common import (
     ArtistCredit,
@@ -58,18 +58,40 @@ async def _song_top_genres(db: AsyncSession, song_ids: list[int]) -> dict[int, G
     return {sid: GenreRef(id=gid, title=title) for sid, gid, title in rows}
 
 
-async def song_summaries(db: AsyncSession, songs: list[Song]) -> list[SongSummary]:
-    """Songs (in the given order) with their credited artists and top genre."""
-    enrichment.trigger_songs(songs)  # lazy Apple enrichment when a song surfaces
+async def _song_best_projects(db: AsyncSession, song_ids: list[int]) -> dict[int, int]:
+    """Per song, the id of the project it appears on that has the most songs (album over
+    single/compilation). The client opens this when a song is tapped (songs have no detail)."""
+    if not song_ids:
+        return {}
+    rows = (await db.execute(
+        select(ProjectSong.song_id, Project.id)
+        .join(Project, Project.id == ProjectSong.project_id)
+        .where(ProjectSong.song_id.in_(song_ids))
+        .order_by(ProjectSong.song_id, Project.number_of_songs.desc(), Project.id)
+    )).all()
+    best: dict[int, int] = {}
+    for sid, pid in rows:
+        best.setdefault(sid, pid)  # first per song = most songs (query is ordered)
+    return best
+
+
+async def song_summaries(
+    db: AsyncSession, songs: list[Song], *, enrich: bool = True
+) -> list[SongSummary]:
+    """Songs (in the given order) with their credited artists, top genre, and best project."""
+    if enrich:
+        enrichment.trigger_songs(songs)  # lazy Apple enrichment when a song surfaces
     ids = [s.id for s in songs]
     artists = await _song_artists(db, ids)
     genres = await _song_top_genres(db, ids)
+    projects = await _song_best_projects(db, ids)
     return [
         SongSummary(
             id=s.id, title=s.title, length=s.length, preview=s.preview,
             release_date=s.release_date, is_out=s.is_out,
             reviews_count=s.reviews_count, star_average=s.star_average,
             artists=artists.get(s.id, []), top_genre=genres.get(s.id),
+            project_id=projects.get(s.id),
         )
         for s in songs
     ]
@@ -105,8 +127,11 @@ async def _project_primary_covers(db: AsyncSession, project_ids: list[int]) -> d
     return {c.object_id: CoverRef.model_validate(c) for c in rows}
 
 
-async def project_summaries(db: AsyncSession, projects: list[Project]) -> list[ProjectSummary]:
-    enrichment.trigger_projects(projects)  # lazy cover + Apple enrichment when a project surfaces
+async def project_summaries(
+    db: AsyncSession, projects: list[Project], *, enrich: bool = True
+) -> list[ProjectSummary]:
+    if enrich:
+        enrichment.trigger_projects(projects)  # lazy cover + Apple enrichment when a project surfaces
     ids = [p.id for p in projects]
     artists = await _project_artists(db, ids)
     covers = await _project_primary_covers(db, ids)
@@ -119,8 +144,9 @@ async def project_summaries(db: AsyncSession, projects: list[Project]) -> list[P
     return out
 
 
-def artist_summaries(artists: list[Artist]) -> list[ArtistSummary]:
-    enrichment.trigger_artists(artists)  # lazy artist-photo enrichment when an artist surfaces
+def artist_summaries(artists: list[Artist], *, enrich: bool = True) -> list[ArtistSummary]:
+    if enrich:
+        enrichment.trigger_artists(artists)  # lazy artist-photo enrichment when an artist surfaces
     return [ArtistSummary.model_validate(a) for a in artists]
 
 

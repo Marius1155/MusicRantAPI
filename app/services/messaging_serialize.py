@@ -12,6 +12,7 @@ from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageReaction, MessageType,
 )
 from app.models.user import User
+from app.services.profile_colors import effective_theme_colors
 from app.services.share import hydrate_shared
 from app.utils.colors import COLOR_FIELDS
 
@@ -119,11 +120,19 @@ async def serialize_conversations(
     out = []
     for me, c in rows:
         other = others.get(c.id) if not c.is_group else None
+        # Group bubbles are themed by the group picture's colors (on the conversation);
+        # DM bubbles by the other user's effective palette.
+        if c.is_group:
+            colors = {f: getattr(c, f) for f in COLOR_FIELDS}
+        elif other is not None:
+            colors = effective_theme_colors(other)
+        else:
+            colors = {f: "" for f in COLOR_FIELDS}
         out.append({
             "id": c.id, "is_group": c.is_group,
             "name": c.name if c.is_group else (other.display_name or other.username if other else None),
             "picture": c.picture,
-            **{f: getattr(c, f) for f in COLOR_FIELDS},
+            **colors,
             "other_user": _user_mini(other) if not c.is_group else None,
             "member_count": counts.get(c.id) if c.is_group else 2,
             "latest_message_id": c.latest_message_id,
