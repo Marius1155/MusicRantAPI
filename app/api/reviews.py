@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import delete, exists, select
@@ -155,6 +156,12 @@ async def build_review_response(
                                  object=resolved.get((i.content_type, i.object_id)))
             for i in items
         ]
+    reviewed_object = None
+    if review.content_type is not None and review.object_id is not None:
+        target = SimpleNamespace(content_type=review.content_type, object_id=review.object_id)
+        resolved_target = await resolve_orderings(db, [target])
+        reviewed_object = resolved_target.get((review.content_type, review.object_id))
+
     mention_rows = (await db.execute(
         select(ReviewMention, User.username, User.display_name)
         .join(User, User.id == ReviewMention.mentioned_user_id)
@@ -194,6 +201,7 @@ async def build_review_response(
         text=review.text,
         content_type=review.content_type,
         object_id=review.object_id,
+        reviewed_object=reviewed_object,
         parent_id=review.parent_id,
         root_id=review.root_id,
         repost_of_id=review.repost_of_id,

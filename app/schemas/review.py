@@ -230,6 +230,7 @@ class ReviewResponse(BaseModel):
     text: str
     content_type: str | None
     object_id: int | None
+    reviewed_object: OrderingObject | None = None
     parent_id: int | None
     root_id: int | None
     repost_of_id: int | None
