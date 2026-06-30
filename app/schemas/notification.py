@@ -10,7 +10,7 @@ class NotificationResponse(BaseModel):
 
     id: int
     type: NotificationType
-    target_review_id: int
+    target_review_id: int | None = None
     count: int
     recent_actor_ids: list[int]
     is_read: bool
