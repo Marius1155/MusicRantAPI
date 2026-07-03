@@ -149,6 +149,10 @@
         {
           "name": "FCM_CREDENTIALS_JSON",
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:FCM_CREDENTIALS_JSON::"
+        },
+        {
+          "name": "YOUTUBE_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:YOUTUBE_API_KEY::"
         }
       ],
       "logConfiguration": {

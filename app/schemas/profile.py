@@ -91,6 +91,7 @@ class UploadSignatureResponse(BaseModel):
     invalidate: bool
     timestamp: int
     signature: str
+    moderation: str | None = None  # signed param; must be forwarded or the signature won't match
 
 
 class ProfileResponse(BaseModel):
