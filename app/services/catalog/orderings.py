@@ -109,7 +109,8 @@ async def _songs(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], Orde
     for s in rows:
         pid = best.get(s.id)
         out[("songs", s.id)] = OrderingObject(
-            title=s.title, image=covers.get(pid) if pid else None, artists=artists.get(s.id, [])
+            title=s.title, image=covers.get(pid) if pid else None, artists=artists.get(s.id, []),
+            project_id=pid,
         )
     return out
 

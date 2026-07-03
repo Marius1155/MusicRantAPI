@@ -125,6 +125,7 @@ class OrderingObject(BaseModel):
     title: str
     image: str | None = None
     artists: list[ArtistRef] = []
+    project_id: int | None = None  # for songs (no detail view): the project to open on tap
 
 
 # Card summaries (list items)
