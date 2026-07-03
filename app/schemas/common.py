@@ -41,6 +41,13 @@ class Colors12(BaseModel):
     secondary_color_dark_star: str
 
 
+class CategoryRatingOut(BaseModel):
+    """Aggregate of a single sub-rating category (topic) for an object."""
+    topic: str
+    star_average: float
+    count: int
+
+
 class ReviewDistribution(BaseModel):
     """Full per-star breakdown; present on reviewable detail responses."""
     reviews_count: int

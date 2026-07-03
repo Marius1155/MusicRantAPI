@@ -17,6 +17,7 @@ from app.core import feed_keys
 from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.redis import redis
+from app.core.tasks import run_bg
 from app.models.artist import Artist
 from app.models.feed import ArtistAffinity, UserAffinity
 from app.models.social import Review, ReviewArtist
@@ -44,7 +45,7 @@ def affinity_score(avg_rating: float, review_count: int, catalog_size: int, days
 def enqueue_artist_affinity_update(user_id: int, artist_ids) -> None:
     ids = [int(a) for a in artist_ids]
     if ids:
-        update_artist_affinity.delay(int(user_id), ids)
+        run_bg(update_artist_affinity.delay, int(user_id), ids)
 
 
 @celery_app.task(name="app.workers.feed_tasks.update_artist_affinity")
@@ -204,7 +205,7 @@ async def _push_to_existing(keys: list[str], member: str, score: float, cap: int
 
 
 def enqueue_fanout_post(review_id: int) -> None:
-    fanout_post.delay(int(review_id))
+    run_bg(fanout_post.delay, int(review_id))
 
 
 @celery_app.task(name="app.workers.feed_tasks.fanout_post")
@@ -235,7 +236,7 @@ async def _fanout_post(review_id: int) -> None:
 
 
 def enqueue_fanout_network_like(liker_id: int, original_id: int) -> None:
-    fanout_network_like.delay(int(liker_id), int(original_id))
+    run_bg(fanout_network_like.delay, int(liker_id), int(original_id))
 
 
 @celery_app.task(name="app.workers.feed_tasks.fanout_network_like")
@@ -267,7 +268,7 @@ async def _fanout_network_like(liker_id: int, original_id: int) -> None:
 
 
 def enqueue_affinity_cache_sync(user_id: int) -> None:
-    sync_user_affinity_cache.delay(int(user_id))
+    run_bg(sync_user_affinity_cache.delay, int(user_id))
 
 
 @celery_app.task(name="app.workers.feed_tasks.sync_user_affinity_cache")

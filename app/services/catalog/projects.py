@@ -17,6 +17,7 @@ from app.models.media import (
 from app.models.music import Project, ProjectArtist, ProjectSong, Song
 from app.schemas.common import (
     ArtistCredit,
+    CategoryRatingOut,
     CoverRef,
     GenreRef,
     MusicVideoSummary,
@@ -25,6 +26,7 @@ from app.schemas.common import (
 )
 from app.schemas.detail import ProjectCore, ProjectDetailResponse, ProjectSongItem
 from app.services import enrichment
+from app.services.ratings import object_category_ratings
 from app.services.catalog.builders import (
     music_video_summaries,
     performance_summaries,
@@ -84,10 +86,12 @@ async def get_project_detail(db: AsyncSession, project_id: int) -> ProjectDetail
         .order_by(Cover.position)
     )).scalars().all()
     covers = [CoverRef.model_validate(c) for c in cover_models]
+    categories = [CategoryRatingOut(**c) for c in await object_category_ratings(db, "projects", project_id)]
 
     core = ProjectCore.model_validate(project)
     return ProjectDetailResponse(
-        **core.model_dump(), genres=genres, artists=artists, songs=songs, covers=covers
+        **core.model_dump(), genres=genres, artists=artists, songs=songs, covers=covers,
+        categories=categories,
     )
 
 

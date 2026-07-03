@@ -16,6 +16,8 @@ class YoutubeResolveResponse(BaseModel):
     release_date: str
     duration_ms: int
     thumbnail_url: str
+    existing_type: str | None = None   # "music_video" | "performance" if already imported
+    existing_id: int | None = None
 
 
 class _VideoColors(BaseModel):

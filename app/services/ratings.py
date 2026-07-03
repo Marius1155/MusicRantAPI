@@ -206,6 +206,24 @@ async def subreview_pairs(db: AsyncSession, review_id: int) -> list[tuple[SubRev
     return [(t, float(s)) for t, s in rows.all()]
 
 
+async def object_category_ratings(db: AsyncSession, content_type: str, object_id: int) -> list[dict]:
+    """Maintained-on-write per-category aggregates for an object (most-rated first), for the
+    detail views' category chart. Categories with no ratings are omitted."""
+    rows = (await db.execute(
+        select(ObjectCategoryRating)
+        .where(
+            ObjectCategoryRating.content_type == content_type,
+            ObjectCategoryRating.object_id == object_id,
+            ObjectCategoryRating.count > 0,
+        )
+        .order_by(ObjectCategoryRating.count.desc(), ObjectCategoryRating.topic)
+    )).scalars().all()
+    return [
+        {"topic": r.topic.value, "star_average": round(float(r.star_average), 2), "count": r.count}
+        for r in rows
+    ]
+
+
 # Search text (a review is searchable by its own text + who wrote it + what it reviews)
 
 async def _object_search_text(db: AsyncSession, content_type: str, object_id: int) -> str:

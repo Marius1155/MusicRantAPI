@@ -4,7 +4,7 @@ from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.core.security import validate_password_strength
-from app.models.user import SubscriptionTier
+from app.models.user import SubscriptionTier, UserRole
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 USERNAME_MIN, USERNAME_MAX = 3, 30
@@ -220,4 +220,5 @@ class UserResponse(BaseModel):
     display_name: str | None
     is_verified: bool
     subscription_tier: SubscriptionTier
+    role: UserRole
     created_at: datetime

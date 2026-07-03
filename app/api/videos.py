@@ -106,6 +106,7 @@ async def _check_video_dupe(db: AsyncSession, youtube_id: str, *, this_model, ot
 async def resolve_youtube(
     data: YoutubeResolveRequest,
     _user: User = Depends(require_premium),
+    db: AsyncSession = Depends(get_db),
 ):
     """Fetch import-preview metadata for a pasted YouTube link (1 quota unit)."""
     try:
@@ -113,7 +114,16 @@ async def resolve_youtube(
         meta = await fetch_video_metadata(video_id)
     except YoutubeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    return YoutubeResolveResponse(**meta)
+
+    existing_type = existing_id = None
+    mv_id = await db.scalar(select(MusicVideo.id).where(MusicVideo.youtube_id == video_id))
+    if mv_id is not None:
+        existing_type, existing_id = "music_video", mv_id
+    else:
+        pv_id = await db.scalar(select(PerformanceVideo.id).where(PerformanceVideo.youtube_id == video_id))
+        if pv_id is not None:
+            existing_type, existing_id = "performance", pv_id
+    return YoutubeResolveResponse(**meta, existing_type=existing_type, existing_id=existing_id)
 
 
 @router.post(

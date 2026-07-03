@@ -8,6 +8,7 @@ high-water marks, so group "seen by N" is a cheap count.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -23,6 +24,8 @@ from app.models.messaging import (
 from app.models.user import User, UserSettings
 from app.services.relationships import follows, is_blocked_either
 from app.workers.notification_tasks import enqueue_push
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -376,7 +379,10 @@ async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: Use
     parts = await active_participants(db, conv.id)
     sender_name = sender.display_name or sender.username
     for p in parts:
-        await realtime.publish(p.user_id, event)  # echo to the sender's other devices too
+        try:
+            await realtime.publish(p.user_id, event)  # echo to the sender's other devices too
+        except Exception:
+            logger.warning("message realtime publish failed for user %s", p.user_id, exc_info=True)
         if p.user_id == sender.id:
             continue
         if push_preview is None or p.muted:

@@ -12,6 +12,7 @@ from app.models.music import ProjectType
 from app.schemas.common import (
     ArtistCredit,
     ArtistRef,
+    CategoryRatingOut,
     Colors12,
     CoverRef,
     EventRef,
@@ -57,6 +58,7 @@ class ProjectDetailResponse(ProjectCore):
     artists: list[ArtistCredit] = []
     songs: list[ProjectSongItem] = []
     covers: list[CoverRef] = []
+    categories: list[CategoryRatingOut] = []
 
 
 # Music video
@@ -192,6 +194,7 @@ class CoverDetailResponse(ReviewDistribution, Colors12):
     is_featured: bool
     featured_message: str
     project: ProjectRef | None = None
+    categories: list[CategoryRatingOut] = []
 
 
 # User state (authed, private)

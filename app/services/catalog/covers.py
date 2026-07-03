@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.artist import Artist
 from app.models.media import Cover
 from app.models.music import Project, ProjectArtist
-from app.schemas.common import ArtistRef, ProjectRef
+from app.schemas.common import ArtistRef, CategoryRatingOut, ProjectRef
 from app.schemas.detail import CoverDetailResponse
+from app.services.ratings import object_category_ratings
 
 
 async def get_cover_detail(db: AsyncSession, cover_id: int) -> CoverDetailResponse | None:
@@ -16,6 +17,7 @@ async def get_cover_detail(db: AsyncSession, cover_id: int) -> CoverDetailRespon
     if cover is None:
         return None
     resp = CoverDetailResponse.model_validate(cover)
+    resp.categories = [CategoryRatingOut(**c) for c in await object_category_ratings(db, "covers", cover.id)]
     if cover.content_type == "projects":
         project = await db.get(Project, cover.object_id)
         if project is not None:

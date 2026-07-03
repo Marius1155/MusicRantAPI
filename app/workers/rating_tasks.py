@@ -7,6 +7,7 @@ import logging
 from sqlalchemy import distinct, func, select
 
 from app.core.database import async_session_factory
+from app.core.tasks import run_bg
 from app.models.artist import Artist
 from app.models.event import Event, EventSeries
 from app.models.social import Review, ReviewArtist
@@ -28,13 +29,13 @@ _ARTIST_TYPE_FIELD = {
 def enqueue_artist_rating_recompute(artist_ids) -> None:
     ids = [int(a) for a in artist_ids]
     if ids:
-        recompute_artist_ratings.delay(ids)
+        run_bg(recompute_artist_ratings.delay, ids)
 
 
 def enqueue_series_rating_recompute(series_ids) -> None:
     ids = [int(s) for s in series_ids]
     if ids:
-        recompute_series_ratings.delay(ids)
+        run_bg(recompute_series_ratings.delay, ids)
 
 
 @celery_app.task(name="app.workers.rating_tasks.recompute_artist_ratings")

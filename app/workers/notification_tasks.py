@@ -10,6 +10,7 @@ import time
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core.tasks import run_bg
 from app.core.redis import last_push_ts, mark_pushed, push_cap_ok
 from app.integrations.fcm import send_to_tokens
 from app.models.social import NotificationType, Review
@@ -47,29 +48,29 @@ def enqueue_push(
     user_id: int, title: str, body: str, data: dict | None = None
 ) -> None:
     """Fire-and-forget a push to all of a user's devices."""
-    send_push.apply_async(args=[user_id, title, body, data], queue="high_priority")
+    run_bg(send_push.apply_async, args=[user_id, title, body, data], queue="high_priority")
 
 
 # Like / reply notifications: coalesce in-app (always), throttle push (Redis).
 
 def enqueue_like_notification(actor_id: int, review_id: int) -> None:
-    notify_like.apply_async(args=[actor_id, review_id], queue="high_priority")
+    run_bg(notify_like.apply_async, args=[actor_id, review_id], queue="high_priority")
 
 
 def enqueue_reply_notification(reply_id: int) -> None:
-    notify_reply.apply_async(args=[reply_id], queue="high_priority")
+    run_bg(notify_reply.apply_async, args=[reply_id], queue="high_priority")
 
 
 def enqueue_repost_notification(actor_id: int, original_id: int) -> None:
-    notify_repost.apply_async(args=[actor_id, original_id], queue="high_priority")
+    run_bg(notify_repost.apply_async, args=[actor_id, original_id], queue="high_priority")
 
 
 def enqueue_follow_notification(actor_id: int, recipient_id: int) -> None:
-    notify_follow.apply_async(args=[actor_id, recipient_id], queue="high_priority")
+    run_bg(notify_follow.apply_async, args=[actor_id, recipient_id], queue="high_priority")
 
 
 def enqueue_mention_notification(actor_id: int, review_id: int, recipient_id: int) -> None:
-    notify_mention.apply_async(args=[actor_id, review_id, recipient_id], queue="high_priority")
+    run_bg(notify_mention.apply_async, args=[actor_id, review_id, recipient_id], queue="high_priority")
 
 
 async def _actor_name(session, actor_id: int) -> str:
