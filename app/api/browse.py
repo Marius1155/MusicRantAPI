@@ -11,6 +11,10 @@ cache-miss browse warms the catalog like any other list endpoint.
 """
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends
@@ -79,10 +83,17 @@ async def _entries(db: AsyncSession, items: list[tuple[str, object, str | None]]
         by_type[ct].append(row)
     summaries: dict[tuple[str, int], object] = {}
     for ct, rows in by_type.items():
-        for row, summ in zip(rows, await _summaries(db, ct, rows)):
+        try:
+            built = await _summaries(db, ct, rows)
+        except Exception:
+            logger.warning("browse summaries failed for %s; skipping", ct, exc_info=True)
+            continue
+        for row, summ in zip(rows, built):
             summaries[(ct, row.id)] = summ
     out = []
     for ct, row, msg in items:
+        if (ct, row.id) not in summaries:
+            continue
         out.append(BrowseEntry(content_type=ct, featured_message=msg,
                                **{_ENTRY_FIELD[ct]: summaries[(ct, row.id)]}))
     return out

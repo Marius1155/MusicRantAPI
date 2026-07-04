@@ -332,7 +332,6 @@ def passes_hard_filters(
     return (
         c.author_id not in blocked and c.original.user_id not in blocked
         and c.author_id not in muted and c.original.user_id not in muted
-        and str(c.original_id) not in seen_ids
         and c.author_id != user_id and c.original.user_id != user_id
         and not c.row.is_deleted and not c.original.is_deleted
     )

@@ -91,6 +91,9 @@ async def update_fcm_token(
     )
     if row is None:
         return False
+    await db.execute(
+        update(Device).where(Device.fcm_token == fcm_token, Device.id != row.id).values(fcm_token=None)
+    )
     row.fcm_token = fcm_token
     row.last_seen_at = datetime.now(timezone.utc)
     await db.commit()
