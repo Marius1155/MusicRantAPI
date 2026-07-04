@@ -145,6 +145,7 @@ class SongSummary(BaseModel):
     # The project (most songs) this song appears on; songs have no detail view, so the
     # client opens this project instead. None only if the song has no project link.
     project_id: int | None = None
+    cover: CoverRef | None = None
 
 
 class ProjectSummary(BaseModel):

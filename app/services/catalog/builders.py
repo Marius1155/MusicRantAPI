@@ -85,6 +85,7 @@ async def song_summaries(
     artists = await _song_artists(db, ids)
     genres = await _song_top_genres(db, ids)
     projects = await _song_best_projects(db, ids)
+    covers = await _project_primary_covers(db, list(set(projects.values())))
     return [
         SongSummary(
             id=s.id, title=s.title, length=s.length, preview=s.preview,
@@ -92,6 +93,7 @@ async def song_summaries(
             reviews_count=s.reviews_count, star_average=s.star_average,
             artists=artists.get(s.id, []), top_genre=genres.get(s.id),
             project_id=projects.get(s.id),
+            cover=covers.get(projects[s.id]) if projects.get(s.id) else None,
         )
         for s in songs
     ]
