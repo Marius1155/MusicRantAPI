@@ -10,7 +10,8 @@ from app.core.database import get_db
 from app.models.social import Notification
 from app.models.user import User
 from app.schemas.notification import (
-    MarkReadRequest, NotificationFeedResponse, NotificationResponse, UnreadCountResponse,
+    MarkReadRequest, NotificationActor, NotificationFeedResponse, NotificationResponse,
+    UnreadCountResponse,
 )
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
@@ -29,10 +30,17 @@ async def list_notifications(
     rows = (await db.execute(
         select(Notification).where(where).order_by(Notification.updated_at.desc()).limit(limit).offset(offset)
     )).scalars().all()
-    return NotificationFeedResponse(
-        items=[NotificationResponse.model_validate(r) for r in rows],
-        total=total or 0, limit=limit, offset=offset,
-    )
+    actor_ids = {aid for r in rows for aid in r.recent_actor_ids}
+    actors: dict[int, NotificationActor] = {}
+    if actor_ids:
+        users = (await db.execute(select(User).where(User.id.in_(actor_ids)))).scalars().all()
+        actors = {u.id: NotificationActor.model_validate(u) for u in users}
+    items = []
+    for r in rows:
+        item = NotificationResponse.model_validate(r)
+        item.actors = [actors[a] for a in r.recent_actor_ids if a in actors]
+        items.append(item)
+    return NotificationFeedResponse(items=items, total=total or 0, limit=limit, offset=offset)
 
 
 @router.get("/unread-count", response_model=UnreadCountResponse)

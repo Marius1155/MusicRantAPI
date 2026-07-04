@@ -5,6 +5,15 @@ from pydantic import BaseModel, ConfigDict
 from app.models.social import NotificationType
 
 
+class NotificationActor(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    display_name: str | None = None
+    profile_picture: str | None = None
+
+
 class NotificationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -13,6 +22,7 @@ class NotificationResponse(BaseModel):
     target_review_id: int | None = None
     count: int
     recent_actor_ids: list[int]
+    actors: list[NotificationActor] = []
     is_read: bool
     created_at: datetime
     updated_at: datetime
