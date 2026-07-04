@@ -174,7 +174,7 @@ def test_hard_filters_block_mute_seen_self_deleted():
 
     assert not feed.passes_hard_filters(ok, {5}, set(), set(), me)          # author blocked
     assert not feed.passes_hard_filters(ok, set(), {5}, set(), me)          # author muted
-    assert not feed.passes_hard_filters(ok, set(), set(), {"10"}, me)       # already seen
+    assert feed.passes_hard_filters(ok, set(), set(), {"10"}, me)           # seen posts are no longer filtered
     deleted = Candidate(_review(11, user=5, deleted=True), _review(11, user=5, deleted=True), feed.GLOBAL)
     assert not feed.passes_hard_filters(deleted, set(), set(), set(), me)
     mine = Candidate(_review(12, user=me), _review(12, user=me), feed.GLOBAL)
