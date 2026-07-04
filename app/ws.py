@@ -180,3 +180,5 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         await manager.disconnect(uid, websocket)
+        if not manager.local.get(uid):
+            await realtime.clear_presence(uid)
