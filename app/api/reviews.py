@@ -39,7 +39,7 @@ from app.models.social import (
 from app.models.user import SubscriptionTier, User, user_follows
 from app.schemas.common import Colors12
 from app.schemas.review import (
-    CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest,
+    CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest, LikedBy,
     MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
     OrderingItemResponse, PostAuthor, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
     SignedUpload, SongRankingEntry, SongRankingResponse, SubReviewResponse,
@@ -137,6 +137,7 @@ async def _viewer_flags(
 async def build_review_response(
     db: AsyncSession, review: Review, viewer: User | None = None,
     with_repost: bool = True, with_parent: bool = True,
+    liked_by: LikedBy | None = None,
 ) -> ReviewResponse:
     media_rows = (await db.execute(
         select(ReviewMedia).where(ReviewMedia.review_id == review.id).order_by(ReviewMedia.position)
@@ -221,6 +222,7 @@ async def build_review_response(
         ],
         repost_of=repost_of,
         parent=parent,
+        liked_by=liked_by,
         mentions=mentions,
         liked=liked,
         reposted=reposted,

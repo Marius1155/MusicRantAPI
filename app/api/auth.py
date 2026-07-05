@@ -172,12 +172,12 @@ def require_staff(current_user: User = Depends(get_current_user)) -> User:
 
 # Helpers
 
-async def _issue_tokens(user_id: int, db: AsyncSession, device=None) -> TokenResponse:
+async def _issue_tokens(user_id: int, db: AsyncSession, device=None, is_new_user: bool = False) -> TokenResponse:
     access_token = create_access_token(user_id)
     refresh_token, jti = create_refresh_token(user_id)
     await store_refresh_token(jti, user_id)
     await register_device(db, user_id, jti, device)  # track the session/device
-    return TokenResponse(access_token=access_token, refresh_token=refresh_token)
+    return TokenResponse(access_token=access_token, refresh_token=refresh_token, is_new_user=is_new_user)
 
 
 async def _safe_security_email(email: str, title: str, detail: str) -> None:
@@ -428,6 +428,7 @@ async def _social_login(
             await db.commit()
 
     # 3) Brand-new account.
+    created = False
     if user is None:
         if not identity.email:
             raise HTTPException(
@@ -448,6 +449,7 @@ async def _social_login(
         db.add(user)
         try:
             await db.commit()
+            created = True
         except IntegrityError:
             await db.rollback()
             # Race: the email/username got taken between our check and commit.
@@ -462,7 +464,7 @@ async def _social_login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Account disabled"
         )
-    return await _issue_tokens(user.id, db, data.device)
+    return await _issue_tokens(user.id, db, data.device, is_new_user=created)
 
 
 # Password reset (logged out) + change (logged in)

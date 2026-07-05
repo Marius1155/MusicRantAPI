@@ -220,6 +220,13 @@ class PostAuthor(BaseModel):
     colors: Colors12
 
 
+class LikedBy(BaseModel):
+    id: int
+    username: str
+    display_name: str | None
+    others_count: int = 0
+
+
 class ReviewResponse(BaseModel):
     id: int
     user_id: int
@@ -248,6 +255,7 @@ class ReviewResponse(BaseModel):
     mentions: list[MentionOut] = []
     repost_of: "ReviewResponse | None" = None  # embedded original for a repost
     parent: "ReviewResponse | None" = None      # the post/reply this is a reply to (shallow)
+    liked_by: LikedBy | None = None
     # viewer-relative interaction state (false when logged out)
     liked: bool = False
     reposted: bool = False

@@ -448,7 +448,7 @@ async def generate_feed(db: AsyncSession, user_id: int) -> int:
     async with redis.pipeline(transaction=True) as pipe:
         pipe.delete(key)
         if ranked:
-            pipe.rpush(key, *[str(c.row.id) for c in ranked])
+            pipe.rpush(key, *[f"{c.row.id}:{c.source}" for c in ranked])
         pipe.expire(key, settings.FEED_TTL_SEC)
         pipe.incr(feed_keys.feed_version(user_id))
         results = await pipe.execute()
@@ -472,8 +472,8 @@ async def _diversify(db: AsyncSession, ranked: list[Candidate]) -> list[Candidat
 
 async def serve(
     db: AsyncSession, user_id: int, cursor: int, refresh: bool
-) -> tuple[list[Review], int | None, int]:
-    """Return (ordered Review rows for this page, next_cursor, feed_version).
+) -> tuple[list[Review], int | None, int, dict[int, str]]:
+    """Return (ordered Review rows for this page, next_cursor, feed_version, source per row id).
 
     refresh or a missing/expired feed regenerates (and resets to page 0). The seen set
     persists across refreshes so the user doesn't loop over the same posts."""
@@ -485,22 +485,60 @@ async def serve(
     version = await _ensure_feed(db, user_id, key)
 
     page = settings.FEED_PAGE_SIZE
-    row_ids = await redis.lrange(key, cursor, cursor + page - 1)
-    if not row_ids and cursor == 0:
-        # feed produced nothing (e.g. no candidates at all)
-        return [], None, version
-    if not row_ids:
-        return [], None, version  # scrolled past the end
+    entries = await redis.lrange(key, cursor, cursor + page - 1)
+    if not entries:
+        return [], None, version, {}
+
+    parsed: list[tuple[int, str | None]] = []
+    for e in entries:
+        rid, _, src = e.partition(":")
+        parsed.append((int(rid), src or None))
 
     rows = {r.id: r for r in (await db.execute(
-        select(Review).where(Review.id.in_([int(i) for i in row_ids]))
+        select(Review).where(Review.id.in_([rid for rid, _ in parsed]))
     )).scalars().all()}
-    ordered = [rows[int(i)] for i in row_ids if int(i) in rows]
+    ordered = [rows[rid] for rid, _ in parsed if rid in rows]
+    sources = {rid: src for rid, src in parsed if rid in rows and src is not None}
 
     await mark_seen(user_id, [r.repost_of_id or r.id for r in ordered])
 
-    next_cursor = cursor + page if len(row_ids) == page else None
-    return ordered, next_cursor, version
+    next_cursor = cursor + page if len(entries) == page else None
+    return ordered, next_cursor, version, sources
+
+
+async def network_likers(
+    db: AsyncSession, user_id: int, review_ids: list[int]
+) -> dict[int, tuple[User, int]]:
+    if not review_ids:
+        return {}
+    top = (await db.execute(
+        select(UserAffinity.user_b).where(UserAffinity.user_a == user_id)
+        .order_by(decayed_score_sql().desc()).limit(settings.FEED_TOP_AFFINITY_USERS)
+    )).scalars().all()
+    if not top:
+        return {}
+    rank = {uid: i for i, uid in enumerate(top)}
+    like_rows = (await db.execute(
+        select(review_likes.c.review_id, review_likes.c.user_id).where(
+            review_likes.c.review_id.in_(review_ids),
+            review_likes.c.user_id.in_(top),
+        )
+    )).all()
+    by_review: dict[int, list[int]] = defaultdict(list)
+    for rid, uid in like_rows:
+        by_review[rid].append(uid)
+    if not by_review:
+        return {}
+    chosen = {rid: min(uids, key=lambda u: rank.get(u, 1_000_000)) for rid, uids in by_review.items()}
+    users = {u.id: u for u in (await db.execute(
+        select(User).where(User.id.in_(set(chosen.values())))
+    )).scalars().all()}
+    result: dict[int, tuple[User, int]] = {}
+    for rid, uid in chosen.items():
+        u = users.get(uid)
+        if u is not None:
+            result[rid] = (u, len(by_review[rid]) - 1)
+    return result
 
 
 async def _ensure_feed(db: AsyncSession, user_id: int, key: str) -> int:
