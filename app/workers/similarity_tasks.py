@@ -143,10 +143,11 @@ async def _apply_degree_deltas(session: AsyncSession, degree_delta: dict[int, in
     """Add today's new distinct reviewers onto each artist's running degree."""
     if not degree_delta:
         return
+    table = Artist.__table__
     stmt = (
-        update(Artist)
-        .where(Artist.id == bindparam("aid"))
-        .values(distinct_reviewers=Artist.distinct_reviewers + bindparam("d"))
+        update(table)
+        .where(table.c.id == bindparam("aid"))
+        .values(distinct_reviewers=table.c.distinct_reviewers + bindparam("d"))
     )
     await session.execute(stmt, [{"aid": a, "d": d} for a, d in degree_delta.items()])
 

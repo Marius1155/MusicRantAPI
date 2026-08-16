@@ -37,7 +37,15 @@ async def lifespan(app: FastAPI):
     await redis.aclose()
 
 
-app = FastAPI(lifespan=lifespan)
+# Docs off in prod: the schema is a full map of every route, param and payload shape,
+# which is free recon for anyone probing. None unregisters the route entirely (real 404).
+_docs = settings.ENABLE_DEV_ENDPOINTS
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
 
 
 @app.get("/health", include_in_schema=False)

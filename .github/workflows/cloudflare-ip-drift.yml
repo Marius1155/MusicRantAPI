@@ -1,0 +1,50 @@
+name: cloudflare-ip-drift
+
+# The ALB security group only accepts traffic from Cloudflare's published IPv4 ranges.
+# When Cloudflare adds a range, requests routed through it are dropped at the SG and the
+# affected users just see timeouts -- nothing reaches the app, so nothing shows up in our
+# logs. This job is the alarm for that. It compares Cloudflare's published list against
+# infra/cloudflare-ips-v4.txt (which mirrors what is actually in the SG) and fails on any
+# difference. Deliberately alert-only: an automated job that rewrites firewall rules from
+# a remote list would open the origin if that list ever returned garbage. Changes here are
+# rare enough that a human can apply them.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare Cloudflare's published ranges against ours
+        run: |
+          set -euo pipefail
+          curl -sS --fail --max-time 30 --retry 3 https://www.cloudflare.com/ips-v4 \
+            | tr -d '\r' | grep -v '^$' | sort > /tmp/published.txt
+
+          # Refuse to act on an obviously broken response rather than reporting false drift.
+          count=$(wc -l < /tmp/published.txt)
+          if [ "$count" -lt 10 ]; then
+            echo "Cloudflare returned only $count ranges - treating as a bad response, not drift."
+            exit 1
+          fi
+
+          grep -v '^#' infra/cloudflare-ips-v4.txt | grep -v '^$' | sort > /tmp/ours.txt
+
+          if diff -u /tmp/ours.txt /tmp/published.txt; then
+            echo "No drift: $count ranges, all accounted for."
+          else
+            echo ""
+            echo "::error::Cloudflare's IPv4 ranges have changed."
+            echo "Lines prefixed '+' are new ranges Cloudflare now uses that our ALB security group"
+            echo "(sg-00843cfa9500e22e8, eu-central-1) does NOT allow -- traffic through them is being"
+            echo "dropped right now. Lines prefixed '-' are ranges Cloudflare retired."
+            echo ""
+            echo "To fix: update ingress on ports 80 and 443 in that security group, then update"
+            echo "infra/cloudflare-ips-v4.txt to match and commit."
+            exit 1
+          fi

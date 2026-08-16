@@ -334,8 +334,12 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
     if user is None:
         raise bad_code
     if user.is_verified:
-        # already verified, just hand back tokens
-        return await _issue_tokens(user.id, db, data.device)
+        # Already verified: never hand back tokens without a credential (that would let
+        # anyone who knows an email log in). Send them to the normal login flow.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This email is already verified. Please log in.",
+        )
 
     stored = await get_verification_code(data.email)
     if stored is None:
@@ -648,7 +652,9 @@ async def set_password(
 @router.post(
     "/refresh",
     response_model=TokenResponse,
-    dependencies=[Depends(rate_limit(60, 60, "refresh"))],
+    # Stays IP-keyed (the refresh token is in the body, so client_key can't see a user),
+    # so the cap has to clear carrier NAT where thousands of clients share one address.
+    dependencies=[Depends(rate_limit(300, 60, "refresh"))],
 )
 async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
     exc = HTTPException(

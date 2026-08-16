@@ -28,7 +28,15 @@ if _IN_LAMBDA:
         },
     )
 else:
-    engine = create_async_engine(settings.DATABASE_URL, echo=settings.DEBUG)
+    # pre_ping validates a pooled connection before use (avoids user-facing 500s on a
+    # connection killed by an RDS failover or idle timeout); recycle drops connections
+    # older than 30 min so we never hand out one the server has already closed.
+    engine = create_async_engine(
+        settings.DATABASE_URL,
+        echo=settings.DEBUG,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+    )
 
 async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 

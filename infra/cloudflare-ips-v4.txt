@@ -1,0 +1,19 @@
+# Cloudflare IPv4 ranges allowed into the ALB security group (sg-00843cfa9500e22e8), ports 80+443.
+# Source of truth for infra/../.github/workflows/cloudflare-ip-drift.yml — if that job fails,
+# Cloudflare changed their published list: update the SG first, then update this file.
+# IPv6 is intentionally absent: the ALB is ipv4-only. If it ever goes dualstack, add ips-v6 too.
+103.21.244.0/22
+103.22.200.0/22
+103.31.4.0/22
+104.16.0.0/13
+104.24.0.0/14
+108.162.192.0/18
+131.0.72.0/22
+141.101.64.0/18
+162.158.0.0/15
+172.64.0.0/13
+173.245.48.0/20
+188.114.96.0/20
+190.93.240.0/20
+197.234.240.0/22
+198.41.128.0/17

@@ -1,12 +1,17 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import model_validator
+
+# Placeholder secret shipped in the sample .env; must never reach a real deployment.
+_PLACEHOLDER_SECRET = "changeme-replace-with-256-bit-random-secret"
 
 
 class Settings(BaseSettings):
     """Settings from .env (secrets live only in .env)."""
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
-    # required; no default so a missing/broken .env fails loudly
-    ALLOW_SELF_TIER_SWITCH: bool = True
+    # DANGEROUS in prod: lets any authenticated user set their own subscription tier via
+    # POST /users/me/dev-tier. Must stay False everywhere except local testing.
+    ALLOW_SELF_TIER_SWITCH: bool = False
     DATABASE_URL: str
     MIRROR_DATABASE_URL: str            # MusicBrainz mirror (read-only for us)
     # Schema the mirror's tables live in (mbdata/mbslave default is "musicbrainz").
@@ -83,6 +88,9 @@ class Settings(BaseSettings):
     EVENT_UPLOAD_FOLDER: str = "event_uploads" # Cloudinary folder for admin event/series images
     ARTIST_PHOTO_FOLDER: str = "artist_photos" # Cloudinary folder for lazy artist photos
     ENABLE_DEV_ENDPOINTS: bool = False         # local-only debug routes (e.g. /dev/artist-photo)
+    # Peers whose forwarded-IP headers we believe (the ALB reaches tasks from a VPC-private
+    # address). Anything else is treated as the client itself, headers ignored.
+    TRUSTED_PROXY_CIDRS: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
     YOUTUBE_API_KEY: str = ""                  # YouTube Data API v3 key (video metadata on import)
     # Cloudinary moderation add-on ("" = off; e.g. "aws_rek", "webpurify").
     # Costs per asset past the free quota (see CLAUDE.md media section).
@@ -238,6 +246,22 @@ class Settings(BaseSettings):
     REVENUECAT_ENTITLEMENT_BASIC: str = "loud"      # RevenueCat entitlement id for LOUD (basic)
     REVENUECAT_ENTITLEMENT_PRO: str = "deafening"   # RevenueCat entitlement id for DEAFENING (pro)
     FOUNDER_CUTOFF: str = ""                    # ISO date (YYYY-MM-DD); purchases on/before get is_founder. "" = disabled
+
+    @model_validator(mode="after")
+    def _validate_secrets(self):
+        """Refuse to start with a missing or placeholder signing key. An empty or
+        well-known SECRET_KEY means every JWT and verification-code HMAC is forgeable."""
+        if not self.SECRET_KEY:
+            raise ValueError(
+                "SECRET_KEY is empty. Set a random 256-bit secret (JWTs are signed with it)."
+            )
+        if self.SECRET_KEY == _PLACEHOLDER_SECRET:
+            raise ValueError(
+                "SECRET_KEY is still the sample placeholder. Generate a real secret "
+                "(e.g. `python -c \"import secrets; print(secrets.token_urlsafe(64))\"`) "
+                "and set it in .env / Secrets Manager before running."
+            )
+        return self
 
 
 settings = Settings()
