@@ -1,9 +1,14 @@
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import re
 import secrets
+import time
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -11,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.redis import (
+    claim_code_send,
     clear_password_reset_code,
     clear_verification_code,
     cooldown_remaining,
@@ -18,7 +24,10 @@ from app.core.redis import (
     get_verification_code,
     increment_password_reset_attempts,
     increment_verification_attempts,
+    is_email_suppressed,
     is_refresh_token_valid,
+    record_outbound_email,
+    suppress_email,
     revoke_all_refresh_tokens,
     revoke_refresh_token,
     start_cooldown,
@@ -86,6 +95,10 @@ from app.schemas.auth import (
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+_DISPOSABLE_DOMAINS = frozenset(
+    d.strip().lower() for d in settings.DISPOSABLE_EMAIL_DOMAINS.split(",") if d.strip()
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 _bearer = HTTPBearer()
@@ -205,6 +218,8 @@ async def _get_user_by_email(db: AsyncSession, email: str) -> User | None:
 
 
 async def _email_code(email: str, code: str) -> None:
+    if await is_email_suppressed(email):
+        return  # hard-bounced before; sending again only damages our sender reputation
     try:
         await send_verification_email(email, code)
     except EmailSendError:
@@ -212,13 +227,102 @@ async def _email_code(email: str, code: str) -> None:
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Could not send the email. Please try again.",
         )
+    sent = await record_outbound_email()
+    if sent == settings.EMAIL_HOURLY_ALERT_THRESHOLD:  # == so it fires once per hour, not per send
+        logger.warning(
+            "outbound verification emails passed %s in one hour - possible signup abuse", sent
+        )
+
+
+async def _may_send_code(scope: str, email: str) -> bool:
+    """Cooldown plus a per-address 24h cap.
+
+    Bounds how much mail a single address can be sent without ever refusing a code to
+    someone who legitimately needs one (a real user never approaches the cap).
+    """
+    if await cooldown_remaining(scope, email) > 0:
+        return False
+    return await claim_code_send(scope, email, settings.EMAIL_CODE_MAX_PER_DAY)
 
 
 async def _send_code(email: str) -> None:
     """Generate, store (hashed), and email a fresh signup verification code."""
+    if not await _may_send_code("emailverify", email):
+        return
     code = generate_verification_code()
     await store_verification_code(email, hash_verification_code(code))
+    await start_cooldown("emailverify", email)
     await _email_code(email, code)
+
+
+def _is_disposable(email: str) -> bool:
+    return email.rsplit("@", 1)[-1].strip().lower() in _DISPOSABLE_DOMAINS
+
+
+def _resend_signature_ok(msg_id: str, timestamp: str, body: bytes, header: str) -> bool:
+    """Verify a Svix-signed Resend webhook (signature over id.timestamp.body)."""
+    secret = settings.RESEND_WEBHOOK_SECRET
+    if not (secret and msg_id and timestamp and header):
+        return False
+    try:
+        if abs(time.time() - int(timestamp)) > 300:  # reject replays of an old delivery
+            return False
+        key = base64.b64decode(secret.split("_", 1)[1] if secret.startswith("whsec_") else secret)
+    except (ValueError, TypeError, base64.binascii.Error):
+        return False
+    signed = b".".join([msg_id.encode(), timestamp.encode(), body])
+    expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    # Header holds space-separated "v1,<sig>" pairs; more than one during secret rotation.
+    return any(
+        version == "v1" and hmac.compare_digest(sig, expected)
+        for version, _, sig in (part.partition(",") for part in header.split())
+    )
+
+
+_HARD_BOUNCE_TYPES = {"permanent", "hard"}
+
+
+def _addresses_to_suppress(payload: dict) -> tuple[list[str], str]:
+    """Recipients a delivery event should stop mail to, and why ("" = suppress nothing)."""
+    data = payload.get("data") or {}
+    recipients = [a for a in (data.get("to") or []) if a]
+    event = payload.get("type")
+    if not recipients:
+        return [], ""
+    if event == "email.complained":
+        return recipients, "spam complaint"
+    if event == "email.bounced":
+        kind = ((data.get("bounce") or {}).get("type") or "").lower()
+        # Only permanent failures. A transient bounce (full mailbox, greylisting) must not
+        # cost a real user weeks of undeliverable codes, so when in doubt we keep sending.
+        if kind in _HARD_BOUNCE_TYPES:
+            return recipients, "hard bounce"
+        logger.info("bounce not treated as permanent (type=%r)", kind)
+    return [], ""
+
+
+@router.post("/webhooks/resend", include_in_schema=False)
+async def resend_webhook(request: Request):
+    """Resend delivery events; permanent bounces and spam complaints suppress the address.
+
+    Re-mailing addresses that bounce or complain is what wrecks sender reputation, and a
+    spike in either is the clearest signal signup is being used to mail strangers.
+    """
+    body = await request.body()
+    if not _resend_signature_ok(
+        request.headers.get("svix-id", ""),
+        request.headers.get("svix-timestamp", ""),
+        body,
+        request.headers.get("svix-signature", ""),
+    ):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid webhook signature.")
+
+    recipients, reason = _addresses_to_suppress(json.loads(body))
+    for address in recipients:
+        await suppress_email(address, settings.EMAIL_BOUNCE_SUPPRESS_DAYS * 86400)
+    if recipients:
+        logger.warning("suppressed %s address(es) after %s", len(recipients), reason)
+    return {"ok": True}
 
 
 def _auto_username_base(identity: SocialIdentity) -> str:
@@ -253,6 +357,11 @@ async def _unique_username(db: AsyncSession, base: str) -> str:
 )
 async def signup(data: SignupRequest, db: AsyncSession = Depends(get_db)):
     """Create an unverified account and email a code. No tokens until verify-email."""
+    if _is_disposable(data.email):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please sign up with a permanent email address.",
+        )
     existing = await _get_user_by_email(db, data.email)
     if existing is not None:
         if existing.is_verified:
@@ -480,11 +589,11 @@ async def _social_login(
 )
 async def forgot_password(data: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
     """Email a reset code. Always 202 so it never reveals whether the email exists."""
-    remaining = await cooldown_remaining("pwreset", data.email)
-    if remaining == 0:
-        user = await _get_user_by_email(db, data.email)
-        # Only send to a real, verified, password-capable account.
-        if user is not None and user.is_verified and user.hashed_password:
+    user = await _get_user_by_email(db, data.email)
+    # Only send to a real, verified, password-capable account, so probing an unknown
+    # address never consumes that address's daily quota.
+    if user is not None and user.is_verified and user.hashed_password:
+        if await _may_send_code("pwreset", data.email):
             code = generate_verification_code()
             await store_password_reset_code(data.email, hash_verification_code(code))
             await start_cooldown("pwreset", data.email)

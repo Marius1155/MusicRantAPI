@@ -153,6 +153,37 @@ async def cooldown_remaining(scope: str, ident: str) -> int:
     return ttl if ttl and ttl > 0 else 0
 
 
+# Outbound-email volume guards. Cooldowns pace repeats to one address; these bound the
+# total, so a mailbomb can't burn the sending quota that real verification codes depend on.
+
+async def claim_code_send(scope: str, ident: str, cap: int) -> bool:
+    """Count one code send for an address; False once it has had `cap` in 24h."""
+    key = f"{scope}:daily:{ident.lower()}"
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.incr(key)
+        pipe.expire(key, 86400, nx=True)  # fixed window from the first send, never extended
+        count, _ = await pipe.execute()
+    return count <= cap
+
+
+async def record_outbound_email() -> int:
+    """Count one sent email in the current hour; returns the running total."""
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.incr("email:sent:hour")
+        pipe.expire("email:sent:hour", 3600, nx=True)
+        count, _ = await pipe.execute()
+    return count
+
+
+async def suppress_email(address: str, ttl_seconds: int) -> None:
+    """Stop sending to an address that hard-bounced (protects sender reputation)."""
+    await redis.set(f"email:suppressed:{address.lower()}", 1, ex=ttl_seconds)
+
+
+async def is_email_suppressed(address: str) -> bool:
+    return await redis.exists(f"email:suppressed:{address.lower()}") == 1
+
+
 # Generic one-shot marker (atomic): True if newly claimed, False if already set.
 
 async def mark_once(key: str, ttl_seconds: int) -> bool:

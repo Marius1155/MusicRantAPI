@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.models.user import User, UserBlock, UserMute, user_follows
 from app.schemas.notification import RelationshipListResponse, UserSummary
 from app.schemas.profile import ConnectionsResponse, ConnectionUser
+from app.services.counters import bump_follow_counts
 from app.services.relationships import is_blocked_either
 from app.workers.notification_tasks import enqueue_follow_notification
 
@@ -34,8 +35,7 @@ async def _unfollow(db: AsyncSession, follower: User, followed: User) -> None:
         )
     )
     if res.rowcount:
-        follower.following_count = max(0, follower.following_count - 1)
-        followed.followers_count = max(0, followed.followers_count - 1)
+        await bump_follow_counts(db, follower.id, followed.id, -1)
 
 
 # Follow / unfollow / followers / following
@@ -53,8 +53,7 @@ async def follow_user(
         .on_conflict_do_nothing()
     )
     if res.rowcount:
-        current_user.following_count += 1
-        target.followers_count += 1
+        await bump_follow_counts(db, current_user.id, user_id, 1)
     await db.commit()
     if res.rowcount:
         enqueue_follow_notification(current_user.id, user_id)

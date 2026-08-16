@@ -17,6 +17,7 @@ from app.schemas.bookmark import (
     BookmarkFeedResponse, BookmarkRequest, BookmarkStateResponse, CategoryCreateRequest,
     CategoryListResponse, CategoryRenameRequest, CategoryResponse,
 )
+from app.services.counters import bump_review_counter
 
 router = APIRouter(tags=["bookmarks"])
 
@@ -55,7 +56,7 @@ async def bookmark(
                 select(Bookmark).where(Bookmark.user_id == current_user.id, Bookmark.review_id == review_id)
             )
         else:
-            review.bookmarks_count += 1
+            await bump_review_counter(db, review_id, Review.bookmarks_count, 1)
 
     if body.category_ids is not None:
         await _set_membership(db, bm, set(body.category_ids), current_user.id)
@@ -111,9 +112,7 @@ async def unbookmark(
     if bm is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not bookmarked.")
     await db.delete(bm)  # cascades folder memberships
-    review = await db.get(Review, review_id)
-    if review is not None and review.bookmarks_count > 0:
-        review.bookmarks_count -= 1
+    await bump_review_counter(db, review_id, Review.bookmarks_count, -1)
     await db.commit()
 
 

@@ -75,6 +75,19 @@ class Settings(BaseSettings):
     EMAIL_CODE_TTL_MIN: int = 10               # how long a code is valid (Valkey TTL on every code)
     EMAIL_CODE_MAX_ATTEMPTS: int = 5           # wrong tries before the code is burned
     EMAIL_CODE_RESEND_COOLDOWN_SEC: int = 60   # min gap between resend requests
+    EMAIL_CODE_MAX_PER_DAY: int = 10           # codes one address can be sent in 24h
+    EMAIL_HOURLY_ALERT_THRESHOLD: int = 500    # log loudly past this many sends in an hour
+    EMAIL_BOUNCE_SUPPRESS_DAYS: int = 30       # how long a hard-bounced address stays suppressed
+    RESEND_WEBHOOK_SECRET: str = ""            # Svix signing secret for /webhooks/resend ("" = off)
+    # Throwaway providers, blocked at signup. Not exhaustive by design: this trims casual
+    # abuse, it is not the defence against a scripted flood (that needs a signup challenge).
+    DISPOSABLE_EMAIL_DOMAINS: str = (
+        "mailinator.com,guerrillamail.com,guerrillamail.net,guerrillamail.org,sharklasers.com,"
+        "10minutemail.com,10minutemail.net,tempmail.com,temp-mail.org,throwawaymail.com,"
+        "yopmail.com,yopmail.net,trashmail.com,getnada.com,dispostable.com,maildrop.cc,"
+        "fakeinbox.com,mintemail.com,mohmal.com,emailondeck.com,spamgourmet.com,mailnesia.com,"
+        "tempr.email,discard.email,tempmailo.com,moakt.com,inboxkitten.com"
+    )
 
     # Social sign-in (verified server-side against each provider's JWKS)
     # Comma-separated so one backend accepts iOS + Android + Web client IDs.

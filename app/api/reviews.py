@@ -50,7 +50,8 @@ from app.services.profile_colors import effective_theme_colors
 from app.services.ranking import rank_reviews
 from app.services.affinity import bump_user_affinity
 from app.services.mentions import sync_review_mentions
-from app.services.popularity import hot_score, review_hot_score
+from app.services.counters import bump_review_counter
+from app.services.popularity import hot_score
 from app.services.relationships import is_blocked_either
 from app.workers.feed_tasks import (
     enqueue_affinity_cache_sync, enqueue_artist_affinity_update,
@@ -379,8 +380,7 @@ async def create_post(
         db.add(ReviewMedia(review_id=review.id, position=m.get("position", pos), kind=m["kind"],
                            url=m["url"], public_id=m["public_id"], width=m["width"], height=m["height"]))
     if parent is not None:
-        parent.comments_count += 1
-        parent.popularity_score = review_hot_score(parent)
+        await bump_review_counter(db, parent.id, Review.comments_count, 1)
         # A reply is the strongest engagement signal toward the parent's author.
         await bump_user_affinity(db, current_user.id, parent.user_id, settings.AFFINITY_WEIGHT_COMMENT)
 
@@ -393,6 +393,8 @@ async def create_post(
     await db.commit()
     await db.refresh(review)
     if parent is not None:
+        # The response embeds the parent; its session copy predates the atomic UPDATE.
+        await db.refresh(parent)
         enqueue_reply_notification(review.id)
         enqueue_affinity_cache_sync(current_user.id)  # affinity toward the parent's author changed
     for uid in mention_notify:
@@ -655,10 +657,8 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
     # Reposts are disposable: drop any pointing at this review, and if this row is itself
     # a repost, decrement the original's count.
     if review.repost_of_id is not None:
-        original_of_repost = await db.get(Review, review.repost_of_id)
-        if original_of_repost is not None and original_of_repost.reposts_count > 0:
-            original_of_repost.reposts_count -= 1
-            original_of_repost.popularity_score = review_hot_score(original_of_repost)
+        # No-op if the original is already gone; the UPDATE just matches no rows.
+        await bump_review_counter(db, review.repost_of_id, Review.reposts_count, -1)
     await db.execute(delete(Review).where(Review.repost_of_id == review.id))
 
     if (review.content_type is not None and review.is_latest
@@ -712,10 +712,7 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
         await db.execute(delete(ReviewArtist).where(ReviewArtist.review_id == review.id))
     else:
         if review.parent_id is not None:
-            parent = await db.get(Review, review.parent_id)
-            if parent is not None and parent.comments_count > 0:
-                parent.comments_count -= 1
-                parent.popularity_score = review_hot_score(parent)
+            await bump_review_counter(db, review.parent_id, Review.comments_count, -1)
         await db.delete(review)
         await db.flush()
 
@@ -769,8 +766,7 @@ async def like_review(
         pg_insert(review_likes).values(user_id=current_user.id, review_id=original.id).on_conflict_do_nothing()
     )
     if res.rowcount:
-        original.likes_count += 1
-        original.popularity_score = review_hot_score(original)
+        await bump_review_counter(db, original.id, Review.likes_count, 1)
         await bump_user_affinity(db, current_user.id, original.user_id, settings.AFFINITY_WEIGHT_LIKE)
     await db.commit()
     if res.rowcount:
@@ -802,9 +798,7 @@ async def unlike_review(
         )
     )
     if res.rowcount:
-        if original.likes_count > 0:
-            original.likes_count -= 1
-        original.popularity_score = review_hot_score(original)
+        await bump_review_counter(db, original.id, Review.likes_count, -1)
     await db.commit()
 
 
@@ -839,11 +833,13 @@ async def repost_review(
         popularity_score=hot_score(0, datetime.now(timezone.utc)),
     )
     db.add(repost)
-    original.reposts_count += 1
-    original.popularity_score = review_hot_score(original)
+    await bump_review_counter(db, original.id, Review.reposts_count, 1)
     await bump_user_affinity(db, current_user.id, original.user_id, settings.AFFINITY_WEIGHT_REPOST)
     await db.commit()
     await db.refresh(repost)
+    # The response embeds the original as repost_of; the session copy predates the atomic
+    # UPDATE and expire_on_commit is off, so it would serialize a stale reposts_count.
+    await db.refresh(original)
     if original.user_id != current_user.id:
         enqueue_repost_notification(current_user.id, original.id)
     enqueue_affinity_cache_sync(current_user.id)
@@ -867,10 +863,7 @@ async def unrepost_review(
     )
     if repost is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "You haven't reposted this.")
-    original = await db.get(Review, original_id)
-    if original is not None and original.reposts_count > 0:
-        original.reposts_count -= 1
-        original.popularity_score = review_hot_score(original)
+    await bump_review_counter(db, original_id, Review.reposts_count, -1)
     await db.delete(repost)
     await db.commit()
 

@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from datetime import datetime
 
+from sqlalchemy import func
+
 from app.core.config import settings
 
 # Reddit's epoch + time scale: ~45000s of age is worth one log10 point, i.e. a fresh
@@ -49,6 +51,26 @@ def review_hot_score(review) -> float:
         weighted_interactions(review.likes_count, review.reposts_count, review.comments_count),
         review.date_created,
     )
+
+
+def review_hot_score_sql(**counters):
+    """review_hot_score as a SQL expression, so a counter bump and the rescore it implies
+    happen in one atomic UPDATE. Pass the new value for whichever counter is changing
+    (e.g. likes_count=Review.likes_count + 1); the rest read from the row being updated."""
+    from app.models.social import Review
+
+    likes = counters.get("likes_count", Review.likes_count)
+    reposts = counters.get("reposts_count", Review.reposts_count)
+    comments = counters.get("comments_count", Review.comments_count)
+    weighted = (
+        settings.POPULARITY_WEIGHT_LIKE * likes
+        + settings.POPULARITY_WEIGHT_REPOST * reposts
+        + settings.POPULARITY_WEIGHT_COMMENT * comments
+    )
+    # Postgres log() with one argument is base 10, matching math.log10 above.
+    return func.log(func.greatest(weighted, 1.0)) + (
+        func.extract("epoch", Review.date_created) - _EPOCH
+    ) / _SCALE
 
 
 def object_popularity(reviews_count: int, last_reviewed_at: datetime | None) -> float:

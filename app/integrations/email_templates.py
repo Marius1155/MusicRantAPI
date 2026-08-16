@@ -95,8 +95,12 @@ def verification_email(code: str, minutes: int) -> tuple[str, str, str]:
 <td align="center" style="background:{_CODE_BG};border-radius:10px;padding:18px 0;">
 <span style="font-family:{_FONT_FANCY};font-size:44px;letter-spacing:14px;color:{_ACCENT};">{code}</span>
 </td></tr></table>
-<p style="margin:24px 0 0;color:{_MUTED};font-size:14px;font-family:{_FONT_BODY};">This code expires in {minutes} minutes. If you didn't request it, you can safely ignore this email.</p>"""
-    text = f"Your {BRAND_NAME} verification code is {code}. It expires in {minutes} minutes."
+<p style="margin:24px 0 0;color:{_MUTED};font-size:14px;font-family:{_FONT_BODY};">This code expires in {minutes} minutes. Someone entered this address while creating a {BRAND_NAME} account &mdash; if that wasn't you, just ignore this email and nothing else will happen.</p>"""
+    text = (
+        f"Your {BRAND_NAME} verification code is {code}. It expires in {minutes} minutes. "
+        f"Someone entered this address while creating a {BRAND_NAME} account; if that wasn't "
+        f"you, ignore this email and nothing else will happen."
+    )
     return subject, _shell(body, preheader=f"Your code is {code}"), text
 
 

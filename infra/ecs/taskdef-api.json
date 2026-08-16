@@ -153,6 +153,10 @@
         {
           "name": "YOUTUBE_API_KEY",
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:YOUTUBE_API_KEY::"
+        },
+        {
+          "name": "RESEND_WEBHOOK_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:RESEND_WEBHOOK_SECRET::"
         }
       ],
       "logConfiguration": {
