@@ -62,7 +62,11 @@ async def fetch_video_metadata(video_id: str) -> dict:
     edits the title and passes the values back on create."""
     if not settings.YOUTUBE_API_KEY:
         raise YoutubeError("YouTube import is not configured.")
-    params = {"part": "snippet,contentDetails", "id": video_id, "key": settings.YOUTUBE_API_KEY}
+    params = {
+        "part": "snippet,contentDetails,statistics",
+        "id": video_id,
+        "key": settings.YOUTUBE_API_KEY,
+    }
     async with httpx.AsyncClient(timeout=20.0) as client:
         try:
             resp = await client.get(_VIDEOS_API, params=params)
@@ -77,6 +81,8 @@ async def fetch_video_metadata(video_id: str) -> dict:
         raise YoutubeError("Video not found (it may be private or deleted).")
     snippet = items[0].get("snippet", {})
     details = items[0].get("contentDetails", {})
+    stats = items[0].get("statistics", {})
+    views = stats.get("viewCount")
     return {
         "youtube_id": video_id,
         "youtube_url": watch_url(video_id),
@@ -85,6 +91,8 @@ async def fetch_video_metadata(video_id: str) -> dict:
         "release_date": (snippet.get("publishedAt") or "")[:10],  # YYYY-MM-DD
         "duration_ms": _duration_to_ms(details.get("duration", "")),
         "thumbnail_url": thumbnail_url(video_id),
+        # preview only; hidden counts come back absent
+        "view_count": int(views) if views is not None else None,
     }
 
 
