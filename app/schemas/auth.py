@@ -51,6 +51,9 @@ class SignupRequest(BaseModel):
     password: str
     password_confirm: str
     display_name: str | None = None  # optional
+    # hCaptcha solve. Optional in the schema so the field can ship before the client does;
+    # the endpoint rejects a missing token whenever HCAPTCHA_SECRET is configured.
+    captcha_token: str | None = None
 
     @field_validator("email")
     @classmethod

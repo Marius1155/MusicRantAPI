@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -45,7 +45,8 @@ class Song(SearchableMixin, Base):
     # dedup key. `isrcs` keeps the full set so Apple Music can be queried by all.
     isrc: Mapped[str | None] = mapped_column(String(12), unique=True, index=True)
     isrcs: Mapped[list[str] | None] = mapped_column(ARRAY(String(12)))
-    title: Mapped[str] = mapped_column(String(500), index=True)
+    # Unbounded: MusicBrainz titles run past 1000 chars (see migration 0049).
+    title: Mapped[str] = mapped_column(Text, index=True)
     length: Mapped[int] = mapped_column(Integer)
     preview: Mapped[str | None] = mapped_column(String(500))
     # Last time we queried Apple Music for this song's preview/link (null = never).
@@ -110,8 +111,11 @@ class Project(SearchableMixin, Base):
     apple_music_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     musicbrainz_id: Mapped[str | None] = mapped_column(String(36), unique=True)
     release_group_mbid: Mapped[str | None] = mapped_column(String(36), unique=True)
-    title: Mapped[str] = mapped_column(String(500), index=True)
-    length: Mapped[int] = mapped_column(Integer, default=0)
+    # Unbounded: MusicBrainz titles run past 1000 chars (see migration 0049).
+    title: Mapped[str] = mapped_column(Text, index=True)
+    # Sum of the tracks' lengths - overflows int32 even when no single track does
+    # (see migration 0050).
+    length: Mapped[int] = mapped_column(BigInteger, default=0)
     number_of_songs: Mapped[int] = mapped_column(Integer)
     # Declared tracklist length from MusicBrainz (sum of the chosen release's non-video
     # medium track counts). Distinct from number_of_songs, which is what we actually

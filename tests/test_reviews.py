@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from pydantic import ValidationError
 
 from app.integrations import cloudinary_uploads as cu
@@ -33,13 +34,6 @@ def test_average_from_buckets():
     assert ratings._average(obj, "reviews_count") == round((4 + 15) / 4, 4)
 
 
-def test_adjust_floors_at_zero():
-    obj = _entity()
-    ratings._adjust(obj, "reviews_count", "3", -1)
-    assert obj.reviews_count == 0
-    assert obj.reviews_count_3 == 0
-
-
 def _entity():
     ns = SimpleNamespace(star_average=0.0, reviews_count=0)
     for suf in ratings._SUFFIXES:
@@ -47,78 +41,117 @@ def _entity():
     return ns
 
 
-def _user():
-    ns = SimpleNamespace()
-    for prefix in ("reviews_count", "project_reviews_count"):
-        setattr(ns, prefix, 0)
-        for suf in ratings._SUFFIXES:
-            setattr(ns, f"{prefix}_{suf}", 0)
-    return ns
+def _sql(stmt) -> str:
+    return str(
+        stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    ).replace("\n", " ")
 
 
-class _FakeEntityDB:
-    def __init__(self, entity):
-        self.entity = entity
+class _Capture:
+    """Stands in for AsyncSession, recording statements instead of executing them."""
 
-    async def get(self, _model, _oid):
-        return self.entity
+    def __init__(self):
+        self.stmts = []
+
+    async def execute(self, stmt):
+        self.stmts.append(stmt)
+
+
+def _overall(content_type, stars, delta):
+    db = _Capture()
+    user = SimpleNamespace(id=7)
+    asyncio.run(ratings._apply_overall(db, content_type, 1, user, stars, delta))
+    return [_sql(s) for s in db.stmts]
+
+
+def _categories(pairs, delta):
+    db = _Capture()
+    asyncio.run(ratings._apply_categories(db, "projects", 1, pairs, delta))
+    return [_sql(s) for s in db.stmts]
+
+
+# The aggregates must move in SQL, never as a Python read-modify-write: two concurrent
+# reviews of one object would otherwise both read bucket N and both write N+1, losing a
+# rating and leaving star_average derived from the drifted histogram.
+
+def test_adjust_floors_at_zero():
+    obj_sql = _overall("projects", 3.0, -1)[0]
+    assert "reviews_count=greatest(projects.reviews_count + -1, 0)" in obj_sql
+    assert "reviews_count_3=greatest(projects.reviews_count_3 + -1, 0)" in obj_sql
 
 
 def test_apply_overall_updates_object_and_user():
-    entity, user = _entity(), _user()
-    db = _FakeEntityDB(entity)
-    asyncio.run(ratings._apply_overall(db, "projects", 1, user, 4.0, +1))
-    assert entity.reviews_count == 1 and entity.reviews_count_4 == 1
-    assert entity.star_average == 4.0
-    assert user.reviews_count == 1 and user.reviews_count_4 == 1
-    assert user.project_reviews_count == 1 and user.project_reviews_count_4 == 1
+    stmts = _overall("projects", 4.0, +1)
+    obj, usr = stmts[0], stmts[1]
+    assert obj.startswith("UPDATE projects")
+    assert "reviews_count=greatest(projects.reviews_count + 1, 0)" in obj
+    assert "reviews_count_4=greatest(projects.reviews_count_4 + 1, 0)" in obj
+    assert usr.startswith("UPDATE users")
+    assert "reviews_count_4=greatest(users.reviews_count_4 + 1, 0)" in usr
+    assert "project_reviews_count_4=greatest(users.project_reviews_count_4 + 1, 0)" in usr
+    assert "WHERE users.id = 7" in usr
+
+
+def test_average_is_derived_from_the_new_bucket_values():
+    """The whole point: the recompute must see the bumped bucket, not the pre-update row."""
+    obj = _overall("projects", 4.0, +1)[0]
+    assert "greatest(projects.reviews_count_4 + 1, 0) * 4.0" in obj
+    assert "star_average=coalesce(round(CAST(" in obj
+
+
+def test_only_the_touched_bucket_moves():
+    obj = _overall("projects", 4.0, +1)[0]
+    # the other nine buckets appear in the average, but are never assigned
+    assert "reviews_count_5=" not in obj
+    assert "reviews_count_0_5=" not in obj
+
+
+def test_landing_a_review_bumps_recency_but_retracting_does_not():
+    assert "last_reviewed_at=now()" in _overall("projects", 4.0, +1)[0]
+    assert "last_reviewed_at=" not in _overall("projects", 4.0, -1)[0]
 
 
 def test_rereview_swaps_rating():
-    entity, user = _entity(), _user()
-    db = _FakeEntityDB(entity)
-    asyncio.run(ratings._apply_overall(db, "projects", 1, user, 4.0, +1))  # first review
-    # re-review 4 -> 5: retract old, apply new
-    asyncio.run(ratings._apply_overall(db, "projects", 1, user, 4.0, -1))
-    asyncio.run(ratings._apply_overall(db, "projects", 1, user, 5.0, +1))
-    assert entity.reviews_count == 1  # still one effective rating
-    assert entity.reviews_count_4 == 0 and entity.reviews_count_5 == 1
-    assert entity.star_average == 5.0
-    assert user.project_reviews_count == 1 and user.project_reviews_count_5 == 1
+    retract = _overall("projects", 4.0, -1)[0]
+    apply_ = _overall("projects", 5.0, +1)[0]
+    assert "reviews_count_4=greatest(projects.reviews_count_4 + -1, 0)" in retract
+    assert "reviews_count_5=greatest(projects.reviews_count_5 + 1, 0)" in apply_
+
+
+def test_popularity_is_rescored_in_the_same_statement():
+    obj = _overall("projects", 4.0, +1)[0]
+    assert "popularity_score=CASE WHEN" in obj
+    assert "log(greatest(greatest(projects.reviews_count + 1, 0)" in obj
 
 
 # --- per-category aggregates -----------------------------------------------
 
-class _FakeCatDB:
-    def __init__(self, scalar_returns=()):
-        self._ret = list(scalar_returns)
-        self.added = []
-
-    async def scalar(self, _stmt):
-        return self._ret.pop(0) if self._ret else None
-
-    def add(self, obj):
-        self.added.append(obj)
+def test_apply_category_upserts_so_concurrent_first_raters_cannot_collide():
+    sql = _categories([(T.LYRICS, 4.0)], +1)[0]
+    assert sql.startswith("INSERT INTO object_category_ratings")
+    assert "ON CONFLICT ON CONSTRAINT uq_objcatrating DO UPDATE" in sql
+    assert "count = (object_category_ratings.count + 1)" in sql
 
 
-def test_apply_category_creates_row():
-    db = _FakeCatDB(scalar_returns=[None])
-    asyncio.run(ratings._apply_categories(db, "projects", 1, [(T.LYRICS, 4.0)], +1))
-    row = db.added[0]
-    assert row.count == 1 and float(row.sum_stars) == 4.0 and row.star_average == 4.0
+def test_apply_category_recomputes_average_from_new_values():
+    sql = _categories([(T.LYRICS, 4.0)], +1)[0]
+    assert "sum_stars = (object_category_ratings.sum_stars + CAST(4.0 AS NUMERIC))" in sql
+    assert "star_average = round(CAST((object_category_ratings.sum_stars + CAST(4.0 AS NUMERIC)) / CAST((object_category_ratings.count + 1) AS NUMERIC)" in sql
 
 
-def test_retract_category_updates_average():
-    existing = SimpleNamespace(count=2, sum_stars=9.0, star_average=4.5)  # was 4 and 5
-    db = _FakeCatDB(scalar_returns=[existing])
-    asyncio.run(ratings._apply_categories(db, "projects", 1, [(T.LYRICS, 5.0)], -1))
-    assert existing.count == 1 and float(existing.sum_stars) == 4.0 and existing.star_average == 4.0
+def test_retract_category_updates_average_and_floors():
+    sql = _categories([(T.LYRICS, 5.0)], -1)[0]
+    assert sql.startswith("UPDATE object_category_ratings")
+    assert "count=greatest(object_category_ratings.count - 1, 0)" in sql
+    assert "nullif(greatest(object_category_ratings.count - 1, 0), 0)" in sql
 
 
 def test_retract_missing_category_is_noop():
-    db = _FakeCatDB(scalar_returns=[None])
-    asyncio.run(ratings._apply_categories(db, "projects", 1, [(T.LYRICS, 5.0)], -1))
-    assert db.added == []
+    """No row means nothing to take back - the WHERE simply matches nothing, and a retract
+    must never insert one (that would create a negative aggregate out of thin air)."""
+    sql = _categories([(T.LYRICS, 5.0)], -1)[0]
+    assert not sql.startswith("INSERT")
+    assert "WHERE object_category_ratings.content_type = 'projects'" in sql
 
 
 # --- request validation ----------------------------------------------------

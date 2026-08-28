@@ -7,6 +7,7 @@ from app.api.artists import router as artists_router
 from app.api.auth import router as auth_router
 from app.api.browse import router as browse_router
 from app.api.covers import router as covers_router
+from app.api.song_merges import router as song_merges_router
 from app.api.events import router as events_router
 from app.api.bookmarks import router as bookmarks_router
 from app.api.feed import router as feed_router
@@ -56,6 +57,7 @@ async def health():
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(covers_router)
+app.include_router(song_merges_router)
 app.include_router(videos_router)
 app.include_router(events_router)
 app.include_router(projects_router)

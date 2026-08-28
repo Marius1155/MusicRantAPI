@@ -10,11 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.imports.musicbrainz.constants import (
     ALLOWED_PRIMARY_TYPE_IDS,
     MB_STATUS_OFFICIAL,
+    VARIOUS_ARTISTS_GID,
     VIDEO_MEDIUM_FORMAT_NAMES,
 )
 
 _ALLOWED_TYPE_IDS = sorted(ALLOWED_PRIMARY_TYPE_IDS)
 _VIDEO_FORMATS = sorted(VIDEO_MEDIUM_FORMAT_NAMES)
+
+# Drops the Various Artists compilations. Expects `rg` in scope and a :va_gid param.
+_NOT_VARIOUS_ARTISTS = """
+        AND NOT EXISTS (
+            SELECT 1 FROM artist_credit_name acn
+            JOIN artist a ON a.id = acn.artist
+            WHERE acn.artist_credit = rg.artist_credit AND a.gid = CAST(:va_gid AS uuid)
+        )"""
 
 
 async def _rows(
@@ -34,20 +43,25 @@ async def _rows(
 # Release groups
 
 async def fetch_release_groups(session: AsyncSession, rg_mbids: list[str]) -> list[dict]:
-    """id, gid, name, artist_credit, primary_type (name) for allowed-type RGs only."""
+    """id, gid, name, artist_credit, primary_type (name) for allowed-type RGs only.
+
+    The derivation choke point: anything filtered out here is never imported, whichever
+    path (full import or incremental refresh) supplied the gids.
+    """
     if not rg_mbids:
         return []
     return await _rows(
         session,
-        """
+        f"""
         SELECT rg.id, rg.gid::text AS gid, rg.name, rg.artist_credit, pt.name AS primary_type
         FROM release_group rg
         JOIN release_group_primary_type pt ON pt.id = rg.type
-        WHERE rg.gid::text IN :rg_mbids AND rg.type IN :type_ids
+        WHERE rg.gid::text IN :rg_mbids AND rg.type IN :type_ids{_NOT_VARIOUS_ARTISTS}
         """,
         expanding=["rg_mbids", "type_ids"],
         rg_mbids=rg_mbids,
         type_ids=_ALLOWED_TYPE_IDS,
+        va_gid=VARIOUS_ARTISTS_GID,
     )
 
 
@@ -73,12 +87,16 @@ async def fetch_release_groups_by_barcode(
 
 
 async def count_release_groups(session: AsyncSession) -> int:
-    """Total allowed-type release groups in the mirror."""
+    """Total importable release groups in the mirror."""
     rows = await _rows(
         session,
-        "SELECT count(*) AS n FROM release_group WHERE type IN :type_ids",
+        f"""
+        SELECT count(*) AS n FROM release_group rg
+        WHERE rg.type IN :type_ids{_NOT_VARIOUS_ARTISTS}
+        """,
         expanding=["type_ids"],
         type_ids=_ALLOWED_TYPE_IDS,
+        va_gid=VARIOUS_ARTISTS_GID,
     )
     return rows[0]["n"]
 
@@ -86,13 +104,18 @@ async def count_release_groups(session: AsyncSession) -> int:
 async def fetch_rg_id_page(
     session: AsyncSession, after: int, limit: int, shards: int = 1, shard: int = 0
 ) -> list[dict]:
-    """One keyset page of allowed-type release groups: [{id, gid}], ordered by id.
+    """One keyset page of importable release groups: [{id, gid}], ordered by id.
 
     With shards > 1, returns only rows where id % shards == shard, so independent
     processes can split the work with no overlap.
     """
     shard_clause = " AND rg.id % :shards = :shard" if shards > 1 else ""
-    params: dict = {"type_ids": _ALLOWED_TYPE_IDS, "after": after, "lim": limit}
+    params: dict = {
+        "type_ids": _ALLOWED_TYPE_IDS,
+        "after": after,
+        "lim": limit,
+        "va_gid": VARIOUS_ARTISTS_GID,
+    }
     if shards > 1:
         params["shards"] = shards
         params["shard"] = shard
@@ -101,7 +124,7 @@ async def fetch_rg_id_page(
         f"""
         SELECT rg.id, rg.gid::text AS gid
         FROM release_group rg
-        WHERE rg.type IN :type_ids AND rg.id > :after{shard_clause}
+        WHERE rg.type IN :type_ids AND rg.id > :after{shard_clause}{_NOT_VARIOUS_ARTISTS}
         ORDER BY rg.id
         LIMIT :lim
         """,

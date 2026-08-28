@@ -73,6 +73,21 @@ def review_hot_score_sql(**counters):
     ) / _SCALE
 
 
+def object_popularity_sql(reviews_count, last_reviewed_at):
+    """object_popularity as a SQL expression, so a histogram bump and the rescore it implies
+    happen in one atomic UPDATE (mirrors review_hot_score/review_hot_score_sql above).
+
+    Pass the *new* count expression and the last_reviewed_at the row will end up with.
+    """
+    from sqlalchemy import case, or_
+
+    return case(
+        (or_(reviews_count <= 0, last_reviewed_at.is_(None)), 0.0),
+        else_=func.log(func.greatest(reviews_count, 1.0))
+        + (func.extract("epoch", last_reviewed_at) - _EPOCH) / _SCALE,
+    )
+
+
 def object_popularity(reviews_count: int, last_reviewed_at: datetime | None) -> float:
     """Reddit-hot score for a reviewable entity: its review count plus the recency of its
     most recent review. Zero with no reviews (so unreviewed objects don't surface on the

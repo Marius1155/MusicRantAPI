@@ -1,11 +1,12 @@
 """Derive our app schema (artists, songs, projects, …) from the MusicBrainz mirror."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import exc as sa_exc, select
 
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
@@ -33,6 +34,7 @@ from app.imports.musicbrainz.links import classify_artist_links, classify_music_
 from app.imports.musicbrainz.release_selector import ReleaseCandidate, select_best_release
 from app.models.mixins import build_search_text
 from app.models.music import Song
+from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,46 @@ def _credit_names(credit_id: int, credit_artists: dict, artist_detail: dict) -> 
         for a in credit_artists.get(credit_id, [])
         if a in artist_detail and artist_detail[a].get("name")
     ]
+
+
+# Postgres SQLSTATEs worth retrying: a concurrent shard grabbed the same rows, or the lock
+# timed out. Anything else (a constraint or a bad value) will fail identically on every
+# attempt, so retrying it just delays the recording.
+_TRANSIENT_SQLSTATES = {"40001", "40P01", "55P03"}  # serialization, deadlock, lock_not_available
+_PROJECT_TX_ATTEMPTS = 3
+
+
+def _is_transient(exc: BaseException) -> bool:
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if code in _TRANSIENT_SQLSTATES:
+        return True
+    # Connection-level trouble (dropped socket, failover) - the write may simply not have
+    # reached the server. IntegrityError/DataError deliberately do NOT land here.
+    return isinstance(exc, (sa_exc.OperationalError, sa_exc.InterfaceError))
+
+
+async def _record_project_write_failure(rg_mbids: list[str], exc: Exception) -> None:
+    """Persist the release groups whose project write failed, so the gap is findable.
+
+    Its own session: the one that raised is unusable. Best-effort - if even this fails we
+    log and let the original error propagate, since losing the trace beats masking the cause.
+    """
+    if not rg_mbids:
+        return
+    try:
+        async with async_session_factory() as session:
+            async with session.begin():
+                for gid in rg_mbids:
+                    session.add(UnresolvedImportTask(
+                        task_type=ImportTaskType.PROJECT_WRITE_FAILED,
+                        external_id=gid,
+                        resolution_payload={"error": f"{type(exc).__name__}: {exc}"[:2000]},
+                        status=ImportTaskStatus.PENDING_ADMIN,
+                        admin_note="Songs committed but the project write failed; re-derive this release group.",
+                    ))
+    except Exception:
+        logger.exception("could not record project-write failure for %d release group(s)", len(rg_mbids))
 
 
 async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
@@ -299,67 +341,85 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 if tags:
                     await upsert_entity_genres(session, "song", db_id, tags, genre_cache)
 
-    # Projects
-    async with async_session_factory() as session:
-        async with session.begin():
-            for rg_id, rel in chosen.items():
-                rg = rg_by_id[rg_id]
-                project_type = PRIMARY_TYPE_TO_PROJECT_TYPE.get(rg["primary_type"])
-                if not project_type:
-                    continue
-                rel_id = rel["id"]
-                release_date = rg_first_iso.get(rg_id) or iso_from_parts(
-                    *earliest_date.get(rel_id, (None, None, None))
-                )
+    # Projects. Songs committed in the transaction above (the 3-way split is deliberate -
+    # see CLAUDE.md, it keeps batches from serialising on the artist rows), so a failure
+    # here strands them on no album. Record which release groups were lost, then re-raise:
+    # swallowing it is what made this invisible until 103k orphan songs turned up.
+    # Retried because a concurrent shard can deadlock us on shared rows; a constraint or bad
+    # value is not retried (it would fail the same way three times) and is recorded instead.
+    for attempt in range(1, _PROJECT_TX_ATTEMPTS + 1):
+        try:
+            async with async_session_factory() as session:
+                async with session.begin():
+                    for rg_id, rel in chosen.items():
+                        rg = rg_by_id[rg_id]
+                        project_type = PRIMARY_TYPE_TO_PROJECT_TYPE.get(rg["primary_type"])
+                        if not project_type:
+                            continue
+                        rel_id = rel["id"]
+                        release_date = rg_first_iso.get(rg_id) or iso_from_parts(
+                            *earliest_date.get(rel_id, (None, None, None))
+                        )
 
-                track_entries: list[tuple[int, int, int]] = []
-                parsed_tracks: list[ParsedTrack] = []
-                seen_song_ids: set[int] = set()
-                for vt in sorted(
-                    valid_tracks_by_release.get(rel_id, []),
-                    key=lambda x: (x["disc"], x["position"]),
-                ):
-                    song_db_id = rec_to_db.get(vt["recording"])
-                    if song_db_id is None or song_db_id in seen_song_ids:
-                        continue
-                    seen_song_ids.add(song_db_id)
-                    track_entries.append((song_db_id, vt["position"], vt["disc"]))
-                    parsed_tracks.append(ParsedTrack(
-                        recording_int_id=vt["recording"], position=vt["position"],
-                        disc_number=vt["disc"], name=vt["name"], length=vt["length"],
-                    ))
+                        track_entries: list[tuple[int, int, int]] = []
+                        parsed_tracks: list[ParsedTrack] = []
+                        seen_song_ids: set[int] = set()
+                        for vt in sorted(
+                            valid_tracks_by_release.get(rel_id, []),
+                            key=lambda x: (x["disc"], x["position"]),
+                        ):
+                            song_db_id = rec_to_db.get(vt["recording"])
+                            if song_db_id is None or song_db_id in seen_song_ids:
+                                continue
+                            seen_song_ids.add(song_db_id)
+                            track_entries.append((song_db_id, vt["position"], vt["disc"]))
+                            parsed_tracks.append(ParsedTrack(
+                                recording_int_id=vt["recording"], position=vt["position"],
+                                disc_number=vt["disc"], name=vt["name"], length=vt["length"],
+                            ))
 
-                parsed_project = ParsedProject(
-                    release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
-                    project_type=project_type, release_date=release_date,
-                    artist_credit_id=rg["artist_credit"],
-                    record_label=label_by_release.get(rel_id),
-                    barcode=(rel.get("barcode") or None),
-                    expected_track_count=(expected_by_release.get(rel_id) or None),
-                    links=classify_music_links(_link_rows(
-                        rel_links.get(rel_id, []) + rg_links.get(rg_id, [])
-                    )),
-                    tracks=parsed_tracks,
-                    search_text=build_search_text(
-                        rg["name"], *_credit_names(rg["artist_credit"], credit_artists, artist_detail)
-                    ),
-                )
-                project_db_id = await upsert_project(session, parsed_project)
-                result.project_ids.append(project_db_id)
-                result.rg_to_project_id[rg["gid"]] = project_db_id
+                        parsed_project = ParsedProject(
+                            release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
+                            project_type=project_type, release_date=release_date,
+                            artist_credit_id=rg["artist_credit"],
+                            record_label=label_by_release.get(rel_id),
+                            barcode=(rel.get("barcode") or None),
+                            expected_track_count=(expected_by_release.get(rel_id) or None),
+                            links=classify_music_links(_link_rows(
+                                rel_links.get(rel_id, []) + rg_links.get(rg_id, [])
+                            )),
+                            tracks=parsed_tracks,
+                            search_text=build_search_text(
+                                rg["name"], *_credit_names(rg["artist_credit"], credit_artists, artist_detail)
+                            ),
+                        )
+                        project_db_id = await upsert_project(session, parsed_project)
+                        result.project_ids.append(project_db_id)
+                        result.rg_to_project_id[rg["gid"]] = project_db_id
 
-                proj_artist_dbids = [
-                    artist_int_to_db[a]
-                    for a in credit_artists.get(rg["artist_credit"], [])
-                    if a in artist_int_to_db
-                ]
-                if proj_artist_dbids:
-                    await upsert_project_artists(session, project_db_id, proj_artist_dbids)
-                if track_entries:
-                    await upsert_project_songs(session, project_db_id, track_entries)
-                tags = _genre_tags(rg_tags.get(rg_id, []), genre_names)
-                if tags:
-                    await upsert_entity_genres(session, "project", project_db_id, tags, genre_cache)
+                        proj_artist_dbids = [
+                            artist_int_to_db[a]
+                            for a in credit_artists.get(rg["artist_credit"], [])
+                            if a in artist_int_to_db
+                        ]
+                        if proj_artist_dbids:
+                            await upsert_project_artists(session, project_db_id, proj_artist_dbids)
+                        if track_entries:
+                            await upsert_project_songs(session, project_db_id, track_entries)
+                        tags = _genre_tags(rg_tags.get(rg_id, []), genre_names)
+                        if tags:
+                            await upsert_entity_genres(session, "project", project_db_id, tags, genre_cache)
+
+            break
+        except Exception as exc:
+            if _is_transient(exc) and attempt < _PROJECT_TX_ATTEMPTS:
+                delay = 0.5 * 2 ** (attempt - 1)
+                logger.warning("projects tx attempt %d/%d failed (%s); retrying in %.1fs",
+                               attempt, _PROJECT_TX_ATTEMPTS, type(exc).__name__, delay)
+                await asyncio.sleep(delay)
+                continue
+            await _record_project_write_failure([rg_by_id[i]["gid"] for i in chosen], exc)
+            raise
 
     return result
 

@@ -63,6 +63,14 @@ celery_app.conf.update(
                 "task": "app.workers.account_tasks.purge_deleted_accounts",
                 "schedule": crontab(hour=3, minute=30),
             },
+            "prune-unverified-accounts": {
+                "task": "app.workers.account_tasks.prune_unverified_accounts",
+                "schedule": crontab(hour=3, minute=15),
+            },
+            "replay-failed-project-writes": {
+                "task": "app.workers.import_tasks.replay_failed_project_writes",
+                "schedule": crontab(hour=5, minute=0),
+            },
             "expire-comped-subscriptions": {
                 "task": "app.workers.subscription_tasks.expire_comped_subscriptions",
                 "schedule": crontab(hour=3, minute=45),

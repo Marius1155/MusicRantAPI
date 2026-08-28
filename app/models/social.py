@@ -5,7 +5,7 @@ from sqlalchemy import (
     Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer,
     Numeric, String, Table, Text, UniqueConstraint, func, text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -332,3 +332,61 @@ class BookmarkInCategory(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     bookmark_id: Mapped[int] = mapped_column(ForeignKey("bookmarks.id", ondelete="CASCADE"), index=True)
     category_id: Mapped[int] = mapped_column(ForeignKey("bookmark_categories.id", ondelete="CASCADE"), index=True)
+
+
+class MergeStatus(str, enum.Enum):
+    PENDING = "pending"    # awaiting an admin decision
+    APPROVED = "approved"  # merged; the row is the audit record
+    REJECTED = "rejected"  # admin said these are different songs
+
+
+class MergeSource(str, enum.Enum):
+    DETECTED = "detected"  # proposed by scripts/detect_song_merges.py
+    USER = "user"          # submitted by a subscriber
+
+
+class SongMergeRequest(Base):
+    """A proposal that two song rows are the same song, pending an admin decision.
+
+    MusicBrainz holds several recordings of one song by one artist ("Vogue" by Madonna is 26
+    rows here), which splits ratings across rows since a review points at a single song id.
+    Merging is destructive, so nothing merges without an admin approving it; both the
+    detector and user submissions land in this one queue.
+
+    After approval the row IS the audit record: `absorbed` keeps what the loser carried
+    (musicbrainz_id, isrc, isrcs, project ids) so the merge stays reconstructable, and the
+    stored `musicbrainz_id` is what stops re-derivation from recreating the loser.
+    """
+
+    __tablename__ = "song_merge_requests"
+    __table_args__ = (
+        # One open proposal per pair; approved/rejected history is kept alongside it.
+        Index(
+            "uq_song_merge_pending", "winner_song_id", "loser_song_id",
+            unique=True, postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index("ix_song_merge_status_created", "status", "date_created"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    # The survivor keeps its FK (if it is ever deleted the proposal is meaningless).
+    winner_song_id: Mapped[int] = mapped_column(ForeignKey("songs.id", ondelete="CASCADE"), index=True)
+    # NO foreign key on purpose: approving a merge deletes this row's song, and an FK with
+    # ON DELETE CASCADE would take the audit record with it - the merge would erase its own
+    # evidence. Kept as a plain id; `absorbed` holds the MBID/title/ISRCs that outlive it.
+    loser_song_id: Mapped[int] = mapped_column(Integer, index=True)
+
+    status: Mapped[MergeStatus] = mapped_column(
+        SQLEnum(MergeStatus, name="mergestatus"), default=MergeStatus.PENDING, index=True
+    )
+    source: Mapped[MergeSource] = mapped_column(SQLEnum(MergeSource, name="mergesource"))
+    # Null for detector proposals.
+    requested_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # What the loser carried, kept so an approved merge can be reconstructed.
+    absorbed: Mapped[dict | None] = mapped_column(JSONB)
+
+    date_created: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

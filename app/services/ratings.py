@@ -9,7 +9,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from functools import reduce
+from operator import add
+
+from sqlalchemy import Numeric, cast, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
@@ -19,7 +23,7 @@ from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, Song, SongArtist
 from app.models.social import ObjectCategoryRating, SubReview, SubReviewTopic
 from app.models.user import User
-from app.services.popularity import object_popularity
+from app.services.popularity import object_popularity, object_popularity_sql
 
 T = SubReviewTopic
 
@@ -71,10 +75,39 @@ def bucket_suffix(stars: float) -> str:
     return str(whole) if rem == 0 else f"{whole}_5"
 
 
-def _adjust(obj, prefix: str, suffix: str, delta: int) -> None:
-    setattr(obj, prefix, max(0, getattr(obj, prefix) + delta))
-    bucket = f"{prefix}_{suffix}"
-    setattr(obj, bucket, max(0, getattr(obj, bucket) + delta))
+def _new_buckets(model, prefix: str, suffix: str, delta: int) -> dict[str, object]:
+    """The histogram columns as they will read *after* this adjustment: the touched bucket
+    moves, the other nine are the row's current values. Used to derive the average in the
+    same UPDATE, since a SET expression otherwise only ever sees the pre-update row."""
+    return {
+        suf: func.greatest(getattr(model, f"{prefix}_{suf}") + delta, 0)
+        if suf == suffix
+        else getattr(model, f"{prefix}_{suf}")
+        for suf in _SUFFIXES
+    }
+
+
+def _histogram_values(model, prefix: str, suffix: str, delta: int) -> dict:
+    """SET values for one atomic histogram adjustment (running total + the one bucket).
+
+    Written as SQL rather than a Python read-modify-write on the loaded row: two concurrent
+    reviews of the same object would otherwise both read bucket N and both write N+1, losing
+    a rating and leaving star_average derived from a drifted histogram.
+    """
+    buckets = _new_buckets(model, prefix, suffix, delta)
+    return {
+        prefix: func.greatest(getattr(model, prefix) + delta, 0),
+        f"{prefix}_{suffix}": buckets[suffix],
+    }
+
+
+def _average_sql(buckets: dict):
+    """Weighted mean over the post-update bucket values; 0 when the histogram is empty."""
+    weighted = reduce(add, (buckets[s] * _SUFFIX_VALUE[s] for s in _SUFFIXES))
+    total = reduce(add, (buckets[s] for s in _SUFFIXES))
+    return func.coalesce(
+        func.round(cast(weighted / func.nullif(total, 0), Numeric), 4), 0.0
+    )
 
 
 def _average(obj, prefix: str) -> float:
@@ -152,42 +185,81 @@ async def resolve_artist_ids(db: AsyncSession, content_type: str, object_id: int
 # Aggregate apply / retract (overall + per-category). delta is +1 (apply) or -1 (retract).
 
 async def _apply_overall(db: AsyncSession, content_type: str, object_id: int, user: User, stars: float, delta: int) -> None:
-    entity = await load_entity(db, content_type, object_id)
+    """Move the object's and the user's histograms by one rating, atomically.
+
+    Everything derived from a bucket (the running total, star_average, popularity_score) is
+    recomputed inside the same UPDATE from the new bucket values, so a concurrent review
+    cannot interleave between the bump and the recompute.
+    """
     suffix = bucket_suffix(stars)
-    if entity is not None:
-        _adjust(entity, "reviews_count", suffix, delta)
-        entity.star_average = _average(entity, "reviews_count")
-        # Bump recency only when a review lands (delta > 0); a delete keeps the prior
-        # last_reviewed_at so removing an old review doesn't make the object look fresh.
-        if delta > 0:
-            entity.last_reviewed_at = datetime.now(timezone.utc)
-        entity.popularity_score = object_popularity(entity.reviews_count, entity.last_reviewed_at)
-    _adjust(user, "reviews_count", suffix, delta)
+    model = ENTITY_MODELS.get(content_type)
+    if model is not None:
+        values = _histogram_values(model, "reviews_count", suffix, delta)
+        values["star_average"] = _average_sql(_new_buckets(model, "reviews_count", suffix, delta))
+        # Bump recency only when a review lands; a delete keeps the prior last_reviewed_at so
+        # removing an old review doesn't make the object look fresh.
+        landed = delta > 0
+        if landed:
+            values["last_reviewed_at"] = func.now()
+        values["popularity_score"] = object_popularity_sql(
+            values["reviews_count"], func.now() if landed else model.last_reviewed_at
+        )
+        # A missing object updates zero rows, matching the old load-then-skip behaviour.
+        await db.execute(update(model).where(model.id == object_id).values(**values))
+
+    # Users keep the same histogram twice (overall + per content type) and no average.
     prefix = USER_TYPE_PREFIX[content_type]
-    _adjust(user, f"{prefix}_reviews_count", suffix, delta)
+    user_values = _histogram_values(User, "reviews_count", suffix, delta)
+    user_values.update(_histogram_values(User, f"{prefix}_reviews_count", suffix, delta))
+    await db.execute(update(User).where(User.id == user.id).values(**user_values))
 
 
 async def _apply_categories(db: AsyncSession, content_type: str, object_id: int, pairs, delta: int) -> None:
+    """Move each (object, category) aggregate by one sub-rating, atomically.
+
+    Applying uses an upsert so two first-time raters of the same category can't both insert
+    (uq_objcatrating would reject the loser) nor both read count=0; retracting is a plain
+    UPDATE, since a missing row means there is nothing to take back.
+    """
     for topic, stars in pairs:
-        row = await db.scalar(
-            select(ObjectCategoryRating).where(
-                ObjectCategoryRating.content_type == content_type,
-                ObjectCategoryRating.object_id == object_id,
-                ObjectCategoryRating.topic == topic,
+        amount = cast(float(stars), Numeric)
+        if delta > 0:
+            new_count = ObjectCategoryRating.count + 1
+            new_sum = ObjectCategoryRating.sum_stars + amount
+            stmt = (
+                pg_insert(ObjectCategoryRating)
+                .values(
+                    content_type=content_type, object_id=object_id, topic=topic,
+                    count=1, sum_stars=amount, star_average=float(stars),
+                )
+                .on_conflict_do_update(
+                    constraint="uq_objcatrating",
+                    set_={
+                        "count": new_count,
+                        "sum_stars": new_sum,
+                        "star_average": func.round(cast(new_sum / new_count, Numeric), 4),
+                    },
+                )
             )
-        )
-        if row is None:
-            if delta < 0:
-                continue
-            # explicit zeros: column defaults only apply at flush, but we mutate now
-            row = ObjectCategoryRating(
-                content_type=content_type, object_id=object_id, topic=topic,
-                count=0, sum_stars=0, star_average=0.0,
+        else:
+            new_count = func.greatest(ObjectCategoryRating.count - 1, 0)
+            new_sum = func.greatest(ObjectCategoryRating.sum_stars - amount, 0)
+            stmt = (
+                update(ObjectCategoryRating)
+                .where(
+                    ObjectCategoryRating.content_type == content_type,
+                    ObjectCategoryRating.object_id == object_id,
+                    ObjectCategoryRating.topic == topic,
+                )
+                .values(
+                    count=new_count,
+                    sum_stars=new_sum,
+                    star_average=func.coalesce(
+                        func.round(cast(new_sum / func.nullif(new_count, 0), Numeric), 4), 0.0
+                    ),
+                )
             )
-            db.add(row)
-        row.count = max(0, row.count + delta)
-        row.sum_stars = max(0.0, float(row.sum_stars) + delta * float(stars))
-        row.star_average = round(float(row.sum_stars) / row.count, 4) if row.count else 0.0
+        await db.execute(stmt)
 
 
 async def apply_contributions(db, content_type, object_id, user, stars, category_pairs) -> None:

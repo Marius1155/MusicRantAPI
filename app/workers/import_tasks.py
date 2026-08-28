@@ -8,6 +8,7 @@ from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.derive import derive_artists, derive_release_groups
 from app.imports.musicbrainz.importers import ensure_import_state
+from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -97,3 +98,64 @@ def enqueue_incremental_derivation(
             continue
         for i in range(0, len(ids), size):
             task.apply_async(args=[ids[i:i + size]], queue="import")
+
+
+# Self-healing replay of failed project writes
+
+# Bounded so one bad night can't turn into an unbounded re-derivation; the rest are picked up
+# on the next run. Anything still failing stays PENDING_ADMIN and simply comes round again.
+REPLAY_LIMIT = 500
+REPLAY_BATCH = 25
+
+
+@celery_app.task(name="app.workers.import_tasks.replay_failed_project_writes")
+def replay_failed_project_writes() -> None:
+    run_async(_replay_failed_project_writes())
+
+
+async def _replay_failed_project_writes() -> None:
+    """Re-derive release groups whose project write failed, so orphan songs heal themselves.
+
+    Songs commit before projects (the 3-tx split is deliberate - see CLAUDE.md), so a failed
+    projects tx leaves songs with no album. derive.py records those release groups; this
+    replays them. Derivation is idempotent, so a replay that was already fixed is a no-op.
+    """
+    from sqlalchemy import select, update
+
+    async with async_session_factory() as session:
+        rows = await session.execute(
+            select(UnresolvedImportTask.external_id)
+            .where(
+                UnresolvedImportTask.task_type == ImportTaskType.PROJECT_WRITE_FAILED,
+                UnresolvedImportTask.status != ImportTaskStatus.RESOLVED,
+            )
+            .limit(REPLAY_LIMIT)
+        )
+        mbids = sorted({r[0] for r in rows.all()})
+
+    if not mbids:
+        return
+
+    healed: list[str] = []
+    for i in range(0, len(mbids), REPLAY_BATCH):
+        batch = mbids[i:i + REPLAY_BATCH]
+        try:
+            await derive_release_groups(batch)
+            healed.extend(batch)
+        except Exception:
+            # derive_release_groups already re-recorded the failure; leave it pending and
+            # let the next run try again rather than failing the whole sweep.
+            logger.exception("replay failed for %d release group(s)", len(batch))
+
+    if healed:
+        async with async_session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(UnresolvedImportTask)
+                    .where(
+                        UnresolvedImportTask.task_type == ImportTaskType.PROJECT_WRITE_FAILED,
+                        UnresolvedImportTask.external_id.in_(healed),
+                    )
+                    .values(status=ImportTaskStatus.RESOLVED)
+                )
+    logger.info("replay_failed_project_writes: healed %d/%d release group(s)", len(healed), len(mbids))

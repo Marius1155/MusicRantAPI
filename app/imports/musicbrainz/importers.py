@@ -168,8 +168,19 @@ async def upsert_song(
     parsed: ParsedRecording,
     existing_isrc_map: dict[str, int],  # isrc -> song.id, pre-fetched for the batch
 ) -> int:
-    """Upsert a song, deduping by ISRC first then MBID. Logs genuine ISRC collisions."""
+    """Upsert a song, deduping by merged-away MBID, then ISRC, then MBID.
+
+    Logs genuine ISRC collisions.
+    """
     from sqlalchemy import update as sa_update
+    from app.services.song_merge import merged_song_for_recording
+
+    # An admin-approved merge deleted this recording's row and folded it into another song.
+    # Its MBID is free again, so without this check the next dump sync would recreate the
+    # loser and silently undo every merge. Checked first: it outranks ISRC and MBID.
+    merged_into = await merged_song_for_recording(session, parsed.mbid)
+    if merged_into is not None:
+        return merged_into
 
     if parsed.isrc and parsed.isrc in existing_isrc_map:
         existing_id = existing_isrc_map[parsed.isrc]
@@ -331,6 +342,18 @@ async def upsert_cover(
 
 # Junction upserts (delete-then-reinsert within the same transaction)
 
+def _dedupe_ordered(ids: list[int]) -> list[int]:
+    """First occurrence wins, order preserved.
+
+    A MusicBrainz artist credit may name the same artist more than once (7,854 credits do),
+    e.g. a collaboration crediting one act twice. Inserting the list as-is violates the
+    (project_id, artist_id) / (song_id, artist_id) unique constraints and kills the whole
+    transaction - which is what silently stranded 103,426 songs on no album.
+    """
+    seen: set[int] = set()
+    return [i for i in ids if not (i in seen or seen.add(i))]
+
+
 async def upsert_project_artists(
     session: AsyncSession,
     project_id: int,
@@ -339,7 +362,7 @@ async def upsert_project_artists(
     await session.execute(
         delete(ProjectArtist).where(ProjectArtist.project_id == project_id)
     )
-    for pos, artist_id in enumerate(artist_ids_ordered, start=1):
+    for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
         session.add(ProjectArtist(project_id=project_id, artist_id=artist_id, position=pos))
 
 
@@ -351,7 +374,7 @@ async def upsert_song_artists(
     await session.execute(
         delete(SongArtist).where(SongArtist.song_id == song_id)
     )
-    for pos, artist_id in enumerate(artist_ids_ordered, start=1):
+    for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
         session.add(SongArtist(song_id=song_id, artist_id=artist_id, position=pos))
 
 

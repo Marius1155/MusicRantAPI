@@ -20,8 +20,17 @@ router = APIRouter(tags=["config"])
 class AppConfigResponse(BaseModel):
     ads_enabled: bool
     ad_interval: int  # show a native ad every N feed items (free users only)
+    # hCaptcha site key for the signup challenge. Public by design (it ships in the client
+    # anyway); served here so it can be rotated or the challenge switched off without an app
+    # release. Empty = don't challenge, which is also what the server does when unconfigured.
+    captcha_site_key: str
 
 
 @router.get("/app-config", response_model=AppConfigResponse, dependencies=[Depends(cache_public())])
 async def app_config():
-    return AppConfigResponse(ads_enabled=settings.ADS_ENABLED, ad_interval=settings.AD_FEED_INTERVAL)
+    return AppConfigResponse(
+        ads_enabled=settings.ADS_ENABLED,
+        ad_interval=settings.AD_FEED_INTERVAL,
+        # Only advertise the challenge if we can actually verify it.
+        captcha_site_key=settings.HCAPTCHA_SITE_KEY if settings.HCAPTCHA_SECRET else "",
+    )

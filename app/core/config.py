@@ -94,8 +94,18 @@ class Settings(BaseSettings):
     GOOGLE_CLIENT_IDS: str = ""                 # OAuth client IDs (…apps.googleusercontent.com)
     APPLE_CLIENT_IDS: str = ""                  # app bundle ID(s) + Service ID for web
 
+    # Signup captcha (hCaptcha). Unset = disabled, so dev/tests need no network.
+    # Guards the one endpoint rate limits can't: a signup flood rotates both the email and
+    # the IP, so no throttle can key on anything - see app/integrations/hcaptcha.py.
+    HCAPTCHA_SECRET: str = ""
+    HCAPTCHA_SITE_KEY: str = ""        # also sent to siteverify to bind the solve to us
+
     # Account lifecycle / profile
     ACCOUNT_DELETION_GRACE_DAYS: int = 30      # soft-deleted accounts are purged after this
+    # An unverified signup holds its username and email hostage until it is pruned. The
+    # window is for finishing signup, not for one code: codes expire in EMAIL_CODE_TTL_MIN,
+    # and the user can resend or re-signup to get a fresh one any time before the cutoff.
+    UNVERIFIED_ACCOUNT_GRACE_HOURS: int = 48
     USER_UPLOAD_FOLDER: str = "user_uploads"   # Cloudinary folder for profile/banner images
     COVER_UPLOAD_FOLDER: str = "cover_uploads" # Cloudinary folder for user-submitted album covers
     EVENT_UPLOAD_FOLDER: str = "event_uploads" # Cloudinary folder for admin event/series images

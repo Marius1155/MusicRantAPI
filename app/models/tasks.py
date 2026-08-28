@@ -10,6 +10,8 @@ from app.core.database import Base
 class ImportTaskType(str, enum.Enum):
     DEDUPLICATION = "DEDUPLICATION"
     FEATURE_RESOLUTION = "FEATURE_RESOLUTION"
+    # Songs committed but their project write failed, so the album is missing.
+    PROJECT_WRITE_FAILED = "PROJECT_WRITE_FAILED"
 
 
 class ImportTaskStatus(str, enum.Enum):

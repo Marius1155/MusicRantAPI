@@ -1,14 +1,16 @@
-"""Daily job (Celery Beat): purge PII from soft-deleted accounts (GDPR).
+"""Daily jobs (Celery Beat): account lifecycle cleanup.
 
-Once a deleted account is past the grace window we strip its personal data but
-keep the row as a tombstone, so reviews/posts stay referentially intact.
+`purge_deleted_accounts` strips PII from soft-deleted accounts past the grace window,
+keeping the row as a tombstone so reviews/posts stay referentially intact.
+`prune_unverified_accounts` hard-deletes signups that were never verified, freeing the
+username and email they were holding.
 """
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.core.database import async_session_factory
@@ -82,3 +84,49 @@ async def _purge_deleted_accounts() -> None:
             )
             await session.commit()
             logger.info("Purged PII from %d deleted account(s)", len(users))
+
+
+# How many rows one prune pass deletes per statement. A signup flood can leave a lot of
+# these behind, so the work is chunked rather than done in one long transaction.
+_PRUNE_BATCH = 1000
+
+
+@celery_app.task(name="app.workers.account_tasks.prune_unverified_accounts")
+def prune_unverified_accounts() -> None:
+    run_async(_prune_unverified_accounts())
+
+
+async def _prune_unverified_accounts() -> None:
+    """Delete signups that never verified, so squatted usernames/emails come back.
+
+    A never-verified password signup is issued no tokens (see auth.verify_email), so it
+    cannot have posted, followed or messaged anything - nothing of value is lost, and every
+    FK pointing at users is CASCADE or SET NULL, so the delete cannot fail on a constraint.
+
+    Social accounts are excluded: `_social_login` sets is_verified from the provider, so an
+    unverified row with a google_sub/apple_sub is a real, reachable account whose provider
+    simply did not assert the email. Soft-deleted rows are left to purge_deleted_accounts.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.UNVERIFIED_ACCOUNT_GRACE_HOURS)
+    total = 0
+    async with async_session_factory() as session:
+        while True:
+            ids = (await session.execute(
+                select(User.id).where(
+                    User.is_verified.is_(False),
+                    User.created_at < cutoff,
+                    User.deleted_at.is_(None),
+                    User.google_sub.is_(None),
+                    User.apple_sub.is_(None),
+                ).limit(_PRUNE_BATCH)
+            )).scalars().all()
+            if not ids:
+                break
+            await session.execute(delete(User).where(User.id.in_(ids)))
+            await session.commit()
+            total += len(ids)
+            if len(ids) < _PRUNE_BATCH:
+                break
+    if total:
+        logger.info("Pruned %d unverified account(s) older than %dh",
+                    total, settings.UNVERIFIED_ACCOUNT_GRACE_HOURS)

@@ -11,10 +11,13 @@ PRIMARY_TYPE_TO_PROJECT_TYPE: dict[str, str] = {
     "EP": "EP",
 }
 
-# Secondary type names we accept (all stored as ALBUM in our schema)
-ACCEPTED_SECONDARY_TYPE_NAMES: frozenset[str] = frozenset({
-    "Compilation", "Soundtrack", "Live", "Remix",
-})
+# MusicBrainz's "Various Artists" placeholder. Release groups credited to it are the
+# multi-artist hits compilations ("Now That's What I Call Music! 1996"); they carry no real
+# artist (it's a Special purpose artist, so SKIP_ARTIST_TYPE_NAMES already drops it) and
+# just re-list songs that belong to the artists' own releases, so we skip them entirely.
+# Secondary types are deliberately NOT filtered: a single-artist compilation, soundtrack,
+# live album or remix album is a real release people review.
+VARIOUS_ARTISTS_GID: str = "89ad4ac3-39f7-470e-963a-56509c546377"
 
 # Medium format names that indicate a video disc (entire medium skipped)
 VIDEO_MEDIUM_FORMAT_NAMES: frozenset[str] = frozenset({

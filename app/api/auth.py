@@ -355,8 +355,15 @@ async def _unique_username(db: AsyncSession, base: str) -> str:
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(rate_limit(5, 60, "signup"))],
 )
-async def signup(data: SignupRequest, db: AsyncSession = Depends(get_db)):
+async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depends(get_db)):
     """Create an unverified account and email a code. No tokens until verify-email."""
+    # Before anything else, and before any mail: a signup flood rotates both the email and
+    # the IP, so this is the only control that keys on something the attacker can't cycle.
+    try:
+        await verify_captcha(data.captcha_token, client_ip(request))
+    except CaptchaError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
     if _is_disposable(data.email):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
