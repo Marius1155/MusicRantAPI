@@ -19,8 +19,104 @@
       "essential": true,
       "secrets": [
         {
+          "name": "APPLE_CLIENT_IDS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_CLIENT_IDS::"
+        },
+        {
+          "name": "APPLE_ENRICH_TTL_DAYS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_ENRICH_TTL_DAYS::"
+        },
+        {
+          "name": "APPLE_MUSIC_KEY_ID",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_KEY_ID::"
+        },
+        {
+          "name": "APPLE_MUSIC_PRIVATE_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_PRIVATE_KEY::"
+        },
+        {
+          "name": "APPLE_MUSIC_RATE_PER_SEC",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_RATE_PER_SEC::"
+        },
+        {
+          "name": "APPLE_MUSIC_STOREFRONTS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_STOREFRONTS::"
+        },
+        {
+          "name": "APPLE_MUSIC_TEAM_ID",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_TEAM_ID::"
+        },
+        {
+          "name": "APPLE_MUSIC_TOKEN_TTL_DAYS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_TOKEN_TTL_DAYS::"
+        },
+        {
+          "name": "AWS_REGION",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:AWS_REGION::"
+        },
+        {
+          "name": "CLOUDINARY_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_API_KEY::"
+        },
+        {
+          "name": "CLOUDINARY_API_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_API_SECRET::"
+        },
+        {
+          "name": "CLOUDINARY_CLOUD_NAME",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_CLOUD_NAME::"
+        },
+        {
           "name": "DATABASE_URL",
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:DATABASE_URL::"
+        },
+        {
+          "name": "DEBUG",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:DEBUG::"
+        },
+        {
+          "name": "EMAIL_FROM",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:EMAIL_FROM::"
+        },
+        {
+          "name": "EMAIL_PROVIDER",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:EMAIL_PROVIDER::"
+        },
+        {
+          "name": "ENABLE_DEV_ENDPOINTS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:ENABLE_DEV_ENDPOINTS::"
+        },
+        {
+          "name": "FCM_CREDENTIALS_JSON",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:FCM_CREDENTIALS_JSON::"
+        },
+        {
+          "name": "FCM_PROJECT_ID",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:FCM_PROJECT_ID::"
+        },
+        {
+          "name": "GOOGLE_CLIENT_IDS",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:GOOGLE_CLIENT_IDS::"
+        },
+        {
+          "name": "HCAPTCHA_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:HCAPTCHA_SECRET::"
+        },
+        {
+          "name": "HCAPTCHA_SITE_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:HCAPTCHA_SITE_KEY::"
+        },
+        {
+          "name": "IMPORT_BATCH_SIZE",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:IMPORT_BATCH_SIZE::"
+        },
+        {
+          "name": "MB_DUMP_S3_PREFIX",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:MB_DUMP_S3_PREFIX::"
+        },
+        {
+          "name": "MB_REPLICATION_BASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:MB_REPLICATION_BASE_URL::"
         },
         {
           "name": "MIRROR_DATABASE_URL",
@@ -35,120 +131,36 @@
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:REDIS_URL::"
         },
         {
-          "name": "SECRET_KEY",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SECRET_KEY::"
+          "name": "RESEND_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:RESEND_API_KEY::"
         },
         {
-          "name": "DEBUG",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:DEBUG::"
-        },
-        {
-          "name": "ENABLE_DEV_ENDPOINTS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:ENABLE_DEV_ENDPOINTS::"
-        },
-        {
-          "name": "AWS_REGION",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:AWS_REGION::"
+          "name": "RESEND_WEBHOOK_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:RESEND_WEBHOOK_SECRET::"
         },
         {
           "name": "S3_IMPORT_BUCKET",
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:S3_IMPORT_BUCKET::"
         },
         {
-          "name": "SQS_HIGH_PRIORITY_URL",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_HIGH_PRIORITY_URL::"
-        },
-        {
-          "name": "SQS_NORMAL_URL",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_NORMAL_URL::"
-        },
-        {
-          "name": "SQS_IMPORT_URL",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_IMPORT_URL::"
+          "name": "SECRET_KEY",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SECRET_KEY::"
         },
         {
           "name": "SQS_ENRICHMENT_URL",
           "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_ENRICHMENT_URL::"
         },
         {
-          "name": "APPLE_MUSIC_KEY_ID",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_KEY_ID::"
+          "name": "SQS_HIGH_PRIORITY_URL",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_HIGH_PRIORITY_URL::"
         },
         {
-          "name": "APPLE_MUSIC_TEAM_ID",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_TEAM_ID::"
+          "name": "SQS_IMPORT_URL",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_IMPORT_URL::"
         },
         {
-          "name": "APPLE_MUSIC_PRIVATE_KEY",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_PRIVATE_KEY::"
-        },
-        {
-          "name": "APPLE_MUSIC_STOREFRONTS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_STOREFRONTS::"
-        },
-        {
-          "name": "APPLE_MUSIC_RATE_PER_SEC",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_RATE_PER_SEC::"
-        },
-        {
-          "name": "APPLE_MUSIC_TOKEN_TTL_DAYS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_MUSIC_TOKEN_TTL_DAYS::"
-        },
-        {
-          "name": "APPLE_ENRICH_TTL_DAYS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_ENRICH_TTL_DAYS::"
-        },
-        {
-          "name": "MB_DUMP_S3_PREFIX",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:MB_DUMP_S3_PREFIX::"
-        },
-        {
-          "name": "MB_REPLICATION_BASE_URL",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:MB_REPLICATION_BASE_URL::"
-        },
-        {
-          "name": "CLOUDINARY_CLOUD_NAME",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_CLOUD_NAME::"
-        },
-        {
-          "name": "CLOUDINARY_API_KEY",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_API_KEY::"
-        },
-        {
-          "name": "CLOUDINARY_API_SECRET",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:CLOUDINARY_API_SECRET::"
-        },
-        {
-          "name": "IMPORT_BATCH_SIZE",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:IMPORT_BATCH_SIZE::"
-        },
-        {
-          "name": "EMAIL_PROVIDER",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:EMAIL_PROVIDER::"
-        },
-        {
-          "name": "EMAIL_FROM",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:EMAIL_FROM::"
-        },
-        {
-          "name": "RESEND_API_KEY",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:RESEND_API_KEY::"
-        },
-        {
-          "name": "GOOGLE_CLIENT_IDS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:GOOGLE_CLIENT_IDS::"
-        },
-        {
-          "name": "APPLE_CLIENT_IDS",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:APPLE_CLIENT_IDS::"
-        },
-        {
-          "name": "FCM_PROJECT_ID",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:FCM_PROJECT_ID::"
-        },
-        {
-          "name": "FCM_CREDENTIALS_JSON",
-          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:FCM_CREDENTIALS_JSON::"
+          "name": "SQS_NORMAL_URL",
+          "valueFrom": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU:SQS_NORMAL_URL::"
         },
         {
           "name": "YOUTUBE_API_KEY",

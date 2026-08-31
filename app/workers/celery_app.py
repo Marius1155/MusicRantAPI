@@ -97,16 +97,23 @@ celery_app.conf.update(
 def run_async(coro) -> None:
     """Run an async coroutine from a sync Celery task.
 
-    Each call uses a fresh event loop, so we dispose the DB engines afterward: pooled
-    asyncpg connections are bound to the loop that opened them, and reusing one under the
-    next task's loop raises "another operation is in progress".
+    Each call uses a fresh event loop, so we dispose the pooled clients afterward: both
+    asyncpg and redis.asyncio bind a pooled connection to the loop that opened it, and
+    reusing one under the next task's loop raises "another operation is in progress" /
+    "got Future attached to a different loop". Redis matters as much as the DB here - it was
+    missed originally, which killed every Redis-touching task after the first in a worker.
     """
     from app.core.database import dispose_engines
+    from app.core.redis import dispose_redis
 
     async def _run():
         try:
             await coro
         finally:
-            await dispose_engines()
+            # Both always run: leaving Redis pooled on a dead loop is what caused the outage.
+            try:
+                await dispose_engines()
+            finally:
+                await dispose_redis()
 
     asyncio.run(_run())

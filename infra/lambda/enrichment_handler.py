@@ -16,6 +16,8 @@ import asyncio
 import json
 import logging
 
+from app.core.database import dispose_engines
+from app.core.redis import dispose_redis
 from app.integrations.apple_music import AppleRateLimited
 from app.integrations.cloudinary_uploads import CloudinaryError
 from app.imports.musicbrainz.covers import CoverUploadError
@@ -35,16 +37,28 @@ _RETRYABLE = (_Throttled, AppleThrottled, AppleRateLimited, CoverUploadError, Cl
 
 
 async def _dispatch(task: str, object_id: int) -> None:
-    if task == "enrich_song":
-        await _enrich_song_async(object_id)
-    elif task == "enrich_album":
-        await _enrich_album_async(object_id)
-    elif task == "upload_album_cover":
-        await _upload_album_cover_async(object_id)
-    elif task == "fetch_artist_photo":
-        await run_artist_photo_enrichment(object_id, throttle=True)
-    else:
-        logger.error("unknown enrichment task %r; dropping", task)
+    """Run one task, then release the pooled connections it opened.
+
+    The handler calls asyncio.run() once per SQS record, so the pools must not outlive the
+    loop: asyncpg and redis.asyncio both bind a pooled connection to the loop that opened
+    it, and the second record in a batch would otherwise die on "Event loop is closed".
+    """
+    try:
+        if task == "enrich_song":
+            await _enrich_song_async(object_id)
+        elif task == "enrich_album":
+            await _enrich_album_async(object_id)
+        elif task == "upload_album_cover":
+            await _upload_album_cover_async(object_id)
+        elif task == "fetch_artist_photo":
+            await run_artist_photo_enrichment(object_id, throttle=True)
+        else:
+            logger.error("unknown enrichment task %r; dropping", task)
+    finally:
+        try:
+            await dispose_engines()
+        finally:
+            await dispose_redis()
 
 
 def handler(event, context):

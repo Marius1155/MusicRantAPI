@@ -10,6 +10,17 @@ redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
 _REFRESH_TTL = REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
 
 
+async def dispose_redis() -> None:
+    """Drop pooled Redis connections, for the same reason dispose_engines() exists.
+
+    redis.asyncio binds a pooled connection to the loop that opened it, and this client is
+    module-level, so it outlives any single Celery task's asyncio.run() loop. Without this the
+    first task in a worker process seeds the pool and every later one dies on "got Future
+    attached to a different loop". The client stays usable: the pool reconnects on next use.
+    """
+    await redis.aclose(close_connection_pool=True)
+
+
 # refresh tokens by jti, plus a per-user index for revoke-all
 # (password change, logout-all, account deletion)
 

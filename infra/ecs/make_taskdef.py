@@ -1,11 +1,21 @@
 """Build the ECS task definitions (api, worker, beat) for the app.
 
-Reads env var names from .env and points each at the matching key in the Secrets
-Manager secret. Only key references go into the output (no secret values), so the
-taskdef-*.json files are safe to keep in git.
+Reads the key names from the Secrets Manager secret itself and points each at the matching
+key. Only key references go into the output (no secret values), so the taskdef-*.json files
+are safe to keep in git.
+
+The key list used to come from the local .env, which silently broke every secret added
+straight from the AWS console: it never appeared in .env, so it never made it into a
+taskdef, so ECS never injected it and the app booted with the value unset and nothing in any
+log to say so. That is how YOUTUBE_API_KEY and both HCAPTCHA_* keys went missing while being
+perfectly correct in Secrets Manager. The secret is the authority, so read it from there.
+
+Needs AWS credentials (it calls GetSecretValue), which the taskdefs cannot be correctly
+generated without anyway.
 """
 import json
 import pathlib
+import subprocess
 
 ACCOUNT = "314415809566"
 REGION = "eu-central-1"
@@ -17,13 +27,20 @@ TASK_ROLE = f"arn:aws:iam::{ACCOUNT}:role/musicrant-ecs-task"
 # Credentials come from the task IAM role, never as static env keys.
 SKIP = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
 
-keys = []
-for line in pathlib.Path(".env").read_text().splitlines():
-    line = line.strip()
-    if line and not line.startswith("#") and "=" in line:
-        k = line.split("=", 1)[0].strip()
-        if k not in SKIP:
-            keys.append(k)
+SECRET_ID = "musicrant/app"
+
+
+def secret_keys() -> list[str]:
+    """Key names only - the values are fetched but never stored or printed."""
+    raw = subprocess.run(
+        ["aws", "secretsmanager", "get-secret-value",
+         "--secret-id", SECRET_ID, "--query", "SecretString", "--output", "text"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return sorted(k for k in json.loads(raw) if k not in SKIP)
+
+
+keys = secret_keys()
 
 secrets = [{"name": k, "valueFrom": f"{SECRET_ARN}:{k}::"} for k in keys]
 
