@@ -56,6 +56,7 @@ from app.integrations.email import (
     send_security_alert_email,
     send_verification_email,
 )
+from app.integrations.hcaptcha import CaptchaError, verify_captcha
 from app.integrations.social_auth import (
     SocialAuthError,
     SocialIdentity,
