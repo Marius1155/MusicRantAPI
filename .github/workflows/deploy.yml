@@ -54,8 +54,23 @@ jobs:
           docker build -t $ECR_REPO:latest -t $ECR_REPO:${{ github.sha }} .
           docker push $ECR_REPO:latest
           docker push $ECR_REPO:${{ github.sha }}
-      - name: Redeploy services
+      # Register the task definitions before rolling. ECS injects only the secrets a task
+      # definition lists, and update-service --force-new-deployment keeps the *existing*
+      # revision - so without this step a newly added secret never reaches the container and
+      # the app boots with it unset, silently. That is how YOUTUBE_API_KEY and both
+      # HCAPTCHA_* keys sat correct in Secrets Manager while missing from the running tasks.
+      # make_taskdef.py reads the key list from Secrets Manager, so this picks up anything
+      # added in the console with no code change.
+      - name: Register task definitions and redeploy
         run: |
-          for svc in musicrant-api musicrant-worker musicrant-beat; do
-            aws ecs update-service --cluster $CLUSTER --service $svc --force-new-deployment --region $AWS_REGION
+          set -euo pipefail
+          python3 infra/ecs/make_taskdef.py
+          for svc in api worker beat; do
+            rev=$(aws ecs register-task-definition \
+                    --cli-input-json file://infra/ecs/taskdef-$svc.json \
+                    --region $AWS_REGION \
+                    --query 'taskDefinition.revision' --output text)
+            echo "musicrant-$svc -> revision $rev"
+            aws ecs update-service --cluster $CLUSTER --service musicrant-$svc \
+              --task-definition musicrant-$svc:$rev --region $AWS_REGION
           done
