@@ -44,3 +44,24 @@ sam deploy
 
 ## Rollback
 Re-add the 5 schedules to `beat_schedule` in `app/workers/celery_app.py`, revert the `enqueue_*` producers to `.apply_async(... queue="enrichment")`, run an enrichment Celery worker again, and `sam delete`.
+
+## GitHub Actions deploy permissions (`github-actions-policy.json`)
+
+The deploy workflow regenerates the ECS task definitions from Secrets Manager, registers
+them, and points each service at the new revision. It used to only call
+`update-service --force-new-deployment`, which keeps the *existing* revision — and since ECS
+injects only the secrets a task definition lists, any newly added secret never reached the
+container. The app booted with it unset and nothing said so; that is how `YOUTUBE_API_KEY`
+and both `HCAPTCHA_*` keys sat correct in Secrets Manager while missing from the running
+tasks for weeks.
+
+Registering needs more than the role originally had. Apply the policy after any change:
+
+```
+aws iam put-role-policy --role-name musicrant-github-actions --policy-name ecs-deploy \
+  --policy-document file://infra/github-actions-policy.json
+```
+
+`iam:PassRole` is scoped to the two ECS roles with a `PassedToService` condition rather than
+`Resource: "*"`, because PassRole is the one grant here that could otherwise be used to run a
+task as an arbitrary role.
