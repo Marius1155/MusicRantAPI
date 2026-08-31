@@ -47,6 +47,7 @@ from app.core.security import (
 )
 from app.core.ratelimit import (
     clear_login_failures,
+    client_ip,
     login_lock_remaining,
     rate_limit,
     register_login_failure,

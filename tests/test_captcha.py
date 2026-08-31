@@ -95,15 +95,3 @@ def test_a_malformed_response_does_not_block_signup(monkeypatch):
 
 def test_an_http_error_does_not_block_signup(monkeypatch):
     _verify("tok", _Resp({}, status_code=502), monkeypatch)
-
-
-def test_the_signup_handler_can_actually_reach_the_verifier():
-    """These helpers shipped used-but-unimported once and signup 500'd on every attempt.
-
-    The unit tests above call verify_captcha directly, so they stayed green while the
-    endpoint raised NameError; this pins the binding the handler itself resolves.
-    """
-    from app.api import auth
-
-    assert auth.verify_captcha is verify_captcha
-    assert auth.CaptchaError is CaptchaError

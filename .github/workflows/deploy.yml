@@ -29,6 +29,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+
+      # Undefined names, statically. Two of them (verify_captcha, then client_ip) got through
+      # this job and 500'd every signup in prod: the suite calls those helpers directly, so
+      # nothing ever resolved the names the endpoint itself uses. Scoped to F821 so it stays
+      # a correctness gate rather than a style one.
+      - run: pip install ruff==0.16.5
+      - run: ruff check --select F821 .
+
       - run: python -m pytest -q
 
   deploy:
