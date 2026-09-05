@@ -164,6 +164,14 @@ class Settings(BaseSettings):
     MENTION_MAX_PER_POST: int = 10             # mentions that notify per post (extras render but don't ping)
     MENTION_SUGGEST_LIMIT: int = 20            # picker default size (top affinity) and search cap
 
+    # Search (self-hosted Meilisearch; see CLAUDE.md "Search" and infra/meilisearch/README.md).
+    # Unset = off, so dev and tests fall back to Postgres FTS and need no service running.
+    # Postgres FTS is unusably slow on the 32M-row catalog (ts_rank heap-fetches every match);
+    # it stays fine for the small tables, which is why the fallback is still worth having.
+    MEILISEARCH_URL: str = ""
+    MEILISEARCH_API_KEY: str = ""              # search-scoped key; the master key never leaves the box
+    MEILISEARCH_TIMEOUT: float = 5.0           # a search that takes longer has already failed the user
+
     # Browse (discovery page; CDN-cached, non-personalized)
     BROWSE_FEATURED_SIZE: int = 20             # featured rail size (mixed types, popularity-sorted)
     BROWSE_POPULAR_SIZE: int = 40              # popular-now size (type-interleaved)

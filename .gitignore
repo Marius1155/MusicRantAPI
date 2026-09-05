@@ -231,6 +231,7 @@ __marimo__/
 # Full-import resume checkpoint
 .full_import_checkpoint
 .expected_tracks_checkpoint
+.meili_backfill_checkpoint.*
 
 IMPORT_SCALING_JOURNEY.md
 

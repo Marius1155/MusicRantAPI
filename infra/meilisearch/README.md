@@ -1,0 +1,177 @@
+# Meilisearch (self-hosted search index)
+
+Postgres FTS is unusable on the catalog: `taylor` and `love` measured **>30s**, `kim petras
+detour` **~16.8s**. `ORDER BY ts_rank(...)` must heap-fetch every matching row's tsvector
+because GIN doesn't store it, and the blended search unions seven tables. RUM (the
+in-Postgres fix) isn't on RDS, and managed engines run $200-12,000/mo at this doc count.
+
+Meilisearch is **disk-backed (LMDB, memory-mapped)**, so RAM is a latency knob rather than a
+hard cap — low RAM means slower queries, never a crash. That is what lets ~32M docs run on a
+small box. Typesense would hold the whole index in RAM (15-25GB) and cost far more.
+
+**Current index size** (measured 2026-09-05): 27,192,352 songs + 3,557,624 projects +
+1,776,051 artists ≈ **32.5M docs**, plus 7 users and 59 posts. The video and event tables are
+empty, so they contribute nothing yet.
+
+## Cost
+
+| | |
+|---|---|
+| Spike (t4g.large 8GB + 100GB gp3) | a few dollars — **Stop** it when idle |
+| Target steady state (t4g.medium 4GB + 80GB gp3) | **≈$35/mo** |
+| Fallback if 4GB latency disappoints (t4g.large) | ≈$62/mo |
+| Stopped instance | ≈$7-8/mo (EBS only; the index survives) |
+
+**Stop, never Terminate.** Terminate deletes the EBS volume and the index with it. Rebuilding
+from Postgres takes hours. Snapshot first if you ever do terminate.
+
+## Why the spike box is bigger than the target
+
+Indexing uses up to ⅔ of RAM — it is the memory-hungry phase, not serving. Build the index on
+8GB, then downsize to 4GB and measure serving latency there. Same "spin up big for the import,
+scale back down" pattern as the MusicBrainz import.
+
+---
+
+## 1. Provision
+
+Real values for this account — no placeholders to fill in:
+
+```
+REGION=eu-central-1
+VPC=vpc-0bc0f5403e40df8c6          # same VPC as RDS and ECS
+SUBNET=subnet-07b3044f7a2bbadce    # eu-central-1a
+ECS_TASK_SG=sg-037d6d0775124c979   # the API tasks; the only thing that may reach 7700
+```
+
+**Security group** — inbound 7700 from the ECS task SG only, nothing from the internet:
+
+```bash
+MEILI_SG=$(aws ec2 create-security-group --group-name musicrant-meili \
+  --description "Meilisearch; reachable only from the ECS tasks" \
+  --vpc-id vpc-0bc0f5403e40df8c6 --region eu-central-1 \
+  --query GroupId --output text)
+
+aws ec2 authorize-security-group-ingress --group-id $MEILI_SG \
+  --protocol tcp --port 7700 --source-group sg-037d6d0775124c979 --region eu-central-1
+```
+
+**Access the box via SSM Session Manager, not SSH and not an IP allowlist.** Your egress IP
+rotated three times in one hour on 2026-08-31 and broke a live database session mid-task; an
+IP-pinned rule will keep breaking, and SSM needs no inbound port at all. Attach an instance
+profile with `AmazonSSMManagedInstanceCore`, then `aws ssm start-session --target <id>`.
+
+Launch a **t4g.large** (ARM — Meilisearch publishes arm64 images) on Amazon Linux 2023 arm64,
+with a **100GB gp3** root or data volume for the spike. Size the real volume from the Step 4
+measurement rather than guessing.
+
+## 2. Run Meilisearch
+
+**Pin an explicit version tag — never `:latest`.** Check the current stable tag on Docker Hub
+and record which one you used here, because the index format is version-coupled and a silent
+upgrade on reboot can force a reindex.
+
+**Minimum v1.12**: `app/search/meili.py` passes `distinct` as a *per-search* parameter, which
+older versions don't accept. The index-level `distinctAttribute` is not an acceptable
+substitute — it is global and would also dedupe the artist picker, collapsing genuinely
+different artists who share a name.
+
+```bash
+# Master key: generated on the box, stored in SSM, never in a shell history or a repo.
+aws ssm put-parameter --name /musicrant/meili/master-key --type SecureString \
+  --value "$(openssl rand -hex 32)" --region eu-central-1
+
+MASTER=$(aws ssm get-parameter --name /musicrant/meili/master-key --with-decryption \
+  --query Parameter.Value --output text --region eu-central-1)
+
+sudo docker run -d --name meili --restart unless-stopped \
+  -p 7700:7700 -v /var/lib/meili:/meili_data \
+  -e MEILI_MASTER_KEY="$MASTER" -e MEILI_ENV=production \
+  getmeili/meilisearch:vX.Y.Z          # <- record the pinned tag
+```
+
+## 3. Keys
+
+The app gets a **search-only key**. The master key never leaves the box — it can create keys,
+drop indexes and read everything.
+
+```bash
+curl -s -X POST "http://localhost:7700/keys" -H "Authorization: Bearer $MASTER" \
+  -H 'Content-Type: application/json' -d '{
+    "description": "musicrant api - search only",
+    "actions": ["search"],
+    "indexes": ["catalog", "users", "posts"],
+    "expiresAt": null
+  }'
+```
+
+The **backfill** needs write access (`documents.add`, `indexes.create`, `settings.update`), so
+run it with the master key from the box itself — not with the app's key, and not from a laptop.
+
+## 4. Backfill and measure
+
+```bash
+python scripts/backfill_meilisearch.py --check              # health + doc counts + estimate
+python scripts/backfill_meilisearch.py --index users        # seconds
+python scripts/backfill_meilisearch.py --index posts        # seconds
+python scripts/backfill_meilisearch.py --limit 1000000      # the 1M sizing sample
+python scripts/backfill_meilisearch.py                      # the full ~32.5M run
+```
+
+Record each of these — they are the whole point of the spike:
+
+| Measurement | How |
+|---|---|
+| Index size after the 1M sample | `du -sh /var/lib/meili` → per-doc bytes → **extrapolate to size the real EBS volume** |
+| Index size after the full run | `du -sh /var/lib/meili` — confirms the extrapolation |
+| Peak RAM while indexing | `docker stats meili` — was 8GB actually needed? |
+| **Latency at 4GB after downsizing** | the question that decides the monthly bill |
+| p50/p95 for `taylor`, `love`, `kim petras detour`, `detor petrass` | against today's 16.8s / >30s |
+| Latency with `distinct` on vs off | distinct isn't free; quantify it |
+
+Per-doc size extrapolates from a sample. **Latency and RAM do not** — they depend on total
+index size versus available RAM, so only the full index answers those.
+
+Sanity-check relevance, not just speed: `kim petras detour` must return that song first, and
+`vogue` must put Madonna at the top. Note that dedup does **less** than it sounds — measured on
+prod, of 40 rows titled "Vogue" only 3 are Madonna's; the other 37 are genuinely different
+artists who each recorded a song by that name. Dedup collapses 40 → 37. **Ranking, not dedup,
+is what puts Madonna first**, so if the ordering looks wrong the ranking rules are the thing to
+look at.
+
+## 5. Wire the app
+
+```bash
+# In the AWS console, add to the musicrant/app secret:
+#   MEILISEARCH_URL      http://<private-ip-or-dns>:7700
+#   MEILISEARCH_API_KEY  <the search-only key from step 3>
+```
+
+Then **register new task definitions and roll the services**. Adding a secret is not enough on
+its own: ECS injects only the keys a task definition lists, and `update-service
+--force-new-deployment` keeps the existing revision. That gap silently disabled the signup
+captcha and YouTube enrichment for weeks. `deploy.yml` now regenerates from Secrets Manager and
+registers automatically, so a push is sufficient — provided
+`infra/github-actions-policy.json` has been applied to the deploy role.
+
+Use the **private** IP or DNS. The SG allows only the ECS task SG, so there is no public path,
+and there should not be one.
+
+## 6. Day-to-day
+
+```bash
+aws ec2 stop-instances  --instance-ids <id> --region eu-central-1   # ~$7-8/mo, index persists
+aws ec2 start-instances --instance-ids <id> --region eu-central-1   # back in <1 min
+```
+
+The private IP changes on restart unless you attach an Elastic IP — if it does, update
+`MEILISEARCH_URL` in Secrets Manager and roll the services.
+
+**The index is rebuildable from Postgres.** Single-node Meilisearch has no HA or sharding,
+which is acceptable pre-launch precisely because `backfill_meilisearch.py` can recreate it from
+scratch. Treat the catalog index like the Redis caches.
+
+One exception: the `users` and `posts` indexes hold personal data and user content, so they are
+**not** just a cache. Deleting an account or a post must remove its documents — see the GDPR
+note in the plan and `workers/account_tasks.py`, which already scrubs `search_text` in Postgres
+on purge and must do the same here.
