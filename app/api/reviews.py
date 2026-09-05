@@ -21,7 +21,6 @@ from app.api.auth import get_current_user, get_current_user_optional
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.core.tasks import run_bg
 from app.integrations.cloudinary_uploads import (
     CloudinaryError,
     build_signed_media_upload,
@@ -394,7 +393,7 @@ async def create_post(
 
     await db.commit()
     await db.refresh(review)
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
     if parent is not None:
         # The response embeds the parent; its session copy predates the atomic UPDATE.
         await db.refresh(parent)
@@ -510,7 +509,7 @@ async def create_review(
 
     await db.commit()
     await db.refresh(review)
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
 
     enqueue_artist_rating_recompute(artist_ids)
     enqueue_series_rating_recompute(series_ids)
@@ -577,7 +576,7 @@ async def edit_post(
         mention_notify = await sync_review_mentions(db, review, current_user, body.mentions)
     await db.commit()
     await db.refresh(review)
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)
     return await build_review_response(db, review, current_user)
@@ -638,7 +637,7 @@ async def edit_review(
 
     await db.commit()
     await db.refresh(review)
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
 
     if rating_change:
         artist_ids = await ratings.resolve_artist_ids(db, review.content_type, review.object_id)
@@ -745,7 +744,7 @@ async def delete_review(
     await db.commit()
     # Deletion, so this one genuinely matters: an un-removed document keeps deleted content
     # searchable. sync_post resolves it to a removal, since is_indexable_post is now false.
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
     enqueue_artist_rating_recompute(artists)
     enqueue_series_rating_recompute(series)
 
@@ -1079,7 +1078,7 @@ async def cloudinary_webhook(request: Request, db: AsyncSession = Depends(get_db
     await db.commit()
     # A moderation takedown removes the content as surely as a user deletion does, so the
     # document has to go with it.
-    run_bg(search_tasks.sync_post.delay, review.id)
+    search_tasks.enqueue_post_sync(review.id)
     enqueue_artist_rating_recompute(artists)
     enqueue_series_rating_recompute(series)
     logger.info("Took down review %s after moderation rejected %s", media.review_id, public_id)

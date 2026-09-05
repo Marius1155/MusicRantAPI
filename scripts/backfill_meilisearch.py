@@ -44,20 +44,22 @@ log = logging.getLogger("backfill_meili")
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CHECKPOINT_BASE = os.path.join(_REPO_ROOT, ".meili_backfill_checkpoint")
 
-def _checkpoint_path(name: str) -> str:
-    return f"{_CHECKPOINT_BASE}.{name}"
+def _checkpoint_path(name: str, shard: int = 0, shards: int = 1) -> str:
+    """One checkpoint per (type, shard) so parallel processes never clobber each other."""
+    base = f"{_CHECKPOINT_BASE}.{name}"
+    return base if shards <= 1 else f"{base}.{shard}"
 
 
-def _read_checkpoint(name: str) -> int:
+def _read_checkpoint(name: str, shard: int = 0, shards: int = 1) -> int:
     try:
-        with open(_checkpoint_path(name)) as f:
+        with open(_checkpoint_path(name, shard, shards)) as f:
             return int(f.read().strip())
     except (FileNotFoundError, ValueError):
         return 0
 
 
-def _write_checkpoint(name: str, last_id: int) -> None:
-    with open(_checkpoint_path(name), "w") as f:
+def _write_checkpoint(name: str, last_id: int, shard: int = 0, shards: int = 1) -> None:
+    with open(_checkpoint_path(name, shard, shards), "w") as f:
         f.write(str(last_id))
 
 
@@ -75,20 +77,29 @@ async def _push(index: str, docs: list[dict]) -> None:
             await asyncio.sleep(1.5 * (attempt + 1))
 
 
-async def backfill_catalog(content_type: str, batch: int, limit: int | None) -> int:
-    """Index one catalog type, resuming from its checkpoint."""
+async def backfill_catalog(content_type: str, batch: int, limit: int | None,
+                           shard: int = 0, shards: int = 1) -> int:
+    """Index one catalog type, resuming from its checkpoint.
+
+    With shards > 1 each process takes `id % shards == shard`, the same split
+    run_full_import.py uses. Songs read at ~740 docs/s (the song_artists join dominates,
+    not Meilisearch), so a single process needs ~10h for 27M rows; four shards bring that
+    to roughly 2.5h. That matters because a full rebuild is the documented recovery path
+    for this index.
+    """
     model, junction, fk = CATALOG_TARGETS[content_type]
     title = indexing.title_column(model)
-    after = _read_checkpoint(content_type)
+    after = _read_checkpoint(content_type, shard, shards)
+    tag = f"[{shard}/{shards}] " if shards > 1 else ""
     done, t0 = 0, time.time()
 
     while True:
         async with async_session_factory() as db:
+            stmt = select(model.id, title, model.popularity_score).where(model.id > after)
+            if shards > 1:
+                stmt = stmt.where(model.id % shards == shard)
             rows = (await db.execute(
-                select(model.id, title, model.popularity_score)
-                .where(model.id > after)
-                .order_by(model.id)
-                .limit(batch)
+                stmt.order_by(model.id).limit(batch)
             )).all()
             if not rows:
                 break
@@ -104,13 +115,13 @@ async def backfill_catalog(content_type: str, batch: int, limit: int | None) -> 
         await _push(meili.CATALOG_INDEX, docs)
 
         after = ids[-1]
-        _write_checkpoint(content_type, after)
+        _write_checkpoint(content_type, after, shard, shards)
         done += len(docs)
         if done % (batch * 20) == 0 or len(rows) < batch:
             rate = done / max(time.time() - t0, 1)
-            log.info("%s: %d docs, id>%d, %.0f docs/s", content_type, done, after, rate)
+            log.info("%s%s: %d docs, id>%d, %.0f docs/s", tag, content_type, done, after, rate)
         if limit and done >= limit:
-            log.info("%s: hit --limit %d, stopping", content_type, limit)
+            log.info("%s%s: hit --limit %d, stopping", tag, content_type, limit)
             break
     return done
 
@@ -185,21 +196,26 @@ async def preflight() -> None:
     log.info("estimated catalog backfill at ~5k docs/s: %.1f hours", total / 5000 / 3600)
 
 
-async def main(indexes: list[str], batch: int, limit: int | None) -> None:
+async def main(indexes: list[str], batch: int, limit: int | None,
+               shard: int = 0, shards: int = 1) -> None:
     if not meili.enabled():
         log.error("MEILISEARCH_URL is not set.")
         return
     t0 = time.time()
 
     if "catalog" in indexes:
-        await meili.configure_index(meili.CATALOG_INDEX)
+        # Only one process should write index settings; the others would race on it.
+        if shard == 0:
+            await meili.configure_index(meili.CATALOG_INDEX)
         for content_type in CATALOG_TARGETS:
-            n = await backfill_catalog(content_type, batch, limit)
+            n = await backfill_catalog(content_type, batch, limit, shard, shards)
             log.info("%s: %d docs", content_type, n)
-    if "users" in indexes:
+    # users and posts are small and not sharded, so only one process does them; the others
+    # would just redo identical work.
+    if "users" in indexes and shard == 0:
         await meili.configure_index(meili.USERS_INDEX)
         await backfill_users(batch, limit)
-    if "posts" in indexes:
+    if "posts" in indexes and shard == 0:
         await meili.configure_index(meili.POSTS_INDEX)
         await backfill_posts(batch, limit)
 
@@ -212,19 +228,22 @@ if __name__ == "__main__":
     ap.add_argument("--batch", type=int, default=10000, help="rows per DB page / docs per push")
     ap.add_argument("--limit", type=int, default=None,
                     help="stop after N docs per type (the Phase 3 sizing sample)")
+    ap.add_argument("--shards", type=int, default=1, help="total parallel processes")
+    ap.add_argument("--shard", type=int, default=0, help="this process's index, 0..shards-1")
     ap.add_argument("--check", action="store_true", help="connectivity + counts + estimate, then exit")
     ap.add_argument("--restart", action="store_true", help="ignore checkpoints and start from the top")
     a = ap.parse_args()
 
+    if a.shard >= a.shards:
+        ap.error(f"--shard {a.shard} is out of range for --shards {a.shards}")
+
     if a.restart:
-        for name in [*CATALOG_TARGETS, "users", "posts"]:
-            try:
-                os.remove(_checkpoint_path(name))
-            except FileNotFoundError:
-                pass
+        import glob
+        for path in glob.glob(f"{_CHECKPOINT_BASE}.*"):
+            os.remove(path)
 
     if a.check:
         asyncio.run(preflight())
     else:
         chosen = ["catalog", "users", "posts"] if a.index == "all" else [a.index]
-        asyncio.run(main(chosen, a.batch, a.limit))
+        asyncio.run(main(chosen, a.batch, a.limit, a.shard, a.shards))

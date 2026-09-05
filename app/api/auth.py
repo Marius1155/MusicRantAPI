@@ -15,7 +15,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.tasks import run_bg
 from app.core.redis import (
     claim_code_send,
     clear_password_reset_code,
@@ -483,7 +482,7 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
     await db.commit()
     # Verification, not signup, is when a profile becomes findable - is_indexable_user
     # requires is_verified so a signup flood can't fill search with junk profiles.
-    run_bg(search_tasks.sync_user.delay, user.id)
+    search_tasks.enqueue_user_sync(user.id)
     return await _issue_tokens(user.id, db, data.device)
 
 
@@ -596,7 +595,7 @@ async def _social_login(
     # Unconditional: this login may have created the account or promoted it to verified
     # (step 2 links a provider and can flip is_verified). Syncing an unchanged user is a
     # harmless upsert, and getting it wrong means a real profile never becomes findable.
-    run_bg(search_tasks.sync_user.delay, user.id)
+    search_tasks.enqueue_user_sync(user.id)
     return await _issue_tokens(user.id, db, data.device, is_new_user=created)
 
 

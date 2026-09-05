@@ -21,7 +21,8 @@ from __future__ import annotations
 import logging
 
 from app.core.database import async_session_factory
-from app.search import indexing
+from app.core.tasks import run_bg
+from app.search import indexing, meili
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -88,3 +89,24 @@ async def _sync_song_merge(winner_id: int, loser_id: int) -> None:
     async with async_session_factory() as db:
         added, removed = await indexing.sync_catalog(db, "songs", [winner_id, loser_id])
     logger.info("sync_song_merge %s<-%s: +%d -%d", winner_id, loser_id, added, removed)
+
+
+# Enqueue helpers. Call sites use these rather than .delay directly, matching
+# enqueue_push / enqueue_artist_rating_recompute elsewhere, and so the "is search even
+# configured?" check lives in one place instead of at every write site. With no
+# MEILISEARCH_URL the tasks would run and do nothing, so skipping the enqueue saves a
+# pointless SQS round trip per post and profile edit.
+
+def enqueue_post_sync(review_id: int) -> None:
+    if meili.enabled():
+        run_bg(sync_post.delay, review_id)
+
+
+def enqueue_user_sync(user_id: int) -> None:
+    if meili.enabled():
+        run_bg(sync_user.delay, user_id)
+
+
+def enqueue_song_merge_sync(winner_id: int, loser_id: int) -> None:
+    if meili.enabled():
+        run_bg(sync_song_merge.delay, winner_id, loser_id)

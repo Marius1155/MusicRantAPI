@@ -25,7 +25,6 @@ from app.schemas.song_merge import (
     BulkApproveRequest, BulkApproveResponse, MergeRequestCreate, MergeRequestResponse,
     PendingMergeItem, PendingMergesResponse, SongBrief,
 )
-from app.core.tasks import run_bg
 from app.services.song_merge import MergeError, merge_songs
 from app.workers import search_tasks
 from app.workers.notification_tasks import enqueue_push
@@ -189,7 +188,7 @@ async def approve_merge(
     # The loser row is gone (merge_songs deletes it), so its search document has to go too.
     # A document left behind still ranks, then hydrates from Postgres to nothing - the user
     # gets a blank row. The winner is re-indexed because it absorbed the loser's placements.
-    run_bg(search_tasks.sync_song_merge.delay, result["winner_id"], result["loser_id"])
+    search_tasks.enqueue_song_merge_sync(result["winner_id"], result["loser_id"])
     _notify(
         request.requested_by_id, "Songs merged",
         "Thanks - the duplicate you reported has been merged.",
