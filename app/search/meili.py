@@ -62,7 +62,10 @@ INDEX_SETTINGS: dict[str, dict[str, Any]] = {
         # Order matters: it drives the `attribute` ranking rule, so a title match
         # outranks an artist match for the same term.
         "searchableAttributes": ["title", "artists"],
-        "filterableAttributes": ["content_type"],
+        # dedup_key is here because Meilisearch rejects a `distinct` attribute that isn't
+        # filterable ("cannot be used as distinct attribute"). It is never filtered on
+        # directly - only content_type is - but the engine requires the declaration.
+        "filterableAttributes": ["content_type", "dedup_key"],
         "rankingRules": [*_BASE_RANKING, "popularity_score:desc"],
     },
     USERS_INDEX: {

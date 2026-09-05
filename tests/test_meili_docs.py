@@ -202,6 +202,15 @@ def test_every_index_has_settings_defined():
         assert index in meili.INDEX_SETTINGS
 
 
+def test_the_distinct_attribute_is_declared_filterable():
+    """Meilisearch refuses a `distinct` attribute that isn't filterable, and it fails at
+    query time with an error rather than at configuration time - so the index looked fine
+    and every deduped search 400'd. Caught on the spike box; pinned here."""
+    catalog = meili.INDEX_SETTINGS[meili.CATALOG_INDEX]
+    assert "dedup_key" in catalog["filterableAttributes"]
+    assert "content_type" in catalog["filterableAttributes"]
+
+
 # --- failure behaviour -----------------------------------------------------
 # The design decision is fail-fast: on a Meilisearch error the endpoint 503s rather than
 # falling back to Postgres FTS, because that fallback IS the >30s query this replaces -

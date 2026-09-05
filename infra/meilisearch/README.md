@@ -33,6 +33,29 @@ scale back down" pattern as the MusicBrainz import.
 
 ---
 
+## Provisioned instance (spike, created 2026-09-05)
+
+| | |
+|---|---|
+| Instance | `i-08a2d796879cc39a6` — t4g.large (8GB), 100GB gp3, eu-central-1a |
+| Private IP | `172.31.26.62` — this is what `MEILISEARCH_URL` should point at |
+| Security group | `sg-03ad554121b07f02d` — 7700 from the ECS task SG only, no public ingress |
+| IAM role / profile | `musicrant-meili-ssm` |
+| Meilisearch | **v1.53.1**, `MEILI_ENV=production`, data in `/var/lib/meili` |
+| Master key | SSM `/musicrant/meili/master-key` (write access; stays on the box) |
+| Search key | SSM `/musicrant/meili/search-key` (`search` on catalog/users/posts — this is the app's) |
+| Repo checkout | `/opt/musicrant`, venv at `/opt/musicrant/.venv` |
+| Run wrapper | `/opt/musicrant/meili-run.sh <backfill args>` — loads the app secret, points at localhost |
+
+Access: `aws ssm start-session --target i-08a2d796879cc39a6` (no SSH, no key pair, no inbound port).
+
+Two dependencies that are easy to miss:
+- **RDS ingress**: the box's SG must be allowed on 5432 (`sg-0e7a442173b37869a`). Added 2026-09-05;
+  revoke it when the spike ends.
+- **Architecture**: this box is **arm64** (Graviton, which is what makes ~$35/mo possible) while the
+  app image in ECR is **x86_64**. The app container therefore cannot run here - hence the separate
+  venv rather than reusing the deploy image.
+
 ## 1. Provision
 
 Real values for this account — no placeholders to fill in:
