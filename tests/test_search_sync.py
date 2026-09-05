@@ -49,7 +49,7 @@ class _Captured:
 
 def _user(uid, **kw):
     base = dict(id=uid, username=f"u{uid}", display_name="X", followers_count=0,
-                is_active=True, deleted_at=None)
+                is_active=True, is_verified=True, deleted_at=None)
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -110,6 +110,16 @@ def test_a_pruned_unverified_account_is_removed(monkeypatch):
     added, removed = asyncio.run(indexing.sync_users(db, [42]))
     assert (added, removed) == (0, 1)
     assert cap.deleted[0][1] == [42]
+
+
+def test_an_unverified_account_is_not_indexed(monkeypatch):
+    """Signup no longer indexes; /verify-email does. A row that never verifies must not
+    appear, and if one were already indexed a re-sync must remove it."""
+    cap = _Captured().install(monkeypatch)
+    db = _FakeDB([[_user(9, is_verified=False)]])
+    added, removed = asyncio.run(indexing.sync_users(db, [9]))
+    assert (added, removed) == (0, 1)
+    assert cap.deleted[0][1] == [9]
 
 
 def test_a_live_account_is_upserted(monkeypatch):

@@ -156,12 +156,21 @@ def build_post_doc(review) -> dict[str, Any]:
 # write-through path, so the two can never drift into disagreeing about what is public.
 
 def is_indexable_user(user) -> bool:
-    """Mirrors fts.search_users: active, not soft-deleted.
+    """Active, verified, not soft-deleted.
 
-    Note it does NOT exclude suspended users, because the Postgres path doesn't either.
-    Changing that is a product decision, not something to slip into a storage migration.
+    The verified requirement is deliberate. A signup flood creates real rows that are
+    `is_active` and not deleted, so without it an attacker could fill search with junk
+    profiles - the same attack the signup captcha exists to blunt. An unverified account is
+    also provisional: it is pruned after UNVERIFIED_ACCOUNT_GRACE_HOURS, so indexing one
+    means publishing a profile that will usually be deleted within two days.
+
+    fts.search_users applies the same three conditions, so both backends agree and swapping
+    the query path cannot quietly change who is findable.
+
+    Suspended users are still indexed, matching the Postgres path. Hiding them is a separate
+    product decision, not something to slip in here.
     """
-    return bool(user.is_active) and user.deleted_at is None
+    return bool(user.is_active) and bool(user.is_verified) and user.deleted_at is None
 
 
 def is_indexable_post(review) -> bool:

@@ -15,7 +15,7 @@ from app.search import meili
 
 def _user(**kw):
     base = dict(id=1, username="kimfan", display_name="Kim Fan", followers_count=12,
-                is_active=True, deleted_at=None)
+                is_active=True, is_verified=True, deleted_at=None)
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -120,6 +120,13 @@ def test_a_soft_deleted_user_is_not_indexed():
     # DELETE /users/me sets deleted_at and the account becomes inaccessible immediately,
     # so it must not linger in search for the 30-day purge window.
     assert not meili.is_indexable_user(_user(deleted_at="2026-09-01T00:00:00Z"))
+
+
+def test_an_unverified_user_is_not_indexed():
+    """A signup flood creates rows that are active and undeleted, so without this an
+    attacker could fill search with junk profiles. Unverified accounts are also pruned
+    after 48h, so indexing one publishes a profile that is usually deleted within days."""
+    assert not meili.is_indexable_user(_user(is_verified=False))
 
 
 def test_a_suspended_user_is_still_indexed():

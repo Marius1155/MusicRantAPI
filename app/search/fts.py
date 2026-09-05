@@ -175,8 +175,15 @@ async def search_posts(session: AsyncSession, q: str, **kw) -> list:
 
 
 async def search_users(session: AsyncSession, q: str, **kw) -> list:
+    # Unverified accounts are excluded: they are provisional (pruned after
+    # UNVERIFIED_ACCOUNT_GRACE_HOURS) and a signup flood would otherwise fill search with
+    # junk profiles. Kept identical to meili.is_indexable_user so both backends agree.
     return await search(
         session, User, q,
-        extra_where=[User.is_active.is_(True), User.deleted_at.is_(None)],
+        extra_where=[
+            User.is_active.is_(True),
+            User.is_verified.is_(True),
+            User.deleted_at.is_(None),
+        ],
         **kw,
     )

@@ -431,11 +431,8 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             detail="Email or username already taken.",
         )
 
-    # Indexed even though unverified, because fts.search_users doesn't filter on is_verified
-    # either - the index mirrors what Postgres serves rather than inventing its own rule.
-    # Accounts that never verify are pruned after UNVERIFIED_ACCOUNT_GRACE_HOURS, and that
-    # job removes their documents.
-    run_bg(search_tasks.sync_user.delay, user.id)
+    # Deliberately not indexed here: the account is unverified, so is_indexable_user
+    # excludes it. It enters the index at /verify-email instead.
     await _send_code(data.email)
     return SignupPendingResponse(
         message="Account created. Check your email for a verification code.",
@@ -484,6 +481,9 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
     await clear_verification_code(data.email)
     user.is_verified = True
     await db.commit()
+    # Verification, not signup, is when a profile becomes findable - is_indexable_user
+    # requires is_verified so a signup flood can't fill search with junk profiles.
+    run_bg(search_tasks.sync_user.delay, user.id)
     return await _issue_tokens(user.id, db, data.device)
 
 
@@ -593,8 +593,10 @@ async def _social_login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Account disabled"
         )
-    if created:
-        run_bg(search_tasks.sync_user.delay, user.id)
+    # Unconditional: this login may have created the account or promoted it to verified
+    # (step 2 links a provider and can flip is_verified). Syncing an unchanged user is a
+    # harmless upsert, and getting it wrong means a real profile never becomes findable.
+    run_bg(search_tasks.sync_user.delay, user.id)
     return await _issue_tokens(user.id, db, data.device, is_new_user=created)
 
 
