@@ -155,6 +155,34 @@ Record each of these — they are the whole point of the spike:
 Per-doc size extrapolates from a sample. **Latency and RAM do not** — they depend on total
 index size versus available RAM, so only the full index answers those.
 
+### What actually limits the backfill (measured 2026-09-05)
+
+Not Meilisearch. It accepted every batch in milliseconds throughout. The cost is entirely in
+reading Postgres, and **RDS is a `db.t4g.micro`** — 2 vCPU, 1GB RAM, 3000 IOPS — so almost
+nothing of a 27M-row table stays cached. Two findings, both measured, both large:
+
+| Approach | Cost per 10k songs | Effective rate |
+|---|---|---|
+| Page rows, then load artist credits by id list | **64 s** | 157 docs/s → ~48 h |
+| One LEFT JOIN over a contiguous id range | **~2 s** | ~5000 docs/s → ~1.5 h |
+
+Scattered ids mean random lookups into a 32M-row junction table and then into `artists`;
+with a 1GB cache nearly every one is a cold read. A range predicate turns the same work into
+sequential scans of id-ordered pages — `EXPLAIN` reports `shared hit` only, no disk reads.
+**Any bulk read of this catalog should go by id range, not by id list.**
+
+For the same reason sharding uses contiguous id slices, not `id % shards`: the modulo is not
+sargable, so each shard rescans the entire space. Four modulo shards measured **378 s per
+batch each** against 35 s for a range — roughly 11x slower per shard rather than 4x faster
+together.
+
+Two other things worth knowing:
+- **Window size matters where ids are sparse.** `artists` holds 1.78M rows across 11.8M ids,
+  so small windows spend their time on round trips for nearly-empty ranges. `--batch` is an
+  id-window width, not a row count.
+- **Two shards, not more.** The reads are already sequential, and the box is 2 vCPU with
+  Meilisearch itself using a full core while indexing, so more processes buy contention.
+
 Sanity-check relevance, not just speed: `kim petras detour` must return that song first, and
 `vogue` must put Madonna at the top. Note that dedup does **less** than it sounds — measured on
 prod, of 40 rows titled "Vogue" only 3 are Madonna's; the other 37 are genuinely different
