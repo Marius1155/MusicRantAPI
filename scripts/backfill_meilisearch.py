@@ -33,32 +33,16 @@ from sqlalchemy import func, select  # noqa: E402
 
 from app.core.config import settings  # noqa: E402
 from app.core.database import async_session_factory  # noqa: E402
-from app.models.artist import Artist  # noqa: E402
-from app.models.event import Event, EventSeries  # noqa: E402
-from app.models.media import MusicVideo, PerformanceVideo  # noqa: E402
-from app.models.music import Project, ProjectArtist, Song, SongArtist  # noqa: E402
 from app.models.social import Review  # noqa: E402
 from app.models.user import User  # noqa: E402
-from app.search import meili  # noqa: E402
+from app.search import indexing, meili  # noqa: E402
+from app.search.indexing import CATALOG_TARGETS  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("backfill_meili")
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CHECKPOINT_BASE = os.path.join(_REPO_ROOT, ".meili_backfill_checkpoint")
-
-# content_type -> (model, junction, junction fk to the entity). None = the type has no
-# artist credits, so its docs carry only a title.
-CATALOG_TARGETS = {
-    "songs": (Song, SongArtist, "song_id"),
-    "projects": (Project, ProjectArtist, "project_id"),
-    "artists": (Artist, None, None),
-    "music_videos": (MusicVideo, None, None),
-    "performance_videos": (PerformanceVideo, None, None),
-    "events": (Event, None, None),
-    "event_series": (EventSeries, None, None),
-}
-
 
 def _checkpoint_path(name: str) -> str:
     return f"{_CHECKPOINT_BASE}.{name}"
@@ -75,32 +59,6 @@ def _read_checkpoint(name: str) -> int:
 def _write_checkpoint(name: str, last_id: int) -> None:
     with open(_checkpoint_path(name), "w") as f:
         f.write(str(last_id))
-
-
-def _title_col(model):
-    """Artists, events and series carry `name`; everything else carries `title`."""
-    return model.name if hasattr(model, "name") else model.title
-
-
-async def _artist_names(db, junction, fk: str, ids: list[int]) -> dict[int, list[str]]:
-    """Ordered artist names per entity, batch-loaded.
-
-    Same shape as services.catalog.builders._song_artists, but names only - the builders
-    also load covers and genres, which an index document has no use for.
-    """
-    if junction is None or not ids:
-        return {}
-    col = getattr(junction, fk)
-    rows = (await db.execute(
-        select(col, Artist.name)
-        .join(Artist, Artist.id == junction.artist_id)
-        .where(col.in_(ids))
-        .order_by(col, junction.position)
-    )).all()
-    out: dict[int, list[str]] = {}
-    for entity_id, name in rows:
-        out.setdefault(entity_id, []).append(name)
-    return out
 
 
 async def _push(index: str, docs: list[dict]) -> None:
@@ -120,7 +78,7 @@ async def _push(index: str, docs: list[dict]) -> None:
 async def backfill_catalog(content_type: str, batch: int, limit: int | None) -> int:
     """Index one catalog type, resuming from its checkpoint."""
     model, junction, fk = CATALOG_TARGETS[content_type]
-    title = _title_col(model)
+    title = indexing.title_column(model)
     after = _read_checkpoint(content_type)
     done, t0 = 0, time.time()
 
@@ -135,7 +93,7 @@ async def backfill_catalog(content_type: str, batch: int, limit: int | None) -> 
             if not rows:
                 break
             ids = [r[0] for r in rows]
-            names = await _artist_names(db, junction, fk, ids)
+            names = await indexing.artist_names(db, junction, fk, ids)
 
         docs = [
             meili.build_catalog_doc(

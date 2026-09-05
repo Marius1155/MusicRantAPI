@@ -17,6 +17,7 @@ from app.api.auth import (
 )
 from app.api.reviews import build_review_response
 from app.core.database import get_db
+from app.core.tasks import run_bg
 from app.core.ratelimit import rate_limit
 from app.core.redis import (
     clear_email_change,
@@ -76,6 +77,7 @@ from app.services.profile_colors import (
 )
 from app.services.relationships import follows, is_blocked_either, is_muting
 from app.utils.colors import COLOR_FIELDS
+from app.workers import search_tasks
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -113,6 +115,8 @@ async def update_my_profile(
     if "pronouns" in fields:
         current_user.pronouns = (data.pronouns or "").strip()
     await db.commit()
+    if "display_name" in fields:
+        run_bg(search_tasks.sync_user.delay, current_user.id)
     return current_user
 
 
@@ -137,6 +141,7 @@ async def change_username(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="That username is already taken."
         )
+    run_bg(search_tasks.sync_user.delay, current_user.id)
     return current_user
 
 
@@ -358,6 +363,10 @@ async def delete_account(
     current_user.is_active = False
     current_user.deleted_at = datetime.now(timezone.utc)
     await db.commit()
+    # The account is inaccessible from this moment, so the profile must leave search now -
+    # not in ACCOUNT_DELETION_GRACE_DAYS when the purge job scrubs the row. sync_user
+    # resolves to a removal because is_indexable_user is already false.
+    run_bg(search_tasks.sync_user.delay, current_user.id)
     await revoke_all_refresh_tokens(current_user.id)
     await remove_all_devices(db, current_user.id)
     return {

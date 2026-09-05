@@ -18,6 +18,7 @@ from app.imports.musicbrainz import mirror_queries as mq
 from app.models.artist import Artist
 from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, Song, SongArtist
+from app.search import indexing
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,12 @@ async def refresh_artist_search_text(renamed_mbids: list[str]) -> tuple[int, int
             select(SongArtist.song_id).where(SongArtist.artist_id.in_(artist_ids)).distinct()
         )).scalars())
 
+    # The renamed artists' own documents are stale too - an artist doc is titled by `name`,
+    # which is the field that just changed. _rebuild_search_text below reindexes the albums
+    # and songs; nothing else would reindex the artists themselves.
+    async with async_session_factory() as db:
+        await indexing.best_effort(indexing.sync_catalog(db, "artists", artist_ids))
+
     for chunk in _chunks(project_ids, 500):
         await _rebuild_search_text(chunk, Project, ProjectArtist, "project_id")
     for chunk in _chunks(song_ids, 500):
@@ -108,3 +115,13 @@ async def _rebuild_search_text(entity_ids: list[int], Model, Junction, fk: str) 
             ]
             if updates:
                 await session.execute(update(Model), updates)
+
+    # A rename changes the artist names embedded in these rows' search_text, so their search
+    # documents are now stale. Same reason the Postgres column above is rebuilt; the index
+    # just happens to live elsewhere. Best-effort - the catalog write already committed.
+    if updates:
+        content_type = "projects" if Model is Project else "songs"
+        async with async_session_factory() as db:
+            await indexing.best_effort(
+                indexing.sync_catalog(db, content_type, [u["id"] for u in updates])
+            )

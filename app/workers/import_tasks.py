@@ -9,6 +9,7 @@ from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.derive import derive_artists, derive_release_groups
 from app.imports.musicbrainz.importers import ensure_import_state
 from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
+from app.search import indexing, meili
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,30 @@ async def _derive_release_group_batch_async(rg_mbids: list[str]) -> None:
         "Derived batch: %d artists, %d projects, %d songs",
         len(result.artist_ids), len(result.project_ids), len(result.song_ids),
     )
+    await _index_derived(result)
+
+
+async def _index_derived(result) -> None:
+    """Push what this batch just wrote into the search index.
+
+    Inline rather than fanned out: a biweekly dump touches tens of thousands of release
+    groups, and one Celery message per row would be absurd. Derivation already hands back
+    exactly the ids it wrote, and a batch of IMPORT_BATCH_SIZE release groups is roughly a
+    thousand songs - one push, riding this queue's existing parallelism.
+
+    Best-effort: the catalog write is the real work and is already committed. The index is
+    derived from Postgres and rebuildable, so a Meilisearch outage must not fail derivation
+    or send the batch round the retry loop again.
+    """
+    if not meili.enabled():
+        return
+    async with async_session_factory() as db:
+        for content_type, ids in (
+            ("artists", result.artist_ids),
+            ("projects", result.project_ids),
+            ("songs", result.song_ids),
+        ):
+            await indexing.best_effort(indexing.sync_catalog(db, content_type, ids))
 
 
 @celery_app.task(
@@ -75,7 +100,10 @@ def derive_artists_batch(artist_mbids: list[str]) -> None:
 
 
 async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
-    await derive_artists(artist_mbids)
+    artist_ids = await derive_artists(artist_mbids)
+    if artist_ids and meili.enabled():
+        async with async_session_factory() as db:
+            await indexing.best_effort(indexing.sync_catalog(db, "artists", artist_ids))
 
 
 # Incremental sync. Pre-launch this runs as an on-demand script after a dump reload
@@ -140,7 +168,7 @@ async def _replay_failed_project_writes() -> None:
     for i in range(0, len(mbids), REPLAY_BATCH):
         batch = mbids[i:i + REPLAY_BATCH]
         try:
-            await derive_release_groups(batch)
+            await _index_derived(await derive_release_groups(batch))
             healed.extend(batch)
         except Exception:
             # derive_release_groups already re-recorded the failure; leave it pending and

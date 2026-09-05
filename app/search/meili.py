@@ -230,6 +230,19 @@ async def delete_document(index: str, doc_id: str | int) -> Any:
     return await _request("DELETE", f"/indexes/{index}/documents/{doc_id}")
 
 
+async def delete_documents(index: str, doc_ids: list[str | int]) -> Any:
+    """Remove many documents in one request.
+
+    Needed because rows disappear in bulk, not one at a time: a song merge deletes the
+    loser row, and the Various-Artists cleanup removed 3.6M songs at once. A document left
+    behind for a deleted row is worse than a missing one - it ranks, then hydrates from
+    Postgres to nothing, so the user sees a blank result.
+    """
+    if not doc_ids:
+        return None
+    return await _request("POST", f"/indexes/{index}/documents/delete-batch", json=doc_ids)
+
+
 async def configure_index(index: str) -> Any:
     """Create the index if absent and apply its settings. Idempotent."""
     try:

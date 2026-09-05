@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.tasks import run_bg
 from app.core.redis import (
     claim_code_send,
     clear_password_reset_code,
@@ -64,6 +65,7 @@ from app.integrations.social_auth import (
     verify_apple_token,
     verify_google_token,
 )
+from app.workers import search_tasks
 from app.services.devices import (
     register_device,
     remove_all_devices,
@@ -429,6 +431,11 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             detail="Email or username already taken.",
         )
 
+    # Indexed even though unverified, because fts.search_users doesn't filter on is_verified
+    # either - the index mirrors what Postgres serves rather than inventing its own rule.
+    # Accounts that never verify are pruned after UNVERIFIED_ACCOUNT_GRACE_HOURS, and that
+    # job removes their documents.
+    run_bg(search_tasks.sync_user.delay, user.id)
     await _send_code(data.email)
     return SignupPendingResponse(
         message="Account created. Check your email for a verification code.",
@@ -586,6 +593,8 @@ async def _social_login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Account disabled"
         )
+    if created:
+        run_bg(search_tasks.sync_user.delay, user.id)
     return await _issue_tokens(user.id, db, data.device, is_new_user=created)
 
 

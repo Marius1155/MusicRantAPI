@@ -20,6 +20,7 @@ celery_app = Celery(
         "app.workers.subscription_tasks",
         "app.workers.rating_tasks",
         "app.workers.feed_tasks",
+        "app.workers.search_tasks",
     ],
 )
 
@@ -48,6 +49,8 @@ celery_app.conf.update(
         "app.workers.subscription_tasks.*": {"queue": "normal"},
         "app.workers.rating_tasks.*":       {"queue": "normal"},
         "app.workers.feed_tasks.*":         {"queue": "normal"},
+        # Single-item search indexing only; bulk catalog work rides the import path inline.
+        "app.workers.search_tasks.*":       {"queue": "normal"},
     },
     task_serializer="json",
     accept_content=["json"],

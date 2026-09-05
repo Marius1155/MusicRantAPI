@@ -14,6 +14,7 @@ from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.search import indexing
 from app.integrations.cloudinary_uploads import destroy_image, destroy_media, public_id_for
 from app.models.messaging import Message, MessageType
 from app.models.user import User
@@ -124,6 +125,11 @@ async def _prune_unverified_accounts() -> None:
                 break
             await session.execute(delete(User).where(User.id.in_(ids)))
             await session.commit()
+            # The rows are gone, so their search documents must go too - sync_users resolves
+            # a missing row to a removal. Without this the index keeps profiles for accounts
+            # that no longer exist, and a signup flood would leave that junk behind
+            # permanently even though Postgres was cleaned up.
+            await indexing.best_effort(indexing.sync_users(session, ids))
             total += len(ids)
             if len(ids) < _PRUNE_BATCH:
                 break
