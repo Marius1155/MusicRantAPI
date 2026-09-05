@@ -177,11 +177,17 @@ batch each** against 35 s for a range — roughly 11x slower per shard rather th
 together.
 
 Two other things worth knowing:
-- **Window size matters where ids are sparse.** `artists` holds 1.78M rows across 11.8M ids,
-  so small windows spend their time on round trips for nearly-empty ranges. `--batch` is an
-  id-window width, not a row count.
+- **Keep `--batch` at 10000.** It is an id-window width, not a row count. At 50000 the range
+  join sorts ~40k rows, which exceeds `work_mem` on a 1GB db.t4g.micro and spills to disk;
+  with two shards spilling at once, per-window time grew 46s -> 90s -> 433s and the run
+  effectively stalled. At 10000 each window takes 1.4-2s. The tell is Postgres connections
+  sitting idle while Meilisearch's task queue is empty - neither end is busy, so the time is
+  going into a sort on the database.
 - **Two shards, not more.** The reads are already sequential, and the box is 2 vCPU with
   Meilisearch itself using a full core while indexing, so more processes buy contention.
+- **Checkpoints are per (type, shard) and safe to keep across restarts.** Re-running a window
+  is harmless because documents upsert on primary key, so a killed run resumes rather than
+  starting over.
 
 Sanity-check relevance, not just speed: `kim petras detour` must return that song first, and
 `vogue` must put Madonna at the top. Note that dedup does **less** than it sounds — measured on
