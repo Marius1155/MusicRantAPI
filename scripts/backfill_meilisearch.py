@@ -29,10 +29,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from sqlalchemy import func, select  # noqa: E402
+from sqlalchemy import func, null, select  # noqa: E402
 
 from app.core.config import settings  # noqa: E402
 from app.core.database import async_session_factory  # noqa: E402
+from app.models.artist import Artist  # noqa: E402
 from app.models.social import Review  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.search import indexing, meili  # noqa: E402
@@ -77,49 +78,77 @@ async def _push(index: str, docs: list[dict]) -> None:
             await asyncio.sleep(1.5 * (attempt + 1))
 
 
+async def _max_id(db, model) -> int:
+    return (await db.execute(select(func.max(model.id)))).scalar() or 0
+
+
 async def backfill_catalog(content_type: str, batch: int, limit: int | None,
                            shard: int = 0, shards: int = 1) -> int:
-    """Index one catalog type, resuming from its checkpoint.
+    """Index one catalog type by walking the id space in ranges.
 
-    With shards > 1 each process takes `id % shards == shard`, the same split
-    run_full_import.py uses. Songs read at ~740 docs/s (the song_artists join dominates,
-    not Meilisearch), so a single process needs ~10h for 27M rows; four shards bring that
-    to roughly 2.5h. That matters because a full rebuild is the documented recovery path
-    for this index.
+    Ranges, not "fetch N rows then look their artists up". Measured on prod: paging 10k rows
+    and then loading their artist credits by id list took **64s per batch** (157 docs/s,
+    ~48h for songs) because 10k scattered ids mean 10k random lookups into a 32M-row
+    junction table and then into artists - on a db.t4g.micro with 1GB of cache, almost every
+    one is a cold read. One LEFT JOIN over a contiguous id range instead runs at ~5000
+    songs/s, a ~30x difference, because everything is a sequential scan of id-ordered pages
+    (EXPLAIN shows shared hit only, no reads).
+
+    Sharding splits the id space into contiguous slices for the same reason: `id % shards`
+    is not sargable, so every shard re-reads the whole range and four of them were ~11x
+    slower each, not 4x faster together.
     """
     model, junction, fk = CATALOG_TARGETS[content_type]
     title = indexing.title_column(model)
-    after = _read_checkpoint(content_type, shard, shards)
     tag = f"[{shard}/{shards}] " if shards > 1 else ""
+
+    async with async_session_factory() as db:
+        top = await _max_id(db, model)
+    if top == 0:
+        return 0
+
+    # Contiguous slice of the id space for this shard.
+    span = top // shards + 1
+    lo, hi_bound = shard * span, min((shard + 1) * span, top)
+    after = max(_read_checkpoint(content_type, shard, shards), lo)
+
     done, t0 = 0, time.time()
-
-    while True:
+    while after < hi_bound:
+        hi = min(after + batch, hi_bound)
         async with async_session_factory() as db:
-            stmt = select(model.id, title, model.popularity_score).where(model.id > after)
-            if shards > 1:
-                stmt = stmt.where(model.id % shards == shard)
-            rows = (await db.execute(
-                stmt.order_by(model.id).limit(batch)
-            )).all()
-            if not rows:
-                break
-            ids = [r[0] for r in rows]
-            names = await indexing.artist_names(db, junction, fk, ids)
-
-        docs = [
-            meili.build_catalog_doc(
-                content_type, rid, row_title, names.get(rid, ()), popularity_score=score
+            stmt = (
+                select(model.id, title, model.popularity_score, Artist.name)
+                .select_from(model)
+                .outerjoin(junction, getattr(junction, fk) == model.id)
+                .outerjoin(Artist, Artist.id == junction.artist_id)
+                .where(model.id > after, model.id <= hi)
+                .order_by(model.id, junction.position)
+            ) if junction is not None else (
+                select(model.id, title, model.popularity_score, null().label('name'))
+                .where(model.id > after, model.id <= hi)
+                .order_by(model.id)
             )
-            for rid, row_title, score in rows
+            rows = (await db.execute(stmt)).all()
+
+        # The join fans out one row per artist credit; fold back to one doc per entity.
+        grouped: dict[int, tuple[str, float, list[str]]] = {}
+        for rid, row_title, score, artist in rows:
+            entry = grouped.setdefault(rid, (row_title, score, []))
+            if artist:
+                entry[2].append(artist)
+        docs = [
+            meili.build_catalog_doc(content_type, rid, t, names, popularity_score=sc)
+            for rid, (t, sc, names) in grouped.items()
         ]
         await _push(meili.CATALOG_INDEX, docs)
 
-        after = ids[-1]
+        after = hi
         _write_checkpoint(content_type, after, shard, shards)
         done += len(docs)
-        if done % (batch * 20) == 0 or len(rows) < batch:
+        if done and (done // max(batch, 1)) % 20 == 0 or after >= hi_bound:
             rate = done / max(time.time() - t0, 1)
-            log.info("%s%s: %d docs, id>%d, %.0f docs/s", tag, content_type, done, after, rate)
+            log.info("%s%s: %d docs, id<=%d/%d, %.0f docs/s",
+                     tag, content_type, done, after, hi_bound, rate)
         if limit and done >= limit:
             log.info("%s%s: hit --limit %d, stopping", tag, content_type, limit)
             break
