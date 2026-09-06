@@ -159,3 +159,24 @@ def test_stale_claims_are_reclaimed_well_after_a_drain_tick():
     # Beat ticks every 5 minutes; the timeout must be comfortably longer or a slow-but-alive
     # worker would have its items handed to someone else mid-batch.
     assert dump_sync.STALE_CLAIM_AFTER.total_seconds() >= 15 * 60
+
+
+def test_the_lock_is_transaction_scoped_not_session_scoped():
+    """A session-scoped advisory lock leaks under connection pooling: it is held until the
+    connection closes, not until the work finishes, so a pooled connection carries it into
+    whatever task picks it up next. That is not theoretical - it silently disabled every
+    drain for three hours while each one logged success."""
+    import inspect
+    src = inspect.getsource(dump_sync._try_lock)
+    assert "pg_try_advisory_xact_lock" in src
+    assert "pg_try_advisory_lock(" not in src
+
+
+def test_the_drain_does_not_take_the_advisory_lock():
+    """Claims are already disjoint via FOR UPDATE SKIP LOCKED and derive retries deadlocks,
+    so the drain needs no lock - and taking one was actively harmful."""
+    import inspect
+
+    from app.workers import import_tasks
+    src = inspect.getsource(import_tasks._drain_sync_ledger)
+    assert "_try_lock" not in src

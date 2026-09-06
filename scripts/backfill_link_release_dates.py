@@ -53,6 +53,20 @@ def _write_checkpoint(table: str, last_id: int) -> None:
         f.write(str(last_id))
 
 
+async def _one_batch(table: str, entity: str, fk: str, last_id: int, batch: int):
+    """One batch, retried through the connection drops a long run on a small instance will hit."""
+    for attempt in range(1, 6):
+        try:
+            return await _run_batch(table, entity, fk, last_id, batch)
+        except Exception as exc:  # asyncpg drops the connection under load; resume and carry on
+            if attempt == 5:
+                raise
+            wait = 2 ** attempt
+            log.warning("%s: batch after id=%s failed (%s), retrying in %ss",
+                        table, last_id, type(exc).__name__, wait)
+            await asyncio.sleep(wait)
+
+
 async def backfill(table: str, batch: int) -> None:
     entity, fk = TABLES[table]
     last_id = _read_checkpoint(table)
@@ -61,38 +75,42 @@ async def backfill(table: str, batch: int) -> None:
     done = 0
 
     while True:
-        async with async_session_factory() as session:
-            # Walk the pk so each batch is a bounded range scan, and only write rows that
-            # actually differ - a resumed run then costs almost nothing.
-            rows = (await session.execute(
-                text(
-                    f"WITH batch AS ("
-                    f"  SELECT l.id, e.release_date AS want FROM {table} l "
-                    f"  JOIN {entity} e ON e.id = l.{fk} "
-                    f"  WHERE l.id > :last_id ORDER BY l.id LIMIT :batch"
-                    f") "
-                    f"UPDATE {table} l SET release_date = b.want FROM batch b "
-                    f"WHERE l.id = b.id AND l.release_date IS DISTINCT FROM b.want "
-                    f"RETURNING l.id"
-                ),
-                {"last_id": last_id, "batch": batch},
-            )).scalars().all()
-
-            # RETURNING only reports rows we changed, so track progress by the batch's own range.
-            edge = (await session.execute(
-                text(f"SELECT max(id) FROM (SELECT id FROM {table} WHERE id > :last_id ORDER BY id LIMIT :batch) x"),
-                {"last_id": last_id, "batch": batch},
-            )).scalar()
-            await session.commit()
-
+        written, edge = await _one_batch(table, entity, fk, last_id, batch)
         if edge is None:
             break
-        done += len(rows)
+        done += written
         last_id = int(edge)
         _write_checkpoint(table, last_id)
         log.info("%s: id<=%s, %s rows written (%.0fs elapsed)", table, last_id, done, time.time() - started)
 
     log.info("%s: done, %s rows written in %.0fs", table, done, time.time() - started)
+
+
+async def _run_batch(table: str, entity: str, fk: str, last_id: int, batch: int):
+    async with async_session_factory() as session:
+        # Walk the pk so each batch is a bounded range scan, and only write rows that
+        # actually differ - a resumed run then costs almost nothing.
+        rows = (await session.execute(
+            text(
+                f"WITH batch AS ("
+                f"  SELECT l.id, e.release_date AS want FROM {table} l "
+                f"  JOIN {entity} e ON e.id = l.{fk} "
+                f"  WHERE l.id > :last_id ORDER BY l.id LIMIT :batch"
+                f") "
+                f"UPDATE {table} l SET release_date = b.want FROM batch b "
+                f"WHERE l.id = b.id AND l.release_date IS DISTINCT FROM b.want "
+                f"RETURNING l.id"
+            ),
+            {"last_id": last_id, "batch": batch},
+        )).scalars().all()
+
+        # RETURNING only reports rows we changed, so track progress by the batch's own range.
+        edge = (await session.execute(
+            text(f"SELECT max(id) FROM (SELECT id FROM {table} WHERE id > :last_id ORDER BY id LIMIT :batch) x"),
+            {"last_id": last_id, "batch": batch},
+        )).scalar()
+        await session.commit()
+        return len(rows), edge
 
 
 async def main() -> None:

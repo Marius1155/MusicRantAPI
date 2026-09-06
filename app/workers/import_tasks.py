@@ -134,12 +134,10 @@ async def _drain_sync_ledger() -> None:
     from app.services import dump_sync
 
     async with async_session_factory() as db:
-        # One drain at a time. Without this, two ticks (or a tick and a manual drain) would
-        # derive overlapping batches and deadlock each other on the shared artist rows.
-        if not await dump_sync._try_lock(db):
-            logger.debug("drain_sync_ledger: another sync operation holds the lock")
-            return
-
+        # No advisory lock here. Claims are made disjoint by FOR UPDATE SKIP LOCKED and
+        # derive already retries deadlocks, so two drains are safe to overlap. Taking a
+        # session-scoped lock here was worse than useless: it leaked into the connection
+        # pool and silently disabled every subsequent drain.
         run_id = await dump_sync.open_run_id(db)
         if run_id is None:
             return

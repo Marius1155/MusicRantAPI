@@ -74,8 +74,19 @@ class PlanResult:
 # Mutual exclusion
 
 async def _try_lock(db: AsyncSession) -> bool:
-    """Session-scoped advisory lock, released when the connection closes."""
-    return bool(await db.scalar(select(func.pg_try_advisory_lock(ADVISORY_LOCK_KEY))))
+    """Transaction-scoped advisory lock: released automatically when the transaction ends.
+
+    Deliberately the *xact* variant. The session-scoped `pg_try_advisory_lock` leaks under
+    connection pooling - it is held until the connection closes, not until the work is done,
+    so a pooled connection carries the lock into whatever task picks it up next. That
+    happened: one drain took the lock, the connection went back to the pool, and every
+    subsequent drain backed off for hours while doing nothing and reporting success.
+
+    The drain no longer takes this at all. Claims are already made disjoint by FOR UPDATE
+    SKIP LOCKED, and derive retries deadlocks, so concurrent drains are safe by construction;
+    the lock is only needed to stop two *plans* racing to create runs.
+    """
+    return bool(await db.scalar(select(func.pg_try_advisory_xact_lock(ADVISORY_LOCK_KEY))))
 
 
 # Planning
