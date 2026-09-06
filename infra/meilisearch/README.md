@@ -196,6 +196,47 @@ artists who each recorded a song by that name. Dedup collapses 40 → 37. **Rank
 is what puts Madonna first**, so if the ordering looks wrong the ranking rules are the thing to
 look at.
 
+## Spike results (full index, measured 2026-09-05)
+
+Backfill completed in **91-99 min** across two shards. **32,526,027 catalog documents**,
+exactly matching the row count, plus users and posts.
+
+**Latency, warm** - against Postgres's >30s / 16.8s:
+
+| Query | Meilisearch (warm) | First (cold) |
+|---|---|---|
+| `taylor` | 13-18 ms | 518 ms |
+| `love` | 142-151 ms | **7.5 s** |
+| `kim petras detour` | 16-25 ms | 402 ms |
+| `detor petrass` (typo) | 13 ms | 481 ms |
+| `nirvana` | 11-18 ms | 817 ms |
+
+**Two corrections to the plan's estimates:**
+
+1. **On-disk size is 60GB, not the ~32GB extrapolated from a 1M sample** - roughly 2x per
+   document. Meilisearch's index does not scale linearly with document count. **80GB gp3 is
+   therefore too tight**: it leaves 25% headroom on a catalog that grows every dump. Size the
+   production volume at **120GB+**.
+2. **The 4GB t4g.medium assumption is now doubtful.** At 60GB of index, 4GB of RAM is a 1:15
+   ratio, below the 1:10 floor this plan was sized against. The cold-query numbers above are
+   the warning: `love` took 7.5s on first touch even with 8GB and 3.7GB of page cache. On
+   4GB, cold queries would be both slower and far more frequent. Re-measure on a t4g.medium
+   before committing to it; **t4g.large (~$62/mo) may be the real floor**.
+
+**Relevance is the open problem, and it is not a Meilisearch problem.** `kim petras detour`
+returns the right album and song first. But `madonna vogue` returns mashups and karaoke
+("Vogue Islands (Madonna vs. The xx)", "Workout Remix Factory") rather than Madonna's Vogue,
+and `nirvana` returns songs *titled* "Nirvana" by other artists rather than the band. The
+cause is that **`popularity_score` is zero on essentially every document** - the catalog has
+75 reviews - so the tiebreaker that is supposed to separate equally-relevant hits does
+nothing, and a track whose *title* contains both words outranks the canonical recording whose
+artist match lives in a lower-weighted attribute.
+
+The ranking rules are correct; the data has no signal to rank on. Before launch this needs a
+popularity source that does not depend on reviews - release count per recording, artist
+catalog size, or an external signal. Worth deciding deliberately, because search quality at
+launch depends on it more than on any Meilisearch setting.
+
 ## 5. Wire the app
 
 ```bash
