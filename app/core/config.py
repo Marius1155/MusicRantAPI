@@ -170,7 +170,11 @@ class Settings(BaseSettings):
     # it stays fine for the small tables, which is why the fallback is still worth having.
     MEILISEARCH_URL: str = ""
     MEILISEARCH_API_KEY: str = ""              # search-scoped key; the master key never leaves the box
-    MEILISEARCH_TIMEOUT: float = 5.0           # a search that takes longer has already failed the user
+    # 15s, not 5s: a warm query is 11-300ms, but the FIRST query for a broad term after a
+    # restart reads cold pages of a 60GB index and measured up to 7.5s. At 5s those cold
+    # queries 503'd in production while the same query answered in 0.3s once warm. Still far
+    # under Cloudflare's 60s edge timeout.
+    MEILISEARCH_TIMEOUT: float = 15.0
 
     # Browse (discovery page; CDN-cached, non-personalized)
     BROWSE_FEATURED_SIZE: int = 20             # featured rail size (mixed types, popularity-sorted)
