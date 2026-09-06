@@ -102,7 +102,19 @@ async def main(execute: bool) -> None:
         deleted += len(ids)
         log.info("deleted %d/%d", deleted, len(all_ids))
 
-    log.info("DONE: removed %d placeholder song(s)", deleted)
+    log.info("removed %d placeholder song(s)", deleted)
+
+    # Deleting rows leaves holes in project_songs.position, and the API serves position
+    # straight to the client - the first run of this script left "Detour" displaying as
+    # tracks 2, 3, 4, 6, 8. Closing the gaps belongs with the delete, not as a step someone
+    # has to remember afterwards.
+    log.info("closing the track-number gaps this left...")
+    from scripts.renumber_project_tracks import find_broken, renumber  # noqa: E402
+
+    broken = await find_broken()
+    for i in range(0, len(broken), 500):
+        await renumber(broken[i:i + 500])
+    log.info("DONE: %d song(s) removed, %d project(s) renumbered", deleted, len(broken))
 
 
 if __name__ == "__main__":
