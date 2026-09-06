@@ -182,7 +182,11 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
             if rel is None or t["is_data_track"] or t["rec_video"]:
                 continue
             name = (t["track_name"] or t["rec_name"] or "").strip()
-            if name.lower() in INVALID_TRACK_TITLES:
+            # Both names, not just the track's. A song row stores the *recording* title, so a
+            # track titled properly whose recording is "[unknown]" passed this check and still
+            # created a junk song - which is how 302 of them existed despite being listed.
+            if (name.lower() in INVALID_TRACK_TITLES
+                    or (t["rec_name"] or "").strip().lower() in INVALID_TRACK_TITLES):
                 continue
             valid_tracks_by_release[rel].append({
                 "recording": t["recording"],

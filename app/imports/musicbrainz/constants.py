@@ -30,9 +30,18 @@ SKIP_ARTIST_TYPE_NAMES: frozenset[str] = frozenset({
     "Fictional character", "Special purpose",
 })
 
-# Track title values treated as blank/invalid
+# Track title values treated as blank/invalid.
+#
+# MusicBrainz style-guide placeholders for a track with no title, no known title, or no music
+# on it. They are real MB rows, but not songs anyone can search for or review, and they pad
+# tracklists with noise: Kim Petras' "Detour" imported with five [untitled] rows interleaved
+# between the real tracks because the first two entries here were missing.
+#
+# Deliberately only the documented placeholders. Hand-entered descriptive titles like
+# [applause], [encore break], [intro] and [locked groove] are real content on live albums and
+# vinyl, so dropping those would be a product decision, not a data-quality fix.
 INVALID_TRACK_TITLES: frozenset[str] = frozenset({
-    "", "[unknown]", "[silence]", "?",
+    "", "[untitled]", "[unknown]", "[silence]", "[data track]", "?",
 })
 
 # MusicBrainz release status ID for "Official"
@@ -65,3 +74,4 @@ def iso_from_parts(year: int | None, month: int | None, day: int | None) -> str 
     if day is None:
         return f"{y}-{m}"
     return f"{y}-{m}-{str(day).zfill(2)}"
+
