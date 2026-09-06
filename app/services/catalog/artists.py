@@ -25,6 +25,7 @@ from app.schemas.common import (
     SongSummary,
 )
 from app.schemas.detail import ArtistCore, ArtistDetailResponse
+from app.services.catalog.paging import paged
 from app.services import enrichment
 from app.services.catalog.builders import (
     artist_summaries,
@@ -38,10 +39,21 @@ _ALBUM_TYPES = (ProjectType.ALBUM, ProjectType.MIXTAPE)
 _SINGLE_EP_TYPES = (ProjectType.SINGLE, ProjectType.EP)
 
 
-def _order_by(model, sort: str):
-    """Newest-first for an artist's own catalog, popularity for 'more like this'."""
+def _order_by(model, sort: str, link=None, link_col=None):
+    """Newest-first for an artist's own catalog, popularity for 'more like this'.
+
+    Songs and projects rank off their link row's mirrored columns: with the (artist_id, column
+    DESC, id DESC) indexes that's a range scan straight to the page, where ordering by the entity's
+    own column had to fetch every one of the artist's rows to sort them (58s for an artist with
+    50k songs). Videos join through association tables and are few per artist, so they rank on
+    their own columns - id as the tiebreak rather than star_average, which would force a sort of
+    every candidate.
+    """
+    if link is not None:
+        column = link.popularity_score if sort == "popular" else link.release_date
+        return (column.desc(), link_col.desc())
     if sort == "popular":
-        return (model.popularity_score.desc(), model.star_average.desc(), model.id.desc())
+        return (model.popularity_score.desc(), model.id.desc())
     return (model.release_date.desc(), model.id.desc())
 
 
@@ -77,12 +89,10 @@ async def list_artist_projects(
         base = base.where(Project.project_type.in_(_SINGLE_EP_TYPES))
     if exclude is not None:
         base = base.where(Project.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_order_by(Project, sort)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=await project_summaries(db, rows), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_order_by(Project, sort, ProjectArtist, ProjectArtist.project_id),
+        build=lambda page: project_summaries(db, page),
     )
 
 
@@ -96,12 +106,10 @@ async def list_artist_songs(
     )
     if exclude is not None:
         base = base.where(Song.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_order_by(Song, sort)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=await song_summaries(db, rows), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_order_by(Song, sort, SongArtist, SongArtist.song_id),
+        build=lambda page: song_summaries(db, page),
     )
 
 
@@ -118,11 +126,11 @@ async def list_artist_music_videos(
     )
     if exclude is not None:
         base = base.where(MusicVideo.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_order_by(MusicVideo, sort)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=music_video_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_order_by(MusicVideo, sort),
+        build=lambda page: music_video_summaries(page),
+    )
 
 
 async def list_artist_performances(
@@ -139,11 +147,11 @@ async def list_artist_performances(
     )
     if exclude is not None:
         base = base.where(PerformanceVideo.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_order_by(PerformanceVideo, sort)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=performance_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_order_by(PerformanceVideo, sort),
+        build=lambda page: performance_summaries(page),
+    )
 
 
 async def list_similar_artists(
@@ -158,13 +166,12 @@ async def list_similar_artists(
         .join(ArtistSimilarity, ArtistSimilarity.other_artist_id == Artist.id)
         .where(ArtistSimilarity.artist_id == artist_id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
     deg_a = await db.scalar(select(Artist.distinct_reviewers).where(Artist.id == artist_id)) or 0
     jaccard = ArtistSimilarity.score / func.nullif(
         deg_a + Artist.distinct_reviewers - ArtistSimilarity.score, 0
     )
-    rows = (await db.execute(
-        base.order_by(jaccard.desc().nullslast(), ArtistSimilarity.score.desc(), Artist.id.desc())
-        .limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=artist_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(jaccard.desc().nullslast(), ArtistSimilarity.score.desc(), Artist.id.desc()),
+        build=artist_summaries,
+    )

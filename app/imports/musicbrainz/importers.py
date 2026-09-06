@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.genre import ArtistGenresOrdered, MusicGenre, ProjectGenresOrdered, SongGenresOrdered
+from app.services.popularity import sync_link_rows
 from app.models.media import Cover, CoverStatus
 from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist
@@ -119,6 +120,9 @@ async def upsert_entity_genres(
     for pos, (name, _) in enumerate(qualified, start=1):
         genre_id = await upsert_genre(session, name, genre_cache)
         session.add(JunctionModel(**{fk_field: entity_id, "genre_id": genre_id, "position": pos}))
+    # Fresh link rows start at 0; a re-imported entity may already carry a score.
+    await session.flush()
+    await sync_link_rows(session, f"{entity_type}s", entity_id)
 
 
 # Artist upsert
@@ -222,6 +226,8 @@ async def upsert_song(
         await session.execute(
             sa_update(Song).where(Song.id == existing_id).values(**update_values)
         )
+        if "release_date" in update_values:
+            await sync_link_rows(session, "songs", existing_id)
         return existing_id
 
     # ISRC not in DB (or recording has no ISRC) - upsert by MBID.
@@ -308,7 +314,10 @@ async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
         .returning(Project.id)
     )
     result = await session.execute(stmt)
-    return result.scalar_one()
+    project_id = result.scalar_one()
+    # The artist link rows mirror release_date for the "newest first" lists.
+    await sync_link_rows(session, "projects", project_id)
+    return project_id
 
 
 # Cover upsert
@@ -364,6 +373,8 @@ async def upsert_project_artists(
     )
     for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
         session.add(ProjectArtist(project_id=project_id, artist_id=artist_id, position=pos))
+    await session.flush()
+    await sync_link_rows(session, "projects", project_id)
 
 
 async def upsert_song_artists(
@@ -376,6 +387,8 @@ async def upsert_song_artists(
     )
     for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
         session.add(SongArtist(song_id=song_id, artist_id=artist_id, position=pos))
+    await session.flush()
+    await sync_link_rows(session, "songs", song_id)
 
 
 async def upsert_project_songs(

@@ -23,7 +23,7 @@ from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, Song, SongArtist
 from app.models.social import ObjectCategoryRating, SubReview, SubReviewTopic
 from app.models.user import User
-from app.services.popularity import object_popularity, object_popularity_sql
+from app.services.popularity import object_popularity, object_popularity_sql, sync_link_rows
 
 T = SubReviewTopic
 
@@ -212,6 +212,11 @@ async def _apply_overall(db: AsyncSession, content_type: str, object_id: int, us
     user_values = _histogram_values(User, "reviews_count", suffix, delta)
     user_values.update(_histogram_values(User, f"{prefix}_reviews_count", suffix, delta))
     await db.execute(update(User).where(User.id == user.id).values(**user_values))
+
+    # The object's link rows mirror its popularity so genre/artist lists can rank without
+    # touching the entity; move them in the same transaction.
+    if model is not None:
+        await sync_link_rows(db, content_type, object_id)
 
 
 async def _apply_categories(db: AsyncSession, content_type: str, object_id: int, pairs, delta: int) -> None:

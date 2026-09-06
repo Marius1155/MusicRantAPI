@@ -2,7 +2,7 @@
 performances, sibling events, popular events/series)."""
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
@@ -23,6 +23,7 @@ from app.schemas.common import (
     SongSummary,
 )
 from app.schemas.detail import EventCore, EventDetailResponse, EventSeriesDetailResponse
+from app.services.catalog.paging import paged
 from app.services.catalog.builders import (
     artist_summaries,
     event_summaries,
@@ -31,12 +32,8 @@ from app.services.catalog.builders import (
     song_summaries,
 )
 
-_POP_EVENT = (Event.popularity_score.desc(), Event.star_average.desc(), Event.id.desc())
-_POP_PERF = (
-    PerformanceVideo.popularity_score.desc(),
-    PerformanceVideo.star_average.desc(),
-    PerformanceVideo.id.desc(),
-)
+_POP_EVENT = (Event.popularity_score.desc(), Event.id.desc())
+_POP_PERF = (PerformanceVideo.popularity_score.desc(), PerformanceVideo.id.desc())
 
 
 async def get_event_detail(db: AsyncSession, event_id: int) -> EventDetailResponse | None:
@@ -70,13 +67,10 @@ async def list_event_songs(
         .where(PerformanceVideo.event_id == event_id)
         .group_by(Song.id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.order_by(None).subquery()))
-    rows = (await db.execute(
-        base.order_by(Song.popularity_score.desc(), Song.star_average.desc(), Song.id.desc())
-        .limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=await song_summaries(db, rows), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(Song.popularity_score.desc(), Song.id.desc()),
+        build=lambda page: song_summaries(db, page),
     )
 
 
@@ -91,23 +85,22 @@ async def list_event_artists(
         .where(PerformanceVideo.event_id == event_id)
         .group_by(Artist.id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.order_by(None).subquery()))
-    rows = (await db.execute(
-        base.order_by(Artist.popularity_score.desc(), Artist.star_average.desc(), Artist.id.desc())
-        .limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=artist_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(Artist.popularity_score.desc(), Artist.id.desc()),
+        build=artist_summaries,
+    )
 
 
 async def list_event_performances(
     db: AsyncSession, event_id: int, *, limit: int, offset: int
 ) -> Paginated[PerformanceSummary]:
     base = select(PerformanceVideo).where(PerformanceVideo.event_id == event_id)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POP_PERF).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=performance_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(_POP_PERF),
+        build=lambda page: performance_summaries(page),
+    )
 
 
 async def list_series_events(
@@ -117,11 +110,11 @@ async def list_series_events(
     base = select(Event).where(Event.series_id == series_id)
     if exclude is not None:
         base = base.where(Event.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POP_EVENT).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=event_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(_POP_EVENT),
+        build=lambda page: event_summaries(page),
+    )
 
 
 async def list_series_performances(
@@ -133,11 +126,11 @@ async def list_series_performances(
         .join(Event, Event.id == PerformanceVideo.event_id)
         .where(Event.series_id == series_id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POP_PERF).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=performance_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(_POP_PERF),
+        build=lambda page: performance_summaries(page),
+    )
 
 
 async def list_popular_events(
@@ -146,11 +139,11 @@ async def list_popular_events(
     base = select(Event)
     if exclude is not None:
         base = base.where(Event.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POP_EVENT).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=event_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(_POP_EVENT),
+        build=lambda page: event_summaries(page),
+    )
 
 
 async def list_popular_event_series(
@@ -159,11 +152,8 @@ async def list_popular_event_series(
     base = select(EventSeries)
     if exclude is not None:
         base = base.where(EventSeries.id != exclude)
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(
-            EventSeries.popularity_score.desc(), EventSeries.star_average.desc(), EventSeries.id.desc()
-        )
-        .limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=event_series_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(EventSeries.popularity_score.desc(), EventSeries.id.desc()),
+        build=event_series_summaries,
+    )

@@ -12,6 +12,9 @@ user_follows = Table(
     Base.metadata,
     Column("follower_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
     Column("followed_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    # The pk answers "who does X follow"; this answers "who follows X" (followers list, and the
+    # follows-you flag on every profile).
+    Index("ix_user_follows_followed", "followed_id", "follower_id"),
 )
 
 

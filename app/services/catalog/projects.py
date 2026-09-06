@@ -27,6 +27,7 @@ from app.schemas.common import (
 from app.schemas.detail import ProjectCore, ProjectDetailResponse, ProjectSongItem
 from app.services import enrichment
 from app.services.ratings import object_category_ratings
+from app.services.catalog.paging import paged
 from app.services.catalog.builders import (
     music_video_summaries,
     performance_summaries,
@@ -106,13 +107,11 @@ async def list_project_music_videos(
         .where(ProjectSong.project_id == project_id)
         .group_by(MusicVideo.id)
     )
-    total = await db.scalar(
-        select(func.count()).select_from(base.order_by(None).subquery())
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(func.min(_TRACK_ORDER),),
+        build=music_video_summaries,
     )
-    rows = (await db.execute(
-        base.order_by(func.min(_TRACK_ORDER)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=music_video_summaries(rows), total=total or 0, limit=limit, offset=offset)
 
 
 async def list_project_performances(
@@ -126,10 +125,8 @@ async def list_project_performances(
         .where(ProjectSong.project_id == project_id)
         .group_by(PerformanceVideo.id)
     )
-    total = await db.scalar(
-        select(func.count()).select_from(base.order_by(None).subquery())
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(func.min(_TRACK_ORDER),),
+        build=performance_summaries,
     )
-    rows = (await db.execute(
-        base.order_by(func.min(_TRACK_ORDER)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=performance_summaries(rows), total=total or 0, limit=limit, offset=offset)

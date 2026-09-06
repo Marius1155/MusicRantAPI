@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, desc, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -93,12 +93,19 @@ class SongArtist(Base):
     __table_args__ = (
         UniqueConstraint("song_id", "artist_id"),
         UniqueConstraint("song_id", "position"),
+        # An artist's most popular songs, straight off the index (see genre.py for the shape).
+        Index("ix_song_artists_artist_popularity", "artist_id", desc("popularity_score"), desc("song_id")),
+        # ...and their newest, the artist page's default order.
+        Index("ix_song_artists_artist_release", "artist_id", desc("release_date"), desc("song_id")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     song_id: Mapped[int] = mapped_column(ForeignKey("songs.id", ondelete="CASCADE"), index=True)
     artist_id: Mapped[int] = mapped_column(ForeignKey("artists.id", ondelete="CASCADE"), index=True)
     position: Mapped[int] = mapped_column(Integer)
+    # Mirrors of the song's ranking fields, kept in sync by services.popularity.sync_link_rows.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    release_date: Mapped[str] = mapped_column(String(10), default="", server_default="")
 
 
 class Project(SearchableMixin, Base):
@@ -170,12 +177,19 @@ class ProjectArtist(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "artist_id"),
         UniqueConstraint("project_id", "position"),
+        # An artist's most popular projects, straight off the index (see genre.py for the shape).
+        Index("ix_project_artists_artist_popularity", "artist_id", desc("popularity_score"), desc("project_id")),
+        # ...and their newest, the artist page's default order.
+        Index("ix_project_artists_artist_release", "artist_id", desc("release_date"), desc("project_id")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     artist_id: Mapped[int] = mapped_column(ForeignKey("artists.id", ondelete="CASCADE"), index=True)
     position: Mapped[int] = mapped_column(Integer)
+    # Mirrors of the project's ranking fields, kept in sync by services.popularity.sync_link_rows.
+    popularity_score: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    release_date: Mapped[str] = mapped_column(String(10), default="", server_default="")
 
 
 class ProjectSong(Base):

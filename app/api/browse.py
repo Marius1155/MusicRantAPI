@@ -137,8 +137,10 @@ async def _popular(db: AsyncSession, limit: int) -> list[BrowseEntry]:
     for ct in _POPULAR_TYPES:
         model = FEATURABLE[ct]
         per_type[ct] = (await db.execute(
+            # id, not star_average, as the tiebreak: a second sort key the popularity index
+            # can't serve turns this into a sort of every candidate row.
             select(model).where(model.popularity_score > 0)
-            .order_by(model.popularity_score.desc(), model.star_average.desc(), model.id.desc())
+            .order_by(model.popularity_score.desc(), model.id.desc())
             .limit(limit)
         )).scalars().all()
     items = [(ct, row, None) for ct, row in interleave_round_robin(per_type, _POPULAR_TYPES, limit)]

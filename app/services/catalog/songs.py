@@ -1,7 +1,7 @@
 """Song detail: the track's own rating, who made it, and where it turns up."""
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
@@ -17,6 +17,7 @@ from app.schemas.common import (
     PerformanceSummary,
 )
 from app.schemas.detail import SongDetailResponse
+from app.services.catalog.paging import paged
 from app.services import enrichment
 from app.services.catalog.builders import (
     music_video_summaries,
@@ -78,12 +79,10 @@ async def list_song_music_videos(
         .join(music_video_songs, music_video_songs.c.music_video_id == MusicVideo.id)
         .where(music_video_songs.c.song_id == song_id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(MusicVideo.popularity_score.desc()).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=music_video_summaries(list(rows)), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(MusicVideo.popularity_score.desc(), MusicVideo.id.desc()),
+        build=lambda page: music_video_summaries(list(page)),
     )
 
 
@@ -95,10 +94,8 @@ async def list_song_performances(
         .join(performance_video_songs, performance_video_songs.c.performance_video_id == PerformanceVideo.id)
         .where(performance_video_songs.c.song_id == song_id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.subquery()))
-    rows = (await db.execute(
-        base.order_by(PerformanceVideo.popularity_score.desc()).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=performance_summaries(list(rows)), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(PerformanceVideo.popularity_score.desc(), PerformanceVideo.id.desc()),
+        build=lambda page: performance_summaries(list(page)),
     )

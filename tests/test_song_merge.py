@@ -91,7 +91,10 @@ def test_no_reviews_supersedes_nothing():
 def _recount(stars_rows):
     db = _Capture(selects=[stars_rows])
     asyncio.run(song_merge._recount_song(db, 1))
-    return db.stmts[-1].compile().params
+    # The recount also refreshes the song's link rows (services.popularity.propagate_popularity),
+    # so pick the songs UPDATE rather than assuming it is the last statement.
+    song_update = next(s for s in reversed(db.stmts) if s.table.name == "songs")
+    return song_update.compile().params
 
 
 def test_recount_rebuilds_the_histogram_from_surviving_reviews():

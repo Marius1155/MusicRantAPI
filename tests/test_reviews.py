@@ -12,7 +12,7 @@ from app.models.social import SubReviewTopic
 from app.schemas.review import (
     CreatePostRequest, CreateReviewRequest, GifRef, MediaUploadRequest, SubReviewItem,
 )
-from app.services import ratings
+from app.services import popularity, ratings
 
 T = SubReviewTopic
 
@@ -281,3 +281,31 @@ def test_webhook_signature_roundtrip(monkeypatch):
 def test_public_id_for_post(monkeypatch):
     monkeypatch.setattr(cu.settings, "POST_UPLOAD_FOLDER", "post_media")
     assert cu.public_id_for_post(7, "tok") == "post_media/u7_tok"
+
+
+# Link rows carry a mirror of the entity's popularity so genre/artist lists can rank without
+# reading the entity; a rating has to move them in the same transaction.
+
+def test_rating_propagates_popularity_to_link_rows():
+    db = _Capture()
+    user = SimpleNamespace(id=7)
+    asyncio.run(ratings._apply_overall(db, "songs", 1, user, 4.0, +1))
+    updated = {s.table.name for s in db.stmts}
+    assert {"song_artists", "song_genres_ordered"} <= updated
+    link = next(s for s in db.stmts if s.table.name == "song_genres_ordered")
+    sql = _sql(link)
+    assert "popularity_score=(SELECT songs.popularity_score" in sql
+    assert "song_genres_ordered.song_id = " in sql
+
+
+def test_propagation_targets_only_the_rated_object():
+    db = _Capture()
+    asyncio.run(popularity.sync_link_rows(db, "projects", 42))
+    tables = [s.table.name for s in db.stmts]
+    assert tables == ["project_artists", "project_genres_ordered"]
+
+
+def test_unlinked_types_propagate_nothing():
+    db = _Capture()
+    asyncio.run(popularity.sync_link_rows(db, "covers", 1))
+    assert db.stmts == []

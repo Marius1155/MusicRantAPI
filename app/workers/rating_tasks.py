@@ -11,7 +11,7 @@ from app.core.tasks import run_bg
 from app.models.artist import Artist
 from app.models.event import Event, EventSeries
 from app.models.social import Review, ReviewArtist
-from app.services.popularity import object_popularity
+from app.services.popularity import object_popularity, sync_link_rows
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,9 @@ async def _recompute_artist_ratings(artist_ids) -> None:
             artist.star_average = round(float(avg), 4) if avg is not None else 0.0
             artist.distinct_reviewers = int(reviewers or 0)
             artist.popularity_score = object_popularity(int(reviews or 0), last_reviewed)
+            # The artist's genre rows rank by this, so they move with it.
+            await session.flush()
+            await sync_link_rows(session, "artists", artist.id)
         await session.commit()
 
 

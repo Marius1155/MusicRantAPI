@@ -95,3 +95,51 @@ def object_popularity(reviews_count: int, last_reviewed_at: datetime | None) -> 
     if reviews_count <= 0 or last_reviewed_at is None:
         return 0.0
     return hot_score(reviews_count, last_reviewed_at)
+
+
+# Denormalized ranking fields on link rows
+
+# Lists like "top of genre X" or "an artist's newest albums" filter through a link table and rank
+# by a column of the entity. Without that column on the link row it means reading every linked
+# entity off disk to sort it (20s for one page of pop, 58s for one artist's songs by date). Each
+# link row mirrors the fields its lists rank by, indexed as (parent, field DESC), so those lists
+# are a range scan.
+
+
+def _link_specs():
+    """(link model, its fk to the entity, entity model, mirrored fields) per content type.
+    Imported lazily to keep this module free of model imports at import time."""
+    from app.models.artist import Artist
+    from app.models.genre import ArtistGenresOrdered, ProjectGenresOrdered, SongGenresOrdered
+    from app.models.music import Project, ProjectArtist, Song, SongArtist
+
+    pop = ("popularity_score",)
+    pop_and_date = ("popularity_score", "release_date")
+    return {
+        "songs": (
+            (SongArtist, SongArtist.song_id, Song, pop_and_date),
+            (SongGenresOrdered, SongGenresOrdered.song_id, Song, pop),
+        ),
+        "projects": (
+            (ProjectArtist, ProjectArtist.project_id, Project, pop_and_date),
+            (ProjectGenresOrdered, ProjectGenresOrdered.project_id, Project, pop),
+        ),
+        "artists": ((ArtistGenresOrdered, ArtistGenresOrdered.artist_id, Artist, pop),),
+    }
+
+
+async def sync_link_rows(db, content_type: str, object_id: int) -> None:
+    """Copy an entity's ranking fields onto its link rows.
+
+    Call inside the transaction that changed them, after the entity UPDATE: it reads the row back,
+    so it works whether a value was assigned or computed in SQL. A handful of rows per entity (its
+    artists and its genres), so it costs nothing next to the write that triggered it.
+    """
+    from sqlalchemy import select, update
+
+    for link_model, fk, entity, fields in _link_specs().get(content_type, ()):
+        values = {
+            f: select(getattr(entity, f)).where(entity.id == object_id).scalar_subquery()
+            for f in fields
+        }
+        await db.execute(update(link_model).where(fk == object_id).values(**values))

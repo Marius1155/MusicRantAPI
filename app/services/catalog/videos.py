@@ -29,6 +29,7 @@ from app.schemas.detail import (
     PerformanceDetailResponse,
 )
 from app.services import enrichment
+from app.services.catalog.paging import paged
 from app.services.catalog.builders import (
     music_video_summaries,
     performance_summaries,
@@ -36,7 +37,7 @@ from app.services.catalog.builders import (
     song_summaries,
 )
 
-_POPULAR = lambda m: (m.popularity_score.desc(), m.star_average.desc(), m.id.desc())  # noqa: E731
+_POPULAR = lambda m: (m.popularity_score.desc(), m.id.desc())  # noqa: E731
 
 
 async def _songs_of(db: AsyncSession, junction, junction_id_col, owner_id: int) -> list[Song]:
@@ -91,12 +92,10 @@ async def _projects_for_songs(
         .where(junction_id_col == owner_id)
         .group_by(Project.id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.order_by(None).subquery()))
-    rows = (await db.execute(
-        base.order_by(func.min(junction.c.song_id)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(
-        items=await project_summaries(db, rows), total=total or 0, limit=limit, offset=offset
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=(func.min(junction.c.song_id),),
+        build=lambda page: project_summaries(db, page),
     )
 
 
@@ -130,11 +129,11 @@ async def list_mv_related_music_videos(
         .where(SongArtist.artist_id.in_(artist_ids), MusicVideo.id != mv_id)
         .group_by(MusicVideo.id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.order_by(None).subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POPULAR(MusicVideo)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=music_video_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_POPULAR(MusicVideo),
+        build=lambda page: music_video_summaries(page),
+    )
 
 
 async def list_perf_related_performances(
@@ -158,8 +157,8 @@ async def list_perf_related_performances(
         )
         .group_by(PerformanceVideo.id)
     )
-    total = await db.scalar(select(func.count()).select_from(base.order_by(None).subquery()))
-    rows = (await db.execute(
-        base.order_by(*_POPULAR(PerformanceVideo)).limit(limit).offset(offset)
-    )).scalars().all()
-    return Paginated(items=performance_summaries(rows), total=total or 0, limit=limit, offset=offset)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_POPULAR(PerformanceVideo),
+        build=lambda page: performance_summaries(page),
+    )

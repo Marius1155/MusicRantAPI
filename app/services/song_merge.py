@@ -24,7 +24,7 @@ from app.models.social import (
     MergeSource, MergeStatus, ObjectCategoryRating, Review, SongMergeRequest, SubReview,
 )
 from app.services.ratings import _SUFFIXES, _SUFFIX_VALUE, bucket_suffix
-from app.services.popularity import object_popularity
+from app.services.popularity import object_popularity, sync_link_rows
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +168,7 @@ async def _recount_song(db: AsyncSession, song_id: int) -> None:
     values["last_reviewed_at"] = last_reviewed
     values["popularity_score"] = object_popularity(total, last_reviewed)
     await db.execute(update(Song).where(Song.id == song_id).values(**values))
+    await sync_link_rows(db, "songs", song_id)
 
 
 async def _recount_categories(db: AsyncSession, song_id: int) -> None:
