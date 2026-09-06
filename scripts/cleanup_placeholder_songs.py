@@ -74,20 +74,23 @@ async def main(execute: bool) -> None:
         log.info("report only - pass --execute to delete" if total else "nothing to do")
         return
 
+    # Collect the ids in ONE pass. There is no index on lower(btrim(title)), so re-running
+    # the predicate per batch would seq-scan 27M rows a dozen times over.
+    async with async_session_factory() as db:
+        # A reviewed placeholder is left alone: whatever it is, someone attached content to
+        # it, and deleting it would orphan their review.
+        all_ids = (await db.execute(text("""
+            select s.id from songs s
+            where lower(btrim(s.title)) = any(:titles)
+              and not exists (select 1 from reviews r
+                              where r.content_type = 'songs' and r.object_id = s.id)
+        """), {"titles": TARGETS})).scalars().all()
+    log.info("collected %d deletable id(s)", len(all_ids))
+
     deleted = 0
-    while True:
+    for start in range(0, len(all_ids), BATCH):
+        ids = all_ids[start:start + BATCH]
         async with async_session_factory() as db:
-            # A reviewed placeholder is left alone: whatever it is, someone attached content
-            # to it, and deleting it would orphan their review.
-            ids = (await db.execute(text("""
-                select s.id from songs s
-                where lower(btrim(s.title)) = any(:titles)
-                  and not exists (select 1 from reviews r
-                                  where r.content_type = 'songs' and r.object_id = s.id)
-                limit :lim
-            """), {"titles": TARGETS, "lim": BATCH})).scalars().all()
-            if not ids:
-                break
             # project_songs and song_artists go with the row via ON DELETE CASCADE.
             await db.execute(text("delete from songs where id = any(:ids)"), {"ids": ids})
             await db.commit()
@@ -97,7 +100,7 @@ async def main(execute: bool) -> None:
             if meili.enabled():
                 await indexing.best_effort(indexing.sync_catalog(db, "songs", ids))
         deleted += len(ids)
-        log.info("deleted %d/%d", deleted, total)
+        log.info("deleted %d/%d", deleted, len(all_ids))
 
     log.info("DONE: removed %d placeholder song(s)", deleted)
 
