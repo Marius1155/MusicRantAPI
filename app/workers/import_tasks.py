@@ -8,6 +8,7 @@ from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.derive import derive_artists, derive_release_groups
 from app.imports.musicbrainz.importers import ensure_import_state
+from app.imports.musicbrainz.incremental import get_artist_names, refresh_artist_search_text
 from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 from app.search import indexing, meili
 from app.workers.celery_app import celery_app, run_async
@@ -109,10 +110,143 @@ async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
 # Incremental sync. Pre-launch this runs as an on-demand script after a dump reload
 # (scripts/sync_from_dump.py); this task is the future automated/ECS hook for the same flow.
 
+# How much a single drain tick takes on. Deliberately small: RDS is a db.t4g.micro, and the
+# Meilisearch backfill measured that pushing more concurrency at it made things dramatically
+# slower, not faster. A tick must also finish well inside the Beat interval so ticks never
+# pile up on each other.
+DRAIN_RG_BATCH = 200
+DRAIN_ARTIST_BATCH = 500
+
+
+@celery_app.task(name="app.workers.import_tasks.drain_sync_ledger")
+def drain_sync_ledger() -> None:
+    """Apply one bounded slice of the open dump-sync run, then exit.
+
+    Scheduled rather than long-running on purpose. A multi-hour task would be killed by any
+    deploy and would have to start over; a short tick that claims durable work is resumable
+    by construction - whatever it does not finish is simply still PENDING next time.
+    """
+    run_async(_drain_sync_ledger())
+
+
+async def _drain_sync_ledger() -> None:
+    from app.models.tasks import SyncItemKind
+    from app.services import dump_sync
+
+    async with async_session_factory() as db:
+        # One drain at a time. Without this, two ticks (or a tick and a manual drain) would
+        # derive overlapping batches and deadlock each other on the shared artist rows.
+        if not await dump_sync._try_lock(db):
+            logger.debug("drain_sync_ledger: another sync operation holds the lock")
+            return
+
+        run_id = await dump_sync.open_run_id(db)
+        if run_id is None:
+            return
+
+        reclaimed = await dump_sync.reclaim_stale(db, run_id)
+        if reclaimed:
+            logger.info("run %s: reclaimed %d stale claim(s)", run_id, reclaimed)
+            await db.commit()
+
+        rgs = await dump_sync.claim(db, run_id, SyncItemKind.RELEASE_GROUP, DRAIN_RG_BATCH)
+        artists = await dump_sync.claim(db, run_id, SyncItemKind.ARTIST, DRAIN_ARTIST_BATCH)
+        await db.commit()   # publish the claims before the slow work starts
+
+        if rgs:
+            await _apply_items(db, rgs, _derive_rgs)
+        if artists:
+            await _apply_items(db, artists, _derive_artists_only)
+        await db.commit()
+
+        if not rgs and not artists:
+            if await dump_sync.finalize_if_drained(db, run_id):
+                await _reconcile_index(run_id)
+
+
+async def _derive_rgs(mbids: list[str]) -> None:
+    await _index_derived(await derive_release_groups(mbids))
+
+
+async def _derive_artists_only(mbids: list[str]) -> None:
+    """Re-derive artists, then propagate any rename into their catalog's search_text.
+
+    An artist's name is embedded in every one of their albums' and songs' search_text, so a
+    rename that is not propagated leaves the whole back catalogue searchable only under the
+    old name. The old script did this once per run; doing it per batch keeps the behaviour
+    while making each batch independently resumable.
+    """
+    before = await get_artist_names(mbids)
+    artist_ids = await derive_artists(mbids)
+    after = await get_artist_names(mbids)
+
+    renamed = [g for g in mbids if g in before and before[g] != after.get(g)]
+    if renamed:
+        projects, songs = await refresh_artist_search_text(renamed)
+        logger.info("%d artist rename(s): refreshed %d project(s), %d song(s)",
+                    len(renamed), projects, songs)
+
+    if artist_ids and meili.enabled():
+        async with async_session_factory() as db:
+            await indexing.best_effort(indexing.sync_catalog(db, "artists", artist_ids))
+
+
+async def _apply_items(db, items: list[tuple[int, str]], fn) -> None:
+    """Derive one claimed batch and settle it.
+
+    Settled per item, not per batch: a batch that dies part-way must not mark everything in
+    it failed, and must not mark anything done that was not.
+    """
+    from app.services import dump_sync
+
+    ids = [i for i, _ in items]
+    mbids = [m for _, m in items]
+    try:
+        await fn(mbids)
+        await dump_sync.settle(db, ids, ok=True)
+    except Exception as exc:
+        # FAILED is not a dead end: the next plan folds these back in. The point is that the
+        # failure is now written down instead of being logged and forgotten while the
+        # high-water-mark moved past it.
+        logger.exception("drain: %d item(s) failed", len(ids))
+        await dump_sync.settle(db, ids, ok=False, error=f"{type(exc).__name__}: {exc}")
+
+
+async def _reconcile_index(run_id: int) -> None:
+    """Re-sync everything this run touched into the search index.
+
+    Index writes during derivation are best-effort, so a Meilisearch outage mid-run drops
+    them silently. The ledger already lists exactly what changed, so repairing the drift is
+    just replaying that list - without it the index diverges from Postgres permanently.
+    """
+    if not meili.enabled():
+        return
+    from sqlalchemy import select as sa_select
+
+    from app.models.music import Project
+    from app.models.tasks import SyncItem, SyncItemKind, SyncItemStatus
+
+    async with async_session_factory() as db:
+        mbids = (await db.execute(
+            sa_select(SyncItem.mbid).where(
+                SyncItem.run_id == run_id,
+                SyncItem.kind == SyncItemKind.RELEASE_GROUP,
+                SyncItem.status == SyncItemStatus.DONE,
+            )
+        )).scalars().all()
+        for i in range(0, len(mbids), 1000):
+            ids = (await db.execute(
+                sa_select(Project.id).where(Project.release_group_mbid.in_(mbids[i:i + 1000]))
+            )).scalars().all()
+            await indexing.best_effort(indexing.sync_catalog(db, "projects", ids))
+    logger.info("run %s: reconciled the search index for %d release group(s)", run_id, len(mbids))
+
+
 @celery_app.task(name="app.workers.import_tasks.process_mb_replication")
 def process_mb_replication() -> None:
-    """Automated incremental-sync hook. No-op for now; biweekly sync runs via sync_from_dump.py."""
-    logger.info("process_mb_replication: no-op; run scripts/sync_from_dump.py after a dump reload")
+    """Legacy hook kept so any queued message still resolves. The dump sync is now the
+    ledger: plan with scripts/sync_from_dump.py --plan, then drain_sync_ledger applies it."""
+    logger.info("process_mb_replication: superseded by drain_sync_ledger")
 
 
 def enqueue_incremental_derivation(

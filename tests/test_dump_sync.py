@@ -1,0 +1,161 @@
+"""Dump-sync ledger: the rules that decide whether a change can be lost.
+
+The bug this exists to prevent was silent. A chunk that failed three times was logged and
+skipped while the high-water-mark advanced past it, so those changes were never revisited and
+nothing recorded that they had existed. These pin the two halves of the fix - the watermark
+only moves when nothing is outstanding, and a failure survives as work rather than as a gap -
+plus the guards that stop a run against a half-loaded mirror.
+"""
+import asyncio
+
+import pytest
+
+from app.services import dump_sync
+from app.services.dump_sync import SyncNotReady
+
+
+def _ready(**kw):
+    """Arguments describing a healthy mirror, individually overridable."""
+    from datetime import datetime, timezone
+    base = dict(
+        fingerprint={"release_group": 4_326_646, "recording": 39_009_940, "artist": 2_887_238},
+        previous={"release_group": 4_300_000, "recording": 38_900_000, "artist": 2_880_000},
+        mirror_high_water=datetime(2026, 9, 1, tzinfo=timezone.utc),
+        since=datetime(2026, 5, 30, tzinfo=timezone.utc),
+    )
+    return {**base, **kw}
+
+
+def _check(**kw):
+    a = _ready(**kw)
+    return asyncio.run(dump_sync._check_mirror_ready(
+        a["fingerprint"], a["previous"], a["mirror_high_water"], a["since"]))
+
+
+# --- mirror readiness guard ------------------------------------------------
+
+def test_a_freshly_reloaded_mirror_passes():
+    _check()   # must not raise
+
+
+def test_a_mirror_that_was_never_reloaded_is_refused():
+    """max(last_updated) not newer than the watermark means the dump was not loaded, so a
+    plan would find nothing changed and then advance the watermark over a no-op."""
+    from datetime import datetime, timezone
+    with pytest.raises(SyncNotReady, match="not newer"):
+        _check(mirror_high_water=datetime(2026, 5, 30, tzinfo=timezone.utc))
+
+
+def test_an_empty_table_is_refused():
+    # Stage A truncates before it loads. Deriving mid-load would read absent rows as deletions.
+    with pytest.raises(SyncNotReady, match="empty"):
+        _check(fingerprint={"release_group": 0, "recording": 39_009_940, "artist": 2_887_238})
+
+
+def test_a_half_loaded_mirror_is_refused():
+    """Non-zero but far smaller than last time - a load that was interrupted part-way."""
+    with pytest.raises(SyncNotReady, match="shrank"):
+        _check(fingerprint={"release_group": 100_000, "recording": 39_009_940,
+                            "artist": 2_887_238})
+
+
+def test_normal_growth_is_not_mistaken_for_a_partial_load():
+    _check(fingerprint={"release_group": 4_400_000, "recording": 39_500_000,
+                        "artist": 2_900_000})
+
+
+def test_a_small_dip_is_tolerated():
+    # MusicBrainz merges entities, so counts legitimately fall a little between dumps.
+    _check(fingerprint={"release_group": 4_200_000, "recording": 38_500_000,
+                        "artist": 2_850_000})
+
+
+def test_the_first_ever_run_has_no_previous_fingerprint_to_compare():
+    _check(previous=None)
+
+
+def test_a_mirror_with_no_last_updated_at_all_is_refused():
+    with pytest.raises(SyncNotReady, match="not loaded|no last_updated"):
+        _check(mirror_high_water=None)
+
+
+# --- watermark policy ------------------------------------------------------
+# finalize_if_drained is the single place that decides whether a change can be lost.
+
+class _FakeDB:
+    def __init__(self, counts, run=None):
+        self._counts, self._run, self.committed = counts, run, False
+
+    async def execute(self, *_a, **_kw):
+        from types import SimpleNamespace
+        return SimpleNamespace(all=lambda: self._counts)
+
+    async def get(self, _model, _id):
+        return self._run
+
+    async def commit(self):
+        self.committed = True
+
+
+class _Run:
+    def __init__(self, hw="2026-09-01"):
+        from app.models.tasks import SyncRunStatus
+        self.candidate_high_water, self.status = hw, SyncRunStatus.DRAINING
+        self.finished_at, self.notes = None, ""
+
+
+def _counts(pending=0, in_progress=0, done=0, failed=0):
+    from app.models.tasks import SyncItemStatus as S
+    return [(S.PENDING, pending), (S.IN_PROGRESS, in_progress),
+            (S.DONE, done), (S.FAILED, failed)]
+
+
+def test_the_watermark_does_not_advance_while_work_is_pending():
+    """The whole bug in one assertion: advancing here would put unapplied changes behind the
+    watermark, where change detection can never find them again."""
+    db = _FakeDB(_counts(pending=5, done=100), _Run())
+    assert asyncio.run(dump_sync.finalize_if_drained(db, 1)) is False
+    assert not db.committed
+
+
+def test_the_watermark_does_not_advance_while_an_item_is_in_flight():
+    db = _FakeDB(_counts(in_progress=1, done=100), _Run())
+    assert asyncio.run(dump_sync.finalize_if_drained(db, 1)) is False
+
+
+def test_the_watermark_advances_once_everything_is_settled():
+    run = _Run()
+    db = _FakeDB(_counts(done=100), run)
+    assert asyncio.run(dump_sync.finalize_if_drained(db, 1)) is True
+    from app.models.tasks import SyncRunStatus
+    assert run.status == SyncRunStatus.COMPLETED
+
+
+def test_failures_do_not_block_the_watermark():
+    """Deliberate. Holding it back on any failure means one permanently-broken release group
+    forces every later run to re-detect the entire delta; the failures are carried into the
+    next plan instead, so progress and completeness both hold."""
+    run = _Run()
+    db = _FakeDB(_counts(done=90, failed=10), run)
+    assert asyncio.run(dump_sync.finalize_if_drained(db, 1)) is True
+    assert "10 item(s) failed" in run.notes
+
+
+def test_a_run_with_no_candidate_watermark_still_closes():
+    run = _Run(hw=None)
+    db = _FakeDB(_counts(done=3), run)
+    assert asyncio.run(dump_sync.finalize_if_drained(db, 1)) is True
+
+
+# --- configuration ---------------------------------------------------------
+
+def test_the_advisory_lock_key_is_fixed():
+    """Plan and drain must contend on the same key; changing it would let two runs overlap
+    and deadlock on the shared artist rows."""
+    assert dump_sync.ADVISORY_LOCK_KEY == 0x4D52_53594E43
+
+
+def test_stale_claims_are_reclaimed_well_after_a_drain_tick():
+    # Beat ticks every 5 minutes; the timeout must be comfortably longer or a slow-but-alive
+    # worker would have its items handed to someone else mid-batch.
+    assert dump_sync.STALE_CLAIM_AFTER.total_seconds() >= 15 * 60

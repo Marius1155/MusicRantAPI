@@ -86,6 +86,13 @@ celery_app.conf.update(
                 "task": "app.workers.feed_tasks.refresh_global_hot_posts",
                 "schedule": crontab(minute="*/15"),
             },
+            # Applies one bounded slice of an open dump-sync run. Cheap and a no-op when no
+            # run is open, so it can tick often; the ledger makes each tick resumable.
+            "drain-sync-ledger": {
+                "task": "app.workers.import_tasks.drain_sync_ledger",
+                "schedule": crontab(minute="*/5"),
+                "options": {"queue": "import"},
+            },
             "refresh-artist-similarity": {
                 "task": "app.workers.similarity_tasks.refresh_artist_similarity",
                 "schedule": crontab(hour=4, minute=0),

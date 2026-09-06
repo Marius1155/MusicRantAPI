@@ -6,7 +6,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from sqlalchemy import exc as sa_exc, select
+from sqlalchemy import exc as sa_exc, select, update as sa_update
 
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
@@ -33,7 +33,7 @@ from app.imports.musicbrainz.importers import (
 from app.imports.musicbrainz.links import classify_artist_links, classify_music_links
 from app.imports.musicbrainz.release_selector import ReleaseCandidate, select_best_release
 from app.models.mixins import build_search_text
-from app.models.music import Song
+from app.models.music import Project, Song
 from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 
 logger = logging.getLogger(__name__)
@@ -125,6 +125,54 @@ async def _record_project_write_failure(rg_mbids: list[str], exc: Exception) -> 
                     ))
     except Exception:
         logger.exception("could not record project-write failure for %d release group(s)", len(rg_mbids))
+
+
+
+async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: list[str]) -> None:
+    """Move our rows onto the MBIDs MusicBrainz merged them into, before anything upserts.
+
+    When MB merges two entities the loser's MBID becomes a redirect row. Our catalog still
+    holds the loser, and the loser is gone from the mirror - so change detection can never
+    return it and that row would freeze forever, while the winner matches nothing of ours and
+    gets INSERTed as a duplicate. Kim Petras' "Detour" is the worked example: release group
+    2161c783... was merged into 93eeb27b..., so a sync would have created a second album and
+    stranded any reviews on the dead one.
+
+    Re-pointing first means the ON CONFLICT in upsert_project / upsert_song lands on the row
+    we already have, which keeps its id, its reviews and its history. It also repairs damage
+    that already exists: the dead MBID never appears in a changed set, but the winner does,
+    and deriving the winner drags our stale row forward.
+    """
+    rg_redirects = await mq.fetch_release_group_redirects(mdb, rg_mbids)
+    rec_redirects = await mq.fetch_recording_redirects(mdb, recording_gids)
+    if not rg_redirects and not rec_redirects:
+        return
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            for old, new in rg_redirects.items():
+                res = await session.execute(
+                    sa_update(Project)
+                    .where(Project.release_group_mbid == old)
+                    .values(release_group_mbid=new)
+                )
+                if res.rowcount:
+                    logger.info("re-pointed project %s -> %s (MusicBrainz merge)", old, new)
+            for old, new in rec_redirects.items():
+                # Only if the winner is not already ours, or the update would collide with
+                # the unique index on songs.musicbrainz_id.
+                exists = await session.scalar(
+                    select(Song.id).where(Song.musicbrainz_id == new).limit(1)
+                )
+                if exists is not None:
+                    continue
+                res = await session.execute(
+                    sa_update(Song)
+                    .where(Song.musicbrainz_id == old)
+                    .values(musicbrainz_id=new)
+                )
+                if res.rowcount:
+                    logger.info("re-pointed song %s -> %s (MusicBrainz merge)", old, new)
 
 
 async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
@@ -238,6 +286,15 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     rec_iso_candidates[vt["recording"]].append(iso)
         recording_ids = list(recording_ids)
         rec_release_date = {rid: min(isos) for rid, isos in rec_iso_candidates.items()}
+
+        # Before anything upserts: drag any of our rows that MusicBrainz has since merged
+        # onto the winning MBID, so the upserts below update them instead of inserting
+        # duplicates beside them.
+        await _repoint_merged_entities(
+            mdb,
+            [rg["gid"] for rg in rgs],
+            [recording_detail[r]["gid"] for r in recording_ids if r in recording_detail],
+        )
 
         # canonical ISRC = lexicographically smallest; keep the full set for Apple lookups
         _isrcs_seen: dict[int, list[str]] = defaultdict(list)

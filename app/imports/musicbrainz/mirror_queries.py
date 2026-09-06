@@ -574,3 +574,73 @@ async def fetch_max_last_updated(session: AsyncSession) -> datetime | None:
         """,
     )
     return rows[0]["t"] if rows else None
+
+
+async def fetch_mirror_fingerprint(session: AsyncSession) -> dict[str, int]:
+    """Row counts for the core tables, used to spot a half-loaded mirror.
+
+    Stage A is a truncate-and-reload, so a sync started at the wrong moment would derive
+    from a partial mirror and read missing rows as deletions. The next run compares these
+    counts against the last completed one; a sharp drop means the load never finished.
+
+    Uses the planner's row estimate, not count(*) - exact counts across five tables of tens
+    of millions of rows would take minutes on the mirror instance for a sanity check that
+    only needs the right order of magnitude.
+    """
+    rows = await _rows(
+        session,
+        """
+        SELECT relname AS t, GREATEST(reltuples, 0)::bigint AS n
+        FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+        WHERE relname IN ('release_group','release','recording','track','artist')
+          AND ns.nspname = current_schema()
+        """,
+    )
+    return {r["t"]: int(r["n"]) for r in rows}
+
+
+async def fetch_release_group_redirects(
+    session: AsyncSession, gids: Sequence[str]
+) -> dict[str, str]:
+    """old release-group gid -> the gid it was merged into, for the given *new* gids.
+
+    MusicBrainz keeps a redirect row when it merges two entities. Without following them a
+    merged album duplicates instead of updating: the dead gid is gone from the mirror, so
+    change detection can never return it, while the winner matches none of our rows and gets
+    inserted as a second album - stranding any reviews on the frozen original.
+    """
+    if not gids:
+        return {}
+    rows = await _rows(
+        session,
+        """
+        SELECT r.gid::text AS old_gid, rg.gid::text AS new_gid
+        FROM release_group_gid_redirect r
+        JOIN release_group rg ON rg.id = r.new_id
+        WHERE rg.gid::text IN :gids
+        """,
+        expanding=["gids"],
+        gids=list(gids),
+    )
+    return {r["old_gid"]: r["new_gid"] for r in rows}
+
+
+async def fetch_recording_redirects(
+    session: AsyncSession, gids: Sequence[str]
+) -> dict[str, str]:
+    """old recording gid -> the gid it was merged into. Same problem as release groups,
+    on the far larger recording table (4.93M redirects)."""
+    if not gids:
+        return {}
+    rows = await _rows(
+        session,
+        """
+        SELECT r.gid::text AS old_gid, rec.gid::text AS new_gid
+        FROM recording_gid_redirect r
+        JOIN recording rec ON rec.id = r.new_id
+        WHERE rec.gid::text IN :gids
+        """,
+        expanding=["gids"],
+        gids=list(gids),
+    )
+    return {r["old_gid"]: r["new_gid"] for r in rows}
