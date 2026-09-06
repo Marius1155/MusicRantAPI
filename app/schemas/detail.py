@@ -11,6 +11,7 @@ from app.models.event import EventType
 from app.models.music import ProjectType
 from app.schemas.common import (
     ArtistCredit,
+    ProjectSummary,
     ArtistRef,
     CategoryRatingOut,
     Colors12,
@@ -59,6 +60,39 @@ class ProjectDetailResponse(ProjectCore):
     songs: list[ProjectSongItem] = []
     covers: list[CoverRef] = []
     categories: list[CategoryRatingOut] = []
+
+
+# Song
+
+class SongCore(ReviewDistribution):
+    model_config = {"from_attributes": True}
+    id: int
+    title: str
+    length: int
+    preview: str | None
+    release_date: str
+    is_out: bool
+    popularity_score: float
+
+
+class SongDetailResponse(SongCore):
+    """A song's own page. It has no artwork of its own, so it borrows the cover of the project
+    it's best known from — that's also where its colors come from."""
+    artists: list[ArtistCredit] = []
+    genres: list[GenreRef] = []
+    cover: CoverRef | None = None
+    projects: list["ProjectSummary"] = []
+    categories: list[CategoryRatingOut] = []
+
+
+# Genre
+
+class GenreDetailResponse(BaseModel):
+    model_config = {"from_attributes": True}
+    id: int
+    title: str
+    is_featured: bool = False
+    featured_message: str = ""
 
 
 # Music video

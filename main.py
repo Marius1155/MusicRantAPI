@@ -18,6 +18,8 @@ from app.api.mentions import router as mentions_router
 from app.api.messaging import router as messaging_router
 from app.api.notifications import router as notifications_router
 from app.api.projects import router as projects_router
+from app.api.songs import router as songs_router
+from app.api.genres import router as genres_router
 from app.api.relationships import router as relationships_router
 from app.api.reports import router as reports_router
 from app.api.reviews import router as reviews_router
@@ -61,6 +63,8 @@ app.include_router(song_merges_router)
 app.include_router(videos_router)
 app.include_router(events_router)
 app.include_router(projects_router)
+app.include_router(songs_router)
+app.include_router(genres_router)
 app.include_router(artists_router)
 app.include_router(interactions_router)
 app.include_router(subscriptions_router)
