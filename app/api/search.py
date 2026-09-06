@@ -6,7 +6,9 @@ CDN-cacheable; ranking + indexing live in app.search.fts. Pages use has_more, no
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.reviews import build_review_response
@@ -17,8 +19,11 @@ from app.schemas.common import ArtistSummary, EventSeriesSummary, EventSummary, 
 from app.schemas.review import ReviewResponse
 from app.schemas.search import MusicSearchItem, SearchPage, UserSearchResult
 from app.search import fts
+from app.search.meili import MeiliError
 from app.services import search as search_svc
 from app.services.catalog import builders
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/search", tags=["search"])
 
@@ -27,6 +32,17 @@ _cache = [Depends(cache_public()), Depends(rate_limit(30, 60, "search"))]
 
 def _page(items: list, limit: int, offset: int, has_more: bool) -> SearchPage:
     return SearchPage(items=items, limit=limit, offset=offset, has_more=has_more)
+
+
+def _unavailable(exc: MeiliError) -> HTTPException:
+    """Search is down. Deliberately NOT a fallback to Postgres FTS: that path is the >30s
+    query this replaced, so falling back under load would turn a search outage into a
+    database outage."""
+    logger.warning("search unavailable: %s", exc)
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Search is temporarily unavailable. Please try again shortly.",
+    )
 
 
 def _q(q: str = Query(min_length=1, max_length=200, description="Search query")) -> str:
@@ -50,7 +66,10 @@ async def search_music(
 ):
     """Blended catalog search: songs, projects, artists, music videos, performances, events
     and event series interleaved, most relevant first."""
-    items, has_more = await search_svc.music_search(db, q, limit=limit, offset=offset)
+    try:
+        items, has_more = await search_svc.music_search(db, q, limit=limit, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     return _page(items, limit, offset, has_more)
 
 
@@ -93,7 +112,10 @@ async def search_songs(
     db: AsyncSession = Depends(get_db),
 ):
     """Songs by title + artist names (picking songs for a music video / performance)."""
-    rows = await fts.search_songs(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_songs(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = await builders.song_summaries(db, rows[:limit])
     return _page(items, limit, offset, has_more)
@@ -107,7 +129,10 @@ async def search_artists(
     db: AsyncSession = Depends(get_db),
 ):
     """Artists by name (picking performers for a performance)."""
-    rows = await fts.search_artists(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_artists(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = builders.artist_summaries(rows[:limit])
     return _page(items, limit, offset, has_more)

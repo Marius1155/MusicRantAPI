@@ -22,6 +22,7 @@ from app.models.media import MusicVideo, PerformanceVideo
 from app.models.music import Project, Song
 from app.models.social import Review
 from app.models.user import User
+from app.search import meili
 
 DEFAULT_LIMIT = 20
 
@@ -36,6 +37,40 @@ MUSIC_TARGETS = [
     ("events", Event),
     ("event_series", EventSeries),
 ]
+
+
+# Meilisearch-backed catalog search.
+#
+# Postgres FTS stays below as the path taken when MEILISEARCH_URL is unset, so dev and tests
+# need no service. It is not a runtime fallback: on a Meilisearch error the caller gets a 503
+# rather than silently dropping onto the >30s query this replaces, which under load would
+# turn a search outage into a database outage.
+
+
+async def _catalog_ids(
+    query: str, *, limit: int, offset: int, content_type: str | None = None,
+    distinct: bool = True,
+) -> list[tuple[str, int]]:
+    """(content_type, id) pairs from the index, most relevant first."""
+    hits = await meili.search(
+        meili.CATALOG_INDEX, query, limit=limit, offset=offset,
+        content_type=content_type,
+        distinct="dedup_key" if distinct else None,
+    )
+    return [(h["content_type"], h["entity_id"]) for h in hits]
+
+
+async def _rows_in_relevance_order(session: AsyncSession, model, ids: list[int]) -> list:
+    """Load rows by id and return them in the order the index ranked them.
+
+    Postgres stays the source of truth for what is actually shown; the index only decides
+    which rows and in what order. An id whose row has since disappeared is simply dropped.
+    """
+    if not ids:
+        return []
+    rows = (await session.execute(select(model).where(model.id.in_(ids)))).scalars().all()
+    by_id = {r.id: r for r in rows}
+    return [by_id[i] for i in ids if i in by_id]
 
 
 def _unaccent(value):
@@ -108,8 +143,18 @@ async def search(
 async def search_music(
     session: AsyncSession, query: str, *, limit: int = DEFAULT_LIMIT, offset: int = 0
 ) -> list[tuple[str, int]]:
-    """Blended catalog search: (content_type, id) ranked across all music types. Prefix FTS
-    first (one UNION ALL hitting each table's tsvector index), trigram typo-fallback if thin."""
+    """Blended catalog search: (content_type, id) ranked across all music types."""
+    if meili.enabled():
+        return await _catalog_ids(query, limit=limit, offset=offset)
+    return await _search_music_postgres(session, query, limit=limit, offset=offset)
+
+
+async def _search_music_postgres(
+    session: AsyncSession, query: str, *, limit: int = DEFAULT_LIMIT, offset: int = 0
+) -> list[tuple[str, int]]:
+    """The original in-database implementation. Prefix FTS first (one UNION ALL hitting each
+    table's tsvector index), trigram typo-fallback if thin. Unusable at catalog size - a
+    broad word takes >30s - which is why Meilisearch exists; kept for when it is unset."""
     prefix_tsq = _prefix_tsquery(query or "")
     if prefix_tsq is None:
         return []
@@ -145,10 +190,18 @@ async def search_albums(session: AsyncSession, q: str, **kw) -> list:
 
 
 async def search_songs(session: AsyncSession, q: str, **kw) -> list:
+    if meili.enabled():
+        pairs = await _catalog_ids(q, content_type="songs", **kw)
+        return await _rows_in_relevance_order(session, Song, [i for _, i in pairs])
     return await search(session, Song, q, **kw)
 
 
 async def search_artists(session: AsyncSession, q: str, **kw) -> list:
+    if meili.enabled():
+        # No distinct here: the dedup key is title+artist, which for artists is just the
+        # name, so it would collapse genuinely different artists who happen to share one.
+        pairs = await _catalog_ids(q, content_type="artists", distinct=False, **kw)
+        return await _rows_in_relevance_order(session, Artist, [i for _, i in pairs])
     return await search(session, Artist, q, **kw)
 
 

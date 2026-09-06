@@ -171,3 +171,57 @@ def test_best_effort_does_not_hide_other_errors(monkeypatch):
     except ValueError:
         return
     raise AssertionError("best_effort swallowed a non-Meilisearch error")
+
+
+# --- query path -------------------------------------------------------------
+
+def test_music_search_uses_the_index_when_configured(monkeypatch):
+    """search_music must return (content_type, id) pairs whichever backend answers, because
+    services.search hydrates from Postgres on that contract."""
+    from app.search import fts
+
+    monkeypatch.setattr(settings, "MEILISEARCH_URL", "http://stub:7700")
+
+    async def fake_search(index, query, **kw):
+        assert index == meili.CATALOG_INDEX
+        assert kw["distinct"] == "dedup_key"      # blended search dedupes
+        return [{"content_type": "songs", "entity_id": 7},
+                {"content_type": "projects", "entity_id": 9}]
+
+    monkeypatch.setattr(meili, "search", fake_search)
+    got = asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
+    assert got == [("songs", 7), ("projects", 9)]
+
+
+def test_the_artist_picker_does_not_dedupe(monkeypatch):
+    """dedup_key for an artist is just the name, so distinct would collapse genuinely
+    different artists who share one."""
+    from app.search import fts
+
+    monkeypatch.setattr(settings, "MEILISEARCH_URL", "http://stub:7700")
+    seen = {}
+
+    async def fake_search(index, query, **kw):
+        seen.update(kw)
+        return []
+
+    monkeypatch.setattr(meili, "search", fake_search)
+    asyncio.run(fts.search_artists(_FakeDB([[]]), "nirvana", limit=5, offset=0))
+    assert seen["distinct"] is None
+    assert seen["content_type"] == "artists"
+
+
+def test_postgres_is_used_when_the_index_is_unconfigured(monkeypatch):
+    """Unset MEILISEARCH_URL keeps dev and tests on the in-database path."""
+    from app.search import fts
+
+    monkeypatch.setattr(settings, "MEILISEARCH_URL", "")
+    called = {}
+
+    async def fake_pg(session, query, *, limit, offset):
+        called["yes"] = True
+        return []
+
+    monkeypatch.setattr(fts, "_search_music_postgres", fake_pg)
+    asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
+    assert called.get("yes")
