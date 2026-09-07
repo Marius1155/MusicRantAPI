@@ -139,6 +139,24 @@ wins are.
 
 ---
 
+## 5b. Expect autovacuum to take a cut, and let it
+
+Measured ~7h into the run, with 672,675 albums re-derived:
+
+| table | live | dead | |
+|---|---|---|---|
+| songs | 27.7M | 3,269,535 | 10.6% |
+| project_songs | 30.5M | 1,895,403 | 5.9% |
+| song_artists | 32.6M | 1,768,210 | 5.1% |
+| projects | 3.65M | 377,366 | 9.4% |
+
+Three autovacuum workers were running concurrently (songs for 46 min, projects for 10) and
+throughput drifted from ~96,000 to ~83,000 rg/h - about 14%.
+
+**Do not disable or throttle autovacuum to win that back.** The dead tuples are produced by
+the re-derivation itself; suppressing the cleanup makes every later update slower as bloat
+grows, and leaves a bloated database behind afterwards. Budget the ~15% instead.
+
 ## 6. Operational recipe
 
 - **The mirror must be scaled up for the run.** At `db.t4g.micro` it has 1 GB of RAM against
