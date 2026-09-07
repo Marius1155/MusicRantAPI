@@ -226,7 +226,8 @@ async def preflight() -> None:
 
 
 async def main(indexes: list[str], batch: int, limit: int | None,
-               shard: int = 0, shards: int = 1) -> None:
+               shard: int = 0, shards: int = 1,
+               content_types: list[str] | None = None) -> None:
     if not meili.enabled():
         log.error("MEILISEARCH_URL is not set.")
         return
@@ -236,7 +237,7 @@ async def main(indexes: list[str], batch: int, limit: int | None,
         # Only one process should write index settings; the others would race on it.
         if shard == 0:
             await meili.configure_index(meili.CATALOG_INDEX)
-        for content_type in CATALOG_TARGETS:
+        for content_type in (content_types or CATALOG_TARGETS):
             n = await backfill_catalog(content_type, batch, limit, shard, shards)
             log.info("%s: %d docs", content_type, n)
     # users and posts are small and not sharded, so only one process does them; the others
@@ -261,6 +262,11 @@ if __name__ == "__main__":
     ap.add_argument("--shard", type=int, default=0, help="this process's index, 0..shards-1")
     ap.add_argument("--check", action="store_true", help="connectivity + counts + estimate, then exit")
     ap.add_argument("--restart", action="store_true", help="ignore checkpoints and start from the top")
+    # Without this, --index catalog always walks all seven types, so topping up the four
+    # small user-created ones would mean re-paging 32M songs to reach them.
+    ap.add_argument("--content-type", action="append", dest="content_types",
+                    choices=sorted(CATALOG_TARGETS), default=None,
+                    help="restrict --index catalog to these types (repeatable)")
     a = ap.parse_args()
 
     if a.shard >= a.shards:
@@ -275,4 +281,4 @@ if __name__ == "__main__":
         asyncio.run(preflight())
     else:
         chosen = ["catalog", "users", "posts"] if a.index == "all" else [a.index]
-        asyncio.run(main(chosen, a.batch, a.limit, a.shard, a.shards))
+        asyncio.run(main(chosen, a.batch, a.limit, a.shard, a.shards, a.content_types))
