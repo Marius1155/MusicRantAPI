@@ -23,6 +23,7 @@ nothing - which the all-or-nothing version could not do at the same time.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -48,8 +49,14 @@ logger = logging.getLogger(__name__)
 ADVISORY_LOCK_KEY = 0x4D52_53594E43  # "MR SYNC"
 
 # A claim older than this belonged to a worker that died. Derivation is idempotent, so
-# handing the item to someone else costs nothing. Comfortably longer than a drain tick.
-STALE_CLAIM_AFTER = timedelta(minutes=30)
+# handing the item to someone else costs nothing.
+#
+# The floor is not arbitrary: it must exceed the longest a *live* drainer can legitimately
+# hold a claim, or one drainer reclaims another's in-flight batch and both derive it. Under
+# Beat that ceiling is the 660s hard time limit, so anything under ~11 min is unsafe. A
+# standalone drainer with DRAIN_DEADLINE_SEC=0 and large batches needs more still, which is
+# why this is env-overridable rather than a constant.
+STALE_CLAIM_AFTER = timedelta(minutes=int(os.getenv("STALE_CLAIM_MINUTES", "15")))
 
 # A mirror smaller than this fraction of the previous run's counts is a truncated or
 # half-finished load, not a real dump.

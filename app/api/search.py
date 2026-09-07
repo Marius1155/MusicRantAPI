@@ -82,7 +82,10 @@ async def search_reviews(
 ):
     """Posts and reviews by their text, author name, sub-rating topics/notes, and (for a
     review) the reviewed object's title + artists."""
-    rows = await fts.search_posts(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_posts(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = [await build_review_response(db, r) for r in rows[:limit]]
     return _page(items, limit, offset, has_more)
@@ -96,7 +99,10 @@ async def search_users(
     db: AsyncSession = Depends(get_db),
 ):
     """Users by username and display name."""
-    rows = await fts.search_users(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_users(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = [UserSearchResult.model_validate(u) for u in rows[:limit]]
     return _page(items, limit, offset, has_more)
@@ -146,7 +152,10 @@ async def search_events(
     db: AsyncSession = Depends(get_db),
 ):
     """Events by name (checking whether an event already exists before creating one)."""
-    rows = await fts.search_events(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_events(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = builders.event_summaries(rows[:limit])
     return _page(items, limit, offset, has_more)
@@ -160,7 +169,10 @@ async def search_event_series(
     db: AsyncSession = Depends(get_db),
 ):
     """Event series by name (checking whether a series already exists before creating one)."""
-    rows = await fts.search_event_series(db, q, limit=limit + 1, offset=offset)
+    try:
+        rows = await fts.search_event_series(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
     has_more = len(rows) > limit
     items = builders.event_series_summaries(rows[:limit])
     return _page(items, limit, offset, has_more)

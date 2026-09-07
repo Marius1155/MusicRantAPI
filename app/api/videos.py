@@ -54,6 +54,7 @@ from app.schemas.common import (
 from app.schemas.detail import MusicVideoDetailResponse, PerformanceDetailResponse
 from app.services.catalog import videos as detail_svc
 from app.services.events import resolve_or_create_event
+from app.workers import search_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,7 @@ async def create_music_video(
             status_code=status.HTTP_409_CONFLICT, detail="This video has already been added."
         )
     await db.refresh(mv)
+    search_tasks.enqueue_catalog_row_sync("music_videos", mv.id)
     return mv
 
 
@@ -262,6 +264,15 @@ async def create_performance(
             status_code=status.HTTP_409_CONFLICT, detail="This video has already been added."
         )
     await db.refresh(pv)
+    search_tasks.enqueue_catalog_row_sync("performance_videos", pv.id)
+    # The event (and its series) may have been created inline by resolve_or_create_event, in
+    # this same transaction - so they are only now committed and indexable. Syncing an event
+    # that already existed is a harmless no-op re-index, which is cheaper than threading
+    # "did I create this?" back out of the resolver.
+    if pv.event_id is not None:
+        search_tasks.enqueue_catalog_row_sync("events", pv.event_id)
+        if event is not None and event.series_id is not None:
+            search_tasks.enqueue_catalog_row_sync("event_series", event.series_id)
     return pv
 
 

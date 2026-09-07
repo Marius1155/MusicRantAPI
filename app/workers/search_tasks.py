@@ -71,6 +71,26 @@ async def _sync_user(user_id: int) -> None:
 # is_indexable_post and the index follows automatically.)
 
 
+@celery_app.task(name="app.workers.search_tasks.sync_catalog_row", bind=True, **_RETRY)
+def sync_catalog_row(self, content_type: str, entity_id: int) -> None:
+    """Index or remove one user-created catalog row.
+
+    Music videos, performances, events and series are created by users a few at a time, so
+    they get a task per row like posts and profiles do - unlike the imported catalog, which
+    is indexed in bulk from the derivation batches.
+    """
+    try:
+        run_async(_sync_catalog_row(content_type, entity_id))
+    except Exception as exc:
+        raise self.retry(exc=exc)
+
+
+async def _sync_catalog_row(content_type: str, entity_id: int) -> None:
+    async with async_session_factory() as db:
+        added, removed = await indexing.sync_catalog(db, content_type, [entity_id])
+    logger.debug("sync_catalog_row %s %s: +%d -%d", content_type, entity_id, added, removed)
+
+
 @celery_app.task(name="app.workers.search_tasks.sync_song_merge", bind=True, **_RETRY)
 def sync_song_merge(self, winner_id: int, loser_id: int) -> None:
     """Re-sync both sides of a song merge.
@@ -110,3 +130,8 @@ def enqueue_user_sync(user_id: int) -> None:
 def enqueue_song_merge_sync(winner_id: int, loser_id: int) -> None:
     if meili.enabled():
         run_bg(sync_song_merge.delay, winner_id, loser_id)
+
+
+def enqueue_catalog_row_sync(content_type: str, entity_id: int) -> None:
+    if meili.enabled():
+        run_bg(sync_catalog_row.delay, content_type, entity_id)

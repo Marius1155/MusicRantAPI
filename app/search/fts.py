@@ -60,15 +60,25 @@ async def _catalog_ids(
     return [(h["content_type"], h["entity_id"]) for h in hits]
 
 
-async def _rows_in_relevance_order(session: AsyncSession, model, ids: list[int]) -> list:
+async def _rows_in_relevance_order(
+    session: AsyncSession, model, ids: list[int], extra_where=None
+) -> list:
     """Load rows by id and return them in the order the index ranked them.
 
     Postgres stays the source of truth for what is actually shown; the index only decides
     which rows and in what order. An id whose row has since disappeared is simply dropped.
+
+    extra_where re-applies visibility rules at hydration. The index already excludes
+    deleted/unverified rows, but indexing is asynchronous, so between a takedown and its
+    document removal the index can still name a row that must not be shown. Filtering here
+    means the database has the final say on visibility, never the index.
     """
     if not ids:
         return []
-    rows = (await session.execute(select(model).where(model.id.in_(ids)))).scalars().all()
+    stmt = select(model).where(model.id.in_(ids))
+    for cond in extra_where or []:
+        stmt = stmt.where(cond)
+    rows = (await session.execute(stmt)).scalars().all()
     by_id = {r.id: r for r in rows}
     return [by_id[i] for i in ids if i in by_id]
 
@@ -186,6 +196,9 @@ async def _search_music_postgres(
 
 
 async def search_albums(session: AsyncSession, q: str, **kw) -> list:
+    if meili.enabled():
+        pairs = await _catalog_ids(q, content_type="projects", **kw)
+        return await _rows_in_relevance_order(session, Project, [i for _, i in pairs])
     return await search(session, Project, q, **kw)
 
 
@@ -205,38 +218,66 @@ async def search_artists(session: AsyncSession, q: str, **kw) -> list:
     return await search(session, Artist, q, **kw)
 
 
+async def _single_type(session: AsyncSession, model, content_type: str, q: str, **kw) -> list:
+    """One catalog type from the index, hydrated in relevance order.
+
+    distinct is off for these. The dedup key is title + primary artist, which is right for
+    songs - the catalog carries "Vogue" 26 times and a picker wants one of them - but wrong
+    here: these tables are user-created, and two events or two performances sharing a name
+    are different rows. Collapsing them would hide the very row the picker exists to find,
+    since every one of these callers is asking "does this already exist?".
+    """
+    if meili.enabled():
+        pairs = await _catalog_ids(q, content_type=content_type, distinct=False, **kw)
+        return await _rows_in_relevance_order(session, model, [i for _, i in pairs])
+    return await search(session, model, q, **kw)
+
+
 async def search_music_videos(session: AsyncSession, q: str, **kw) -> list:
-    return await search(session, MusicVideo, q, **kw)
+    return await _single_type(session, MusicVideo, "music_videos", q, **kw)
 
 
 async def search_performances(session: AsyncSession, q: str, **kw) -> list:
-    return await search(session, PerformanceVideo, q, **kw)
+    return await _single_type(session, PerformanceVideo, "performance_videos", q, **kw)
 
 
 async def search_events(session: AsyncSession, q: str, **kw) -> list:
-    return await search(session, Event, q, **kw)
+    return await _single_type(session, Event, "events", q, **kw)
 
 
 async def search_event_series(session: AsyncSession, q: str, **kw) -> list:
-    return await search(session, EventSeries, q, **kw)
+    return await _single_type(session, EventSeries, "event_series", q, **kw)
+
+
+_LIVE_POST = [Review.is_deleted.is_(False)]
+# Unverified accounts are excluded: they are provisional (pruned after
+# UNVERIFIED_ACCOUNT_GRACE_HOURS) and a signup flood would otherwise fill search with junk
+# profiles. Kept identical to meili.is_indexable_user so both backends agree.
+_VISIBLE_USER = [
+    User.is_active.is_(True),
+    User.is_verified.is_(True),
+    User.deleted_at.is_(None),
+]
+
+
+async def _index_ids(index: str, q: str, *, limit: int = DEFAULT_LIMIT, offset: int = 0) -> list[int]:
+    """Document ids from a non-catalog index, most relevant first. Those documents are keyed
+    by the row's own id, unlike catalog docs which need a type prefix to stay unique."""
+    hits = await meili.search(index, q, limit=limit, offset=offset)
+    return [h["id"] for h in hits]
 
 
 async def search_posts(session: AsyncSession, q: str, **kw) -> list:
+    if meili.enabled():
+        ids = await _index_ids(meili.POSTS_INDEX, q, **kw)
+        return await _rows_in_relevance_order(session, Review, ids, _LIVE_POST)
     # Tombstoned rows and reposts have an empty search_text so they never match anyway;
     # the explicit filter keeps deleted content out for certain.
-    return await search(session, Review, q, extra_where=[Review.is_deleted.is_(False)], **kw)
+    return await search(session, Review, q, extra_where=_LIVE_POST, **kw)
 
 
 async def search_users(session: AsyncSession, q: str, **kw) -> list:
-    # Unverified accounts are excluded: they are provisional (pruned after
-    # UNVERIFIED_ACCOUNT_GRACE_HOURS) and a signup flood would otherwise fill search with
-    # junk profiles. Kept identical to meili.is_indexable_user so both backends agree.
-    return await search(
-        session, User, q,
-        extra_where=[
-            User.is_active.is_(True),
-            User.is_verified.is_(True),
-            User.deleted_at.is_(None),
-        ],
-        **kw,
-    )
+    if meili.enabled():
+        ids = await _index_ids(meili.USERS_INDEX, q, **kw)
+        return await _rows_in_relevance_order(session, User, ids, _VISIBLE_USER)
+    return await search(session, User, q, extra_where=_VISIBLE_USER, **kw)

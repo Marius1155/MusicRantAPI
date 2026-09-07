@@ -192,9 +192,15 @@ def test_one_poison_item_does_not_fail_its_whole_batch():
     from app.workers import import_tasks
 
     settled = {}
+    committed = []
 
     class _DB:
-        pass
+        async def commit(self):
+            # Snapshot what is durable at each commit point.
+            committed.append(dict(settled))
+
+        async def rollback(self):
+            pass
 
     async def fake_settle(db, ids, ok, error=""):
         for i in ids:
@@ -214,6 +220,15 @@ def test_one_poison_item_does_not_fail_its_whole_batch():
         ds.settle = real
 
     assert settled == {1: True, 2: True, 3: False, 4: True}, settled
+    # Every settled chunk must be committed as it completes, not banked up for one commit
+    # at the end of the batch. A tick killed at the hard time limit used to roll back
+    # everything it had finished, so 600s of derivation landed as nothing and the claims
+    # stranded until the stale reclaim.
+    assert committed, "nothing was committed - a killed tick would lose the whole batch"
+    assert committed[-1] == settled, committed[-1]
+    assert any(c.get(1) and 4 not in c for c in committed), (
+        f"early items were not durable before the batch finished: {committed}"
+    )
 
 
 def test_the_drain_is_time_limited_so_it_cannot_wedge_the_worker():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
@@ -118,11 +119,17 @@ async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
 # IN_PROGRESS until the stale reclaim returned them half an hour later. The ledger churned
 # without advancing. Small batches inside a deadline mean every tick exits cleanly having
 # banked whatever it finished.
-DRAIN_RG_BATCH = 40
-DRAIN_ARTIST_BATCH = 100
+#
+# Env-overridable because the right sizes depend entirely on the hardware. The defaults are
+# sized for the db.t4g.micro that Beat drains against; a bulk backfill run from an in-region
+# EC2 against a scaled-up mirror wants far larger batches and no deadline at all, and that
+# run should not need a code change to get them.
+DRAIN_RG_BATCH = int(os.getenv("DRAIN_RG_BATCH", "40"))
+DRAIN_ARTIST_BATCH = int(os.getenv("DRAIN_ARTIST_BATCH", "100"))
 # Exit before the 280s Beat expiry so the next tick is never dropped, and far short of the
-# 600s soft limit so a tick is never killed mid-batch.
-DRAIN_DEADLINE_SEC = 210
+# 600s soft limit so a tick is never killed mid-batch. 0 disables the deadline, for a
+# standalone drainer that is not running under Beat's schedule or Celery's time limits.
+DRAIN_DEADLINE_SEC = int(os.getenv("DRAIN_DEADLINE_SEC", "210"))
 
 
 @celery_app.task(
@@ -164,9 +171,9 @@ async def _drain_sync_ledger() -> None:
             logger.info("run %s: reclaimed %d stale claim(s)", run_id, reclaimed)
             await db.commit()
 
-        deadline = time.monotonic() + DRAIN_DEADLINE_SEC
+        deadline = time.monotonic() + DRAIN_DEADLINE_SEC if DRAIN_DEADLINE_SEC else None
         did_work = False
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             rgs = await dump_sync.claim(db, run_id, SyncItemKind.RELEASE_GROUP, DRAIN_RG_BATCH)
             artists = await dump_sync.claim(db, run_id, SyncItemKind.ARTIST, DRAIN_ARTIST_BATCH)
             await db.commit()   # publish the claims before the slow work starts
@@ -230,12 +237,23 @@ async def _apply_items(db, items: list[tuple[int, str]], fn) -> None:
         try:
             await fn([m for _, m in chunk])
             await dump_sync.settle(db, ids, ok=True)
+            # Commit per settled chunk, not once at the end of the batch. The settle writes
+            # are session-local until they commit, so a task killed at the hard time limit
+            # used to roll back every item it had finished - 600s of derivation banked as
+            # nothing, with the claims stranded until the stale reclaim. Committing here
+            # means whatever completed stays completed, however the tick ends.
+            await db.commit()
         except Exception as exc:
+            # The derive ran in its own session, but a failure mid-flush can still leave this
+            # one needing a rollback before it will accept the settle. Nothing committed is
+            # lost - every settled chunk was already committed above.
+            await db.rollback()
             if len(chunk) == 1:
                 # Genuinely this item. FAILED is not a dead end - the next plan folds it back
                 # in; the point is that it is written down rather than silently skipped.
                 logger.warning("drain: item %s failed: %s", chunk[0][1], exc)
                 await dump_sync.settle(db, ids, ok=False, error=f"{type(exc).__name__}: {exc}")
+                await db.commit()
                 return
             mid = len(chunk) // 2
             await apply(chunk[:mid])

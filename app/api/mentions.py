@@ -5,6 +5,8 @@ search (FTS). Blocked accounts are filtered out; mention_policy is enforced at p
 time, not here (the picker stays cheap, the composer can still show the name)."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +20,10 @@ from app.models.user import User
 from app.services.affinity import decayed_score_sql
 from app.schemas.review import MentionSuggestion, MentionSuggestionsResponse
 from app.search.fts import search_users
+from app.search.meili import MeiliError
 from app.services.relationships import is_blocked_either
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["mentions"])
 
@@ -35,7 +40,15 @@ async def mention_suggestions(
 ):
     limit = settings.MENTION_SUGGEST_LIMIT
     if q.strip():
-        users = await search_users(db, q.strip(), limit=limit)
+        # Degrade to no suggestions rather than failing the request. This is an autocomplete
+        # inside the composer: a 5xx here would break posting itself, while an empty list
+        # just means the picker offers nothing and the user carries on typing. /search/users
+        # does 503 instead, because there the results *are* the response.
+        try:
+            users = await search_users(db, q.strip(), limit=limit)
+        except MeiliError as exc:
+            logger.warning("mention suggestions unavailable: %s", exc)
+            users = []
     else:
         ids = (await db.execute(
             select(UserAffinity.user_b)

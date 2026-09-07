@@ -37,6 +37,7 @@ from app.schemas.detail import EventDetailResponse, EventSeriesDetailResponse
 from app.schemas.profile import UploadSignatureResponse
 from app.services.catalog import events as detail_svc
 from app.services.events import create_event, create_event_series
+from app.workers import search_tasks
 
 router = APIRouter(tags=["events"])
 
@@ -54,6 +55,7 @@ async def create_series(
     series = await create_event_series(db, data, current_user.id)
     await db.commit()
     await db.refresh(series)
+    search_tasks.enqueue_catalog_row_sync("event_series", series.id)
     return series
 
 
@@ -66,6 +68,7 @@ async def create_new_event(
     event = await create_event(db, data, current_user.id)
     await db.commit()
     await db.refresh(event)
+    search_tasks.enqueue_catalog_row_sync("events", event.id)
     return event
 
 
