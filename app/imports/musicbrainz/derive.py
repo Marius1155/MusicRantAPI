@@ -151,6 +151,26 @@ async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: lis
     async with async_session_factory() as session:
         async with session.begin():
             for old, new in rg_redirects.items():
+                # Only when the winner is not already ours. If we imported BOTH release
+                # groups before MusicBrainz merged them, re-pointing the loser onto the
+                # winner's MBID collides with the unique index on release_group_mbid - which
+                # is what failed 400 ledger items, because the raised IntegrityError takes
+                # the whole batch down with it.
+                #
+                # Skipping leaves the loser as a stale duplicate album rather than merging
+                # the two. That is deliberate: combining them means moving reviews and
+                # ratings between projects, which is the destructive, admin-approved flow in
+                # services.song_merge, not something a background sync should decide.
+                taken = await session.scalar(
+                    select(Project.id).where(Project.release_group_mbid == new).limit(1)
+                )
+                if taken is not None:
+                    logger.info(
+                        "not re-pointing %s -> %s: we already hold the winner as project %s "
+                        "(both were imported before the merge; needs a manual merge)",
+                        old, new, taken,
+                    )
+                    continue
                 res = await session.execute(
                     sa_update(Project)
                     .where(Project.release_group_mbid == old)

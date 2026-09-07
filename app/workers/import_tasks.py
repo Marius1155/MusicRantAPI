@@ -118,13 +118,23 @@ DRAIN_RG_BATCH = 200
 DRAIN_ARTIST_BATCH = 500
 
 
-@celery_app.task(name="app.workers.import_tasks.drain_sync_ledger")
+@celery_app.task(
+    name="app.workers.import_tasks.drain_sync_ledger",
+    soft_time_limit=600,   # 10 min: raises inside the task so it can unwind
+    time_limit=660,        # hard kill 60s later if it ignores that
+)
 def drain_sync_ledger() -> None:
     """Apply one bounded slice of the open dump-sync run, then exit.
 
     Scheduled rather than long-running on purpose. A multi-hour task would be killed by any
     deploy and would have to start over; a short tick that claims durable work is resumable
     by construction - whatever it does not finish is simply still PENDING next time.
+
+    The time limits are not decoration. This worker runs with prefetch=1 and acks_late, so a
+    single wedged task blocks *everything* on the queue - push notifications, feed fan-out,
+    search indexing. One drain hung for nine hours and froze all of it. Being killed is safe:
+    claimed items stay IN_PROGRESS and are reclaimed as stale, which is exactly the recovery
+    the ledger was designed for.
     """
     run_async(_drain_sync_ledger())
 
@@ -190,24 +200,36 @@ async def _derive_artists_only(mbids: list[str]) -> None:
 
 
 async def _apply_items(db, items: list[tuple[int, str]], fn) -> None:
-    """Derive one claimed batch and settle it.
+    """Derive one claimed batch, isolating a poison item from the rest of it.
 
-    Settled per item, not per batch: a batch that dies part-way must not mark everything in
-    it failed, and must not mark anything done that was not.
+    The batch is tried whole first, because deriving 200 release groups together is far
+    cheaper than 200 separate passes over the mirror. If that raises, the batch is bisected
+    and each half retried, down to single items - so a single bad release group is the only
+    thing marked FAILED.
+
+    Failing the whole batch was measurably wrong: two release groups whose merge target we
+    already held took 400 items down with them, and every one of those 398 innocent items
+    then had to wait for a future run to be retried.
     """
     from app.services import dump_sync
 
-    ids = [i for i, _ in items]
-    mbids = [m for _, m in items]
-    try:
-        await fn(mbids)
-        await dump_sync.settle(db, ids, ok=True)
-    except Exception as exc:
-        # FAILED is not a dead end: the next plan folds these back in. The point is that the
-        # failure is now written down instead of being logged and forgotten while the
-        # high-water-mark moved past it.
-        logger.exception("drain: %d item(s) failed", len(ids))
-        await dump_sync.settle(db, ids, ok=False, error=f"{type(exc).__name__}: {exc}")
+    async def apply(chunk: list[tuple[int, str]]) -> None:
+        ids = [i for i, _ in chunk]
+        try:
+            await fn([m for _, m in chunk])
+            await dump_sync.settle(db, ids, ok=True)
+        except Exception as exc:
+            if len(chunk) == 1:
+                # Genuinely this item. FAILED is not a dead end - the next plan folds it back
+                # in; the point is that it is written down rather than silently skipped.
+                logger.warning("drain: item %s failed: %s", chunk[0][1], exc)
+                await dump_sync.settle(db, ids, ok=False, error=f"{type(exc).__name__}: {exc}")
+                return
+            mid = len(chunk) // 2
+            await apply(chunk[:mid])
+            await apply(chunk[mid:])
+
+    await apply(items)
 
 
 async def _reconcile_index(run_id: int) -> None:

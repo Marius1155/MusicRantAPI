@@ -3,14 +3,14 @@
 Run after scripts/backfill_link_release_dates.py --table song_artists has finished; the column is
 useless until it is filled, and indexing 32M rows mid-backfill only bloats the index.
 
-Revision ID: 0060
-Revises: 0059
+Revision ID: 0061
+Revises: 0060
 """
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0060"
-down_revision = "0059"
+revision = "0061"
+down_revision = "0060"
 branch_labels = None
 depends_on = None
 

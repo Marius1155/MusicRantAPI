@@ -296,7 +296,7 @@ class SearchHistory(Base):
     category: Mapped[SearchCategory] = mapped_column(
         SQLEnum(SearchCategory, name="searchcategory"), index=True
     )
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class PinnedReview(Base):

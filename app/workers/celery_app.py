@@ -91,7 +91,10 @@ celery_app.conf.update(
             "drain-sync-ledger": {
                 "task": "app.workers.import_tasks.drain_sync_ledger",
                 "schedule": crontab(minute="*/5"),
-                "options": {"queue": "import"},
+                # expires: a tick that has not started within its own interval is dropped
+                # rather than run late. Without it, ticks queued behind a slow drain pile up
+                # and all fire at once the moment the worker frees.
+                "options": {"queue": "import", "expires": 280},
             },
             "refresh-artist-similarity": {
                 "task": "app.workers.similarity_tasks.refresh_artist_similarity",

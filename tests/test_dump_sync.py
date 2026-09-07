@@ -180,3 +180,47 @@ def test_the_drain_does_not_take_the_advisory_lock():
     from app.workers import import_tasks
     src = inspect.getsource(import_tasks._drain_sync_ledger)
     assert "_try_lock" not in src
+
+
+# --- failure isolation -----------------------------------------------------
+
+def test_one_poison_item_does_not_fail_its_whole_batch():
+    """Two release groups whose merge target we already held marked 400 ledger items FAILED,
+    so 398 innocent ones had to wait for a future run. The batch is bisected instead."""
+    import asyncio as aio
+
+    from app.workers import import_tasks
+
+    settled = {}
+
+    class _DB:
+        pass
+
+    async def fake_settle(db, ids, ok, error=""):
+        for i in ids:
+            settled[i] = ok
+
+    async def fn(mbids):
+        if "poison" in mbids:
+            raise ValueError("bad release group")
+
+    import app.services.dump_sync as ds
+    real = ds.settle
+    ds.settle = fake_settle
+    try:
+        items = [(1, "a"), (2, "b"), (3, "poison"), (4, "d")]
+        aio.run(import_tasks._apply_items(_DB(), items, fn))
+    finally:
+        ds.settle = real
+
+    assert settled == {1: True, 2: True, 3: False, 4: True}, settled
+
+
+def test_the_drain_is_time_limited_so_it_cannot_wedge_the_worker():
+    """prefetch=1 + acks_late means one stuck task blocks push notifications, feed fan-out
+    and search indexing too. One drain hung for nine hours and froze all of it."""
+    from app.workers.celery_app import celery_app
+    celery_app.loader.import_default_modules()
+    t = celery_app.tasks["app.workers.import_tasks.drain_sync_ledger"]
+    assert t.soft_time_limit and t.soft_time_limit <= 900
+    assert t.time_limit and t.time_limit > t.soft_time_limit
