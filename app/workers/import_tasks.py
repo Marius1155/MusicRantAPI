@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 
 from app.core.config import settings
@@ -110,12 +111,18 @@ async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
 # Incremental sync. Pre-launch this runs as an on-demand script after a dump reload
 # (scripts/sync_from_dump.py); this task is the future automated/ECS hook for the same flow.
 
-# How much a single drain tick takes on. Deliberately small: RDS is a db.t4g.micro, and the
-# Meilisearch backfill measured that pushing more concurrency at it made things dramatically
-# slower, not faster. A tick must also finish well inside the Beat interval so ticks never
-# pile up on each other.
-DRAIN_RG_BATCH = 200
-DRAIN_ARTIST_BATCH = 500
+# A tick claims small batches in a loop until its deadline, rather than one big batch.
+#
+# One 200-release-group batch measured 365-390s on the db.t4g.micro and sometimes blew past
+# the 600s task limit entirely - and a killed tick settles nothing, so its claimed items sat
+# IN_PROGRESS until the stale reclaim returned them half an hour later. The ledger churned
+# without advancing. Small batches inside a deadline mean every tick exits cleanly having
+# banked whatever it finished.
+DRAIN_RG_BATCH = 40
+DRAIN_ARTIST_BATCH = 100
+# Exit before the 280s Beat expiry so the next tick is never dropped, and far short of the
+# 600s soft limit so a tick is never killed mid-batch.
+DRAIN_DEADLINE_SEC = 210
 
 
 @celery_app.task(
@@ -157,17 +164,22 @@ async def _drain_sync_ledger() -> None:
             logger.info("run %s: reclaimed %d stale claim(s)", run_id, reclaimed)
             await db.commit()
 
-        rgs = await dump_sync.claim(db, run_id, SyncItemKind.RELEASE_GROUP, DRAIN_RG_BATCH)
-        artists = await dump_sync.claim(db, run_id, SyncItemKind.ARTIST, DRAIN_ARTIST_BATCH)
-        await db.commit()   # publish the claims before the slow work starts
+        deadline = time.monotonic() + DRAIN_DEADLINE_SEC
+        did_work = False
+        while time.monotonic() < deadline:
+            rgs = await dump_sync.claim(db, run_id, SyncItemKind.RELEASE_GROUP, DRAIN_RG_BATCH)
+            artists = await dump_sync.claim(db, run_id, SyncItemKind.ARTIST, DRAIN_ARTIST_BATCH)
+            await db.commit()   # publish the claims before the slow work starts
+            if not rgs and not artists:
+                break
+            did_work = True
+            if rgs:
+                await _apply_items(db, rgs, _derive_rgs)
+            if artists:
+                await _apply_items(db, artists, _derive_artists_only)
+            await db.commit()   # bank this batch before starting the next
 
-        if rgs:
-            await _apply_items(db, rgs, _derive_rgs)
-        if artists:
-            await _apply_items(db, artists, _derive_artists_only)
-        await db.commit()
-
-        if not rgs and not artists:
+        if not did_work:
             if await dump_sync.finalize_if_drained(db, run_id):
                 await _reconcile_index(run_id)
 

@@ -224,3 +224,27 @@ def test_the_drain_is_time_limited_so_it_cannot_wedge_the_worker():
     t = celery_app.tasks["app.workers.import_tasks.drain_sync_ledger"]
     assert t.soft_time_limit and t.soft_time_limit <= 900
     assert t.time_limit and t.time_limit > t.soft_time_limit
+
+
+def test_a_tick_exits_before_beat_expiry_and_the_task_time_limit():
+    """A tick that overruns is worse than a short one: it gets killed, settles nothing, and
+    its claimed items sit IN_PROGRESS until the stale reclaim frees them half an hour later.
+    Measured 200-release-group batches at 365-390s, some exceeding the 600s limit outright."""
+    from app.workers import import_tasks
+    from app.workers.celery_app import celery_app
+
+    celery_app.loader.import_default_modules()
+    beat = celery_app.conf.beat_schedule["drain-sync-ledger"]
+    task = celery_app.tasks["app.workers.import_tasks.drain_sync_ledger"]
+
+    assert import_tasks.DRAIN_DEADLINE_SEC < beat["options"]["expires"], \
+        "a tick must finish before the next one expires, or ticks get dropped"
+    assert import_tasks.DRAIN_DEADLINE_SEC < task.soft_time_limit, \
+        "a tick must finish before it is killed mid-batch"
+
+
+def test_batches_are_small_enough_to_bank_progress_often():
+    """The deadline only helps if a batch fits inside it several times over - one giant
+    batch would still be cut off with nothing settled."""
+    from app.workers import import_tasks
+    assert import_tasks.DRAIN_RG_BATCH <= 50
