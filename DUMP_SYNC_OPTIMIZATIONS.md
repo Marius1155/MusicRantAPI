@@ -166,3 +166,90 @@ wins are.
 ⚠️ **Label edits do not scale with the window.** One edit to a large label drags its entire
 catalogue in whether the window is 2 weeks or 14. So an unfixed biweekly run can still be
 disproportionately large - which is why section 2 matters more than this table does.
+
+---
+
+# Implementation plan (awaiting go-ahead)
+
+## Blast radius: small
+
+`record_label` appears in exactly six places:
+
+```
+app/models/music.py:135          the column
+app/imports/musicbrainz/derive.py:466      sets it
+app/imports/musicbrainz/importers.py:70,287,296   ParsedProject + upsert dicts
+app/schemas/detail.py:37         the API response field
+```
+
+Nothing else reads it. No feed, ranking, search or client logic depends on it.
+
+## Phase 1 - labels table + FK (this is the 50% win)
+
+**Schema.** `labels` keyed on the MusicBrainz gid, because identity must survive a rename:
+
+```python
+class Label(Base):
+    __tablename__ = "labels"
+    id:             Mapped[int] = mapped_column(primary_key=True)
+    musicbrainz_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    name:           Mapped[str] = mapped_column(String(500), index=True)
+    # label_type / area can follow later; not needed for the fan-out fix
+```
+
+plus `projects.label_id -> labels.id`, nullable, indexed.
+
+**Migration 0063** creates the table and adds the nullable FK column. Adding a nullable
+column with no default is metadata-only on PG11+, so it is instant even on 3.6M rows. The
+migration does NOT touch the mirror - populating from the mirror is a script's job.
+
+**`scripts/backfill_labels.py`**, run once, resumable, in-region:
+1. Insert the mirror's labels (gid, name) into `labels`.
+2. Set `projects.label_id` by matching the existing `record_label` string to `labels.name`,
+   **by id RANGE, never id list** (measured 30x difference - see IMPORT_SCALING_JOURNEY.md).
+3. Ambiguity: only 9,943 of 348,690 mirror label names are shared by more than one label
+   (~3%). Resolve those deterministically (lowest gid) and let the next derive of that album
+   correct it via the real gid. The backfill is approximate by construction - the varchar is
+   all the information we currently hold - and it converges.
+
+**Code changes:**
+- `mirror_queries.fetch_labels` also returns the label gid.
+- `ParsedProject.record_label` -> `label_mbid` + `label_name`.
+- `importers.upsert_project` resolves/upserts the label and sets `label_id`.
+- `derive_labels` + `mirror_queries.fetch_changed_label_mbids`, mirroring `derive_artists`.
+- **Delete the `label` branch** from `fetch_changed_release_group_mbids`. Keep
+  `release_label` - that is the association changing, which genuinely affects the album.
+- `SyncItemKind.LABEL` so labels drain through the same ledger as artists (enum migration).
+- **`schemas/detail.py` keeps `record_label: str | None`**, now sourced from the join. The
+  API contract does not change, so the mobile client needs no release.
+
+**Phase 2, only after Phase 1 is verified in production:** drop `projects.record_label` and
+its 35 MB index. Deliberately a separate migration - keeping the varchar through the
+transition means Phase 1 is reversible without data loss.
+
+## Phase 3 - the other two fan-out branches
+
+- **`recording_tag` (147,738 release groups)** - a genre vote on one recording currently
+  re-derives the whole album. Genres are already a junction table, so refresh the tag counts
+  in place instead.
+- **`l_recording_url` (119,656)** - streaming links, bulk-rewritten by MusicBrainz bots. A
+  Spotify URL correction should update the link row, not rebuild the album.
+
+Together these are another ~25% of a run's volume, though they overlap with each other and
+with `recording`, so the marginal saving is smaller than the raw numbers suggest - it needs
+the same "unique to this branch" measurement that was done for `label` before committing.
+
+## Effort
+
+| | |
+|---|---|
+| Phase 1 code + migration + tests | ~4-6h |
+| Phase 1 backfill runtime (2.79M rows) | ~30-60 min, needs the app DB scaled up |
+| Phase 2 (drop the varchar) | ~30 min, after verification |
+| Phase 3 | ~3-4h |
+
+## Sequencing note
+
+The backfill wants the app DB on `m7g.large`, so the cheapest time to run Phase 1 is
+**bundled with the next dump refresh**, when it is scaled up anyway - rather than scaling up
+separately just for the backfill.
