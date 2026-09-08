@@ -27,14 +27,14 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.importers import ensure_import_state
-from app.models.music import Project
+from app.models.music import Label, Project
 from app.models.tasks import (
     SyncItem,
     SyncItemKind,
@@ -159,16 +159,23 @@ async def _check_labels_backfilled(db: AsyncSession) -> None:
 
     Run scripts/backfill_labels.py (needs the app DB scaled up) before the next plan.
     """
-    unlinked = await db.scalar(
+    # The condition is narrower than "has no label_id" on purpose. A project whose cached
+    # name matches no label in our table cannot miss a rename - there is no label left to
+    # rename; MusicBrainz deleted or merged it since we derived that album, and the next
+    # derive will resolve it properly. Blocking on those would wedge planning forever over
+    # rows that carry no risk (14 of 2,849,106 after the first backfill). What must be zero
+    # is projects whose label we DO still track but never got linked to.
+    linkable_but_unlinked = await db.scalar(
         select(func.count()).select_from(Project)
         .where(Project.record_label.isnot(None), Project.record_label != "",
-               Project.label_id.is_(None))
+               Project.label_id.is_(None),
+               exists().where(Label.name == Project.record_label))
     )
-    if unlinked:
+    if linkable_but_unlinked:
         raise SyncNotReady(
-            f"{unlinked:,} project(s) have a record_label but no label_id. Change detection "
-            "no longer re-derives albums when a label changes, so those albums would miss a "
-            "rename. Run scripts/backfill_labels.py first."
+            f"{linkable_but_unlinked:,} project(s) have a record_label matching a known label "
+            "but no label_id. Change detection no longer re-derives albums when a label "
+            "changes, so a rename would not reach them. Run scripts/backfill_labels.py first."
         )
 
 

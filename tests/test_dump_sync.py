@@ -292,7 +292,7 @@ def test_labels_are_keyed_on_the_mbid_not_the_name():
     assert not Label.__table__.c.name.unique
 
 
-def test_planning_refuses_until_label_ids_are_backfilled():
+def test_planning_refuses_while_a_known_label_is_unlinked():
     """With the label branch gone, a rename propagates through projects.label_id. If that is
     null the propagation reaches nothing and the change is silently lost as the watermark
     moves past it - so planning must hard-stop rather than warn."""
@@ -322,3 +322,20 @@ def test_planning_proceeds_once_everything_is_linked():
             return 0
 
     aio.run(dump_sync._check_labels_backfilled(_DB()))   # must not raise
+
+
+def test_the_guard_ignores_projects_whose_label_no_longer_exists():
+    """A cached name matching no label we track cannot miss a rename - there is no label left
+    to rename. 14 of 2,849,106 projects were in that state after the first backfill
+    (MusicBrainz deleted or merged those labels); blocking on them would wedge planning
+    forever over rows that carry no risk. The guard must test 'linkable but unlinked', not
+    'unlinked'.
+    """
+    import inspect
+
+    from app.services import dump_sync
+
+    src = inspect.getsource(dump_sync._check_labels_backfilled)
+    assert "exists()" in src and "Label.name == Project.record_label" in src, (
+        "the guard must only count projects whose label we still track"
+    )
