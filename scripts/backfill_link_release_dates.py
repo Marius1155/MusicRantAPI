@@ -21,8 +21,24 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sqlalchemy import text  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+from sqlalchemy.pool import NullPool  # noqa: E402
 
-from app.core.database import async_session_factory  # noqa: E402
+from app.core.config import settings  # noqa: E402
+
+# Own engine rather than the app's. A long run on a small instance gets its server-side
+# connection dropped, and asyncpg without a command_timeout then blocks in recv() forever -
+# a silent hang the retry loop below can never see. command_timeout turns that into a
+# TimeoutError the retry can act on. NullPool so a batch never picks up a stale socket.
+CONNECT_TIMEOUT = 30    # seconds to establish a connection
+COMMAND_TIMEOUT = 300   # per-statement ceiling; normal batches run 10-20s
+
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    poolclass=NullPool,
+    connect_args={"timeout": CONNECT_TIMEOUT, "command_timeout": COMMAND_TIMEOUT},
+)
+async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("backfill_link_release_dates")
@@ -62,15 +78,16 @@ async def _one_batch(table: str, entity: str, fk: str, last_id: int, batch: int)
             if attempt == 5:
                 raise
             wait = 2 ** attempt
-            log.warning("%s: batch after id=%s failed (%s), retrying in %ss",
-                        table, last_id, type(exc).__name__, wait)
+            log.warning("%s: batch after id=%s failed (%s: %s), retrying in %ss",
+                        table, last_id, type(exc).__name__, exc, wait)
             await asyncio.sleep(wait)
 
 
 async def backfill(table: str, batch: int) -> None:
     entity, fk = TABLES[table]
     last_id = _read_checkpoint(table)
-    log.info("%s: starting after id=%s (batch=%s)", table, last_id, batch)
+    log.info("%s: starting after id=%s (batch=%s, command_timeout=%ss)",
+             table, last_id, batch, COMMAND_TIMEOUT)
     started = time.time()
     done = 0
 
@@ -118,8 +135,11 @@ async def main() -> None:
     ap.add_argument("--batch", type=int, default=50_000)
     ap.add_argument("--table", choices=sorted(TABLES), action="append")
     args = ap.parse_args()
-    for table in args.table or sorted(TABLES):
-        await backfill(table, args.batch)
+    try:
+        for table in args.table or sorted(TABLES):
+            await backfill(table, args.batch)
+    finally:
+        await engine.dispose()
 
 
 if __name__ == "__main__":
