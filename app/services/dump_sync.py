@@ -27,14 +27,13 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import exists, func, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.importers import ensure_import_state
-from app.models.music import Label, Project
 from app.models.tasks import (
     SyncItem,
     SyncItemKind,
@@ -148,37 +147,6 @@ async def _carry_forward(db: AsyncSession) -> dict[SyncItemKind, set[str]]:
     return out
 
 
-async def _check_labels_backfilled(db: AsyncSession) -> None:
-    """Refuse to plan until projects.label_id is populated.
-
-    Change detection no longer has a `label` branch - a label edit is applied by
-    derive_labels via projects.label_id instead of re-deriving that label's catalogue. If
-    label_id is still null, that propagation reaches nothing, so a rename would be silently
-    dropped and the watermark would move past it. Exactly the class of silent loss the
-    ledger exists to prevent, so it is a hard stop rather than a warning.
-
-    Run scripts/backfill_labels.py (needs the app DB scaled up) before the next plan.
-    """
-    # The condition is narrower than "has no label_id" on purpose. A project whose cached
-    # name matches no label in our table cannot miss a rename - there is no label left to
-    # rename; MusicBrainz deleted or merged it since we derived that album, and the next
-    # derive will resolve it properly. Blocking on those would wedge planning forever over
-    # rows that carry no risk (14 of 2,849,106 after the first backfill). What must be zero
-    # is projects whose label we DO still track but never got linked to.
-    linkable_but_unlinked = await db.scalar(
-        select(func.count()).select_from(Project)
-        .where(Project.record_label.isnot(None), Project.record_label != "",
-               Project.label_id.is_(None),
-               exists().where(Label.name == Project.record_label))
-    )
-    if linkable_but_unlinked:
-        raise SyncNotReady(
-            f"{linkable_but_unlinked:,} project(s) have a record_label matching a known label "
-            "but no label_id. Change detection no longer re-derives albums when a label "
-            "changes, so a rename would not reach them. Run scripts/backfill_labels.py first."
-        )
-
-
 async def plan_run() -> PlanResult:
     """Detect what changed and write it to the ledger. Idempotent per run via the unique index."""
     async with async_session_factory() as db:
@@ -192,8 +160,6 @@ async def plan_run() -> PlanResult:
             raise SyncNotReady(
                 f"run {open_run.id} is still draining; finish or fail it before planning another"
             )
-
-        await _check_labels_backfilled(db)
 
         state = await ensure_import_state(db)
         since = state.last_dump_sync_at

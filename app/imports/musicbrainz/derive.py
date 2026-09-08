@@ -472,7 +472,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                             release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
                             project_type=project_type, release_date=release_date,
                             artist_credit_id=rg["artist_credit"],
-                            record_label=(label_by_release.get(rel_id) or (None, None))[0],
+                            label_name=(label_by_release.get(rel_id) or (None, None))[0],
                             label_mbid=(label_by_release.get(rel_id) or (None, None))[1],
                             barcode=(rel.get("barcode") or None),
                             expected_track_count=(expected_by_release.get(rel_id) or None),

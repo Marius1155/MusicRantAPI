@@ -3,7 +3,7 @@ from datetime import datetime
 
 from sqlalchemy import BigInteger, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, desc, text
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.mixins import SearchableMixin
@@ -149,12 +149,15 @@ class Project(SearchableMixin, Base):
     project_type: Mapped[ProjectType] = mapped_column(
         SQLEnum(ProjectType, name="projecttype"), index=True
     )
-    # Kept in step with labels.name so reads never need a join; a rename updates it
-    # in place (incremental.refresh_label_name) instead of re-deriving the album.
-    record_label: Mapped[str | None] = mapped_column(String(500), index=True)
     label_id: Mapped[int | None] = mapped_column(
         ForeignKey("labels.id", ondelete="SET NULL"), index=True
     )
+    # lazy="joined", not the default. Lazy loading a relationship under asyncio raises
+    # MissingGreenlet at runtime, so this has to be eager - and making it eager *here*
+    # rather than per-query means no future code path can forget it. The cost is a LEFT
+    # JOIN to a 348k-row table that stays cached; the detail endpoint already joins
+    # artists (1.9M) and songs (28M).
+    label: Mapped["Label | None"] = relationship(lazy="joined")
     barcode: Mapped[str | None] = mapped_column(String(20))  # UPC/EAN from the chosen release; used for lazy Apple album lookups
     # Last time we queried Apple Music for this album's link (null = never). Same 30-day gating as Song.
     apple_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -192,6 +195,17 @@ class Project(SearchableMixin, Base):
 
     is_featured: Mapped[bool] = mapped_column(default=False, index=True)
     featured_message: Mapped[str] = mapped_column(Text, default="")
+
+
+    @property
+    def record_label(self) -> str | None:
+        """The label's name, read through the relationship.
+
+        Was a varchar copied onto every project, which meant a rename could only reach us
+        by re-deriving every album on that label - half of the 2026-09-07 run. Kept as the
+        property name so the API response and the mobile client are unchanged.
+        """
+        return self.label.name if self.label else None
 
 
 class ProjectArtist(Base):

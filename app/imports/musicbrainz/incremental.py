@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import select, update, update as sa_update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.database import async_session_factory, mirror_session_factory
@@ -133,14 +133,12 @@ async def derive_labels(mbids: list[str]) -> int:
 
     This is what replaces the `label` branch of release-group change detection. That branch
     re-derived every album on a changed label - 538,969 of 1,088,374 release groups on the
-    2026-09-07 run, half the work - to update one cached string. Here a rename is one UPDATE
-    of the label plus one indexed UPDATE of the projects that point at it.
+    2026-09-07 run, half the work - because the name was copied onto every project row.
 
-    Only the *name* propagates, because it is the only label attribute we store. A change to
-    a label's area, type or founding date updates the labels row and touches nothing else,
-    which is exactly the fan-out we wanted gone.
+    Now the name lives in one place, so applying a change touches exactly one row and no
+    album at all, whatever changed about the label.
 
-    Returns the number of projects whose cached name was corrected.
+    Returns the number of labels updated.
     """
     if not mbids:
         return 0
@@ -151,27 +149,15 @@ async def derive_labels(mbids: list[str]) -> int:
     if not rows:
         return 0
 
-    touched = 0
     async with async_session_factory() as session:
         async with session.begin():
-            for row in rows:
-                gid, name = row["gid"], row["name"]
-                label_id = await session.scalar(
-                    pg_insert(Label)
-                    .values(musicbrainz_id=gid, name=name)
-                    .on_conflict_do_update(
-                        index_elements=["musicbrainz_id"], set_={"name": name}
-                    )
-                    .returning(Label.id)
+            await session.execute(
+                pg_insert(Label)
+                .values([{"musicbrainz_id": r["gid"], "name": r["name"]} for r in rows])
+                .on_conflict_do_update(
+                    index_elements=["musicbrainz_id"],
+                    set_={"name": pg_insert(Label).excluded.name},
                 )
-                # Only the rows actually out of date, so a no-op label edit writes nothing.
-                res = await session.execute(
-                    sa_update(Project)
-                    .where(Project.label_id == label_id, Project.record_label.is_distinct_from(name))
-                    .values(record_label=name)
-                )
-                touched += res.rowcount or 0
-
-    if touched:
-        logger.info("labels: %d project(s) had their cached label name corrected", touched)
-    return touched
+            )
+    logger.info("labels: %d updated", len(rows))
+    return len(rows)

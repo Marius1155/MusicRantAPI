@@ -67,7 +67,7 @@ class ParsedProject:
     project_type: str           # "ALBUM" / "EP" / "SINGLE"
     release_date: str | None
     artist_credit_id: int
-    record_label: str | None
+    label_name: str | None          # only used to upsert the Label row, never stored on the project
     label_mbid: str | None = None   # MusicBrainz gid of that label; keys the labels row
     barcode: str | None = None              # UPC/EAN from chosen release (Apple album lookups)
     expected_track_count: int | None = None  # declared tracklist length (None = unknown)
@@ -302,13 +302,12 @@ async def upsert_project(
     valid_tracks = [t for t in parsed.tracks]
     total_length = sum(t.length or 0 for t in valid_tracks)
 
-    # record_label stays alongside label_id on purpose: every read path and the API response
-    # keep working unchanged, with no join and no client release. The varchar is dropped in a
-    # later migration once label_id is backfilled and verified.
+    # The project stores only the id. The name lives on the labels row, so a rename is one
+    # UPDATE there and no album is touched at all.
     label_id = None
-    if parsed.label_mbid and parsed.record_label:
+    if parsed.label_mbid and parsed.label_name:
         label_id = await upsert_label(
-            session, parsed.label_mbid, parsed.record_label,
+            session, parsed.label_mbid, parsed.label_name,
             label_cache if label_cache is not None else {},
         )
 
@@ -320,7 +319,6 @@ async def upsert_project(
         "release_date": parsed.release_date or "",
         "number_of_songs": len(valid_tracks),
         "length": total_length,
-        "record_label": parsed.record_label,
         "label_id": label_id,
         "search_text": parsed.search_text,
     }
@@ -330,7 +328,6 @@ async def upsert_project(
         "release_date": parsed.release_date or "",
         "number_of_songs": len(valid_tracks),
         "length": total_length,
-        "record_label": parsed.record_label,
         "label_id": label_id,
         "search_text": parsed.search_text,
     }

@@ -292,50 +292,22 @@ def test_labels_are_keyed_on_the_mbid_not_the_name():
     assert not Label.__table__.c.name.unique
 
 
-def test_planning_refuses_while_a_known_label_is_unlinked():
-    """With the label branch gone, a rename propagates through projects.label_id. If that is
-    null the propagation reaches nothing and the change is silently lost as the watermark
-    moves past it - so planning must hard-stop rather than warn."""
-    import asyncio as aio
+def test_the_label_name_lives_in_exactly_one_place():
+    """Project has no record_label column any more - only label_id and a property reading
+    through the relationship. If the name were copied back onto projects, a rename would once
+    again mean touching every album on that label, which is the whole thing we removed."""
+    from app.models.music import Project
 
-    from app.services import dump_sync
-
-    class _DB:
-        async def scalar(self, *_a, **_kw):
-            return 1234        # projects with a record_label but no label_id
-
-    try:
-        aio.run(dump_sync._check_labels_backfilled(_DB()))
-    except dump_sync.SyncNotReady as exc:
-        assert "backfill_labels" in str(exc)
-    else:
-        raise AssertionError("planning should refuse while label_id is unpopulated")
-
-
-def test_planning_proceeds_once_everything_is_linked():
-    import asyncio as aio
-
-    from app.services import dump_sync
-
-    class _DB:
-        async def scalar(self, *_a, **_kw):
-            return 0
-
-    aio.run(dump_sync._check_labels_backfilled(_DB()))   # must not raise
-
-
-def test_the_guard_ignores_projects_whose_label_no_longer_exists():
-    """A cached name matching no label we track cannot miss a rename - there is no label left
-    to rename. 14 of 2,849,106 projects were in that state after the first backfill
-    (MusicBrainz deleted or merged those labels); blocking on them would wedge planning
-    forever over rows that carry no risk. The guard must test 'linkable but unlinked', not
-    'unlinked'.
-    """
-    import inspect
-
-    from app.services import dump_sync
-
-    src = inspect.getsource(dump_sync._check_labels_backfilled)
-    assert "exists()" in src and "Label.name == Project.record_label" in src, (
-        "the guard must only count projects whose label we still track"
+    assert "record_label" not in Project.__table__.c, (
+        "record_label is a stored column again - a rename would have to fan out"
     )
+    assert "label_id" in Project.__table__.c
+    assert isinstance(Project.record_label, property)
+
+
+def test_the_label_relationship_is_eagerly_loaded():
+    """Lazy loading a relationship under asyncio raises MissingGreenlet at runtime. Declaring
+    it eager on the model means no query path can forget to load it."""
+    from app.models.music import Project
+
+    assert Project.__mapper__.relationships["label"].lazy == "joined"
