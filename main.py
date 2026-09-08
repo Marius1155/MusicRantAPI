@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.admin import router as admin_router
 from app.api.app_config import router as app_config_router
 from app.api.artists import router as artists_router
 from app.api.auth import router as auth_router
@@ -73,6 +74,7 @@ app.include_router(notifications_router)
 app.include_router(relationships_router)
 app.include_router(bookmarks_router)
 app.include_router(reports_router)
+app.include_router(admin_router)
 app.include_router(links_router)
 app.include_router(feed_router)
 app.include_router(search_router)

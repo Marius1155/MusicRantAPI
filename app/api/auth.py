@@ -73,6 +73,7 @@ from app.services.devices import (
 )
 from app.models.mixins import build_search_text
 from app.models.user import SubscriptionTier, User, UserRole
+from app.services import moderation
 from app.schemas.auth import (
     USERNAME_MAX,
     USERNAME_MIN,
@@ -110,6 +111,13 @@ _bearer_optional = HTTPBearer(auto_error=False)
 
 # Dependencies
 
+def _suspension_message(user: User) -> str:
+    """Tell a suspended user when they get back in, so support doesn't have to."""
+    if user.suspended_until is None:
+        return "Your account is suspended."
+    return f"Your account is suspended until {user.suspended_until:%d %b %Y, %H:%M} UTC."
+
+
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(_bearer),
     db: AsyncSession = Depends(get_db),
@@ -131,9 +139,15 @@ async def get_current_user(
     if user is None or not user.is_active:
         raise exc
     if user.is_suspended:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Your account is suspended."
-        )
+        # A timed suspension ends on its own; the first request after it expires clears the flag.
+        if moderation.suspension_expired(user):
+            moderation.clear_suspension(user)
+            await db.commit()
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_suspension_message(user),
+            )
     return user
 
 
@@ -152,8 +166,13 @@ async def get_current_user_optional(
         user = await db.get(User, int(payload["sub"]))
     except (jwt.PyJWTError, KeyError, ValueError):
         return None
-    if user is None or not user.is_active or user.is_suspended:
+    if user is None or not user.is_active:
         return None
+    if user.is_suspended:
+        if not moderation.suspension_expired(user):
+            return None
+        moderation.clear_suspension(user)
+        await db.commit()
     return user
 
 
@@ -175,6 +194,14 @@ def require_pro(current_user: User = Depends(get_current_user)) -> User:
             detail="This feature requires DEAFENING.",
         )
     return current_user
+
+
+def require_premium_or_staff(current_user: User = Depends(get_current_user)) -> User:
+    """Contributor routes that staff also need. An admin replacing a rejected cover shouldn't
+    have to hold a subscription to do their job."""
+    if current_user.role in (UserRole.ADMIN, UserRole.SUPERUSER):
+        return current_user
+    return require_premium(current_user)
 
 
 def require_staff(current_user: User = Depends(get_current_user)) -> User:

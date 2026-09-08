@@ -175,22 +175,123 @@ def test_best_effort_does_not_hide_other_errors(monkeypatch):
 
 # --- query path -------------------------------------------------------------
 
+def _stub_multi_search(monkeypatch, hits_by_type):
+    """Answer meili.multi_search from {content_type: [scores]}, recording the queries sent."""
+    from app.search import fts
+
+    monkeypatch.setattr(settings, "MEILISEARCH_URL", "http://stub:7700")
+    sent = []
+
+    async def fake_multi_search(queries):
+        sent.extend(queries)
+        results = []
+        for query, (content_type, _) in zip(queries, fts.MUSIC_TARGETS):
+            scores = hits_by_type.get(content_type, [])[: query["limit"]]
+            results.append({"hits": [
+                {"content_type": content_type, "entity_id": i, "_rankingScore": score}
+                for i, score in enumerate(scores)
+            ]})
+        return results
+
+    monkeypatch.setattr(meili, "multi_search", fake_multi_search)
+    return sent
+
+
 def test_music_search_uses_the_index_when_configured(monkeypatch):
     """search_music must return (content_type, id) pairs whichever backend answers, because
     services.search hydrates from Postgres on that contract."""
     from app.search import fts
 
-    monkeypatch.setattr(settings, "MEILISEARCH_URL", "http://stub:7700")
-
-    async def fake_search(index, query, **kw):
-        assert index == meili.CATALOG_INDEX
-        assert kw["distinct"] == "dedup_key"      # blended search dedupes
-        return [{"content_type": "songs", "entity_id": 7},
-                {"content_type": "projects", "entity_id": 9}]
-
-    monkeypatch.setattr(meili, "search", fake_search)
+    _stub_multi_search(monkeypatch, {"songs": [0.9], "projects": [0.8]})
     got = asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
-    assert got == [("songs", 7), ("projects", 9)]
+    assert got == [("songs", 0), ("projects", 0)]
+
+
+def test_blended_search_queries_every_type_once(monkeypatch):
+    """One filtered query per music type, in a single round trip."""
+    from app.search import fts
+
+    sent = _stub_multi_search(monkeypatch, {})
+    asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
+
+    assert len(sent) == len(fts.MUSIC_TARGETS)
+    assert [q["filter"] for q in sent] == [
+        f"content_type = {ct}" for ct, _ in fts.MUSIC_TARGETS
+    ]
+    # Without a comparable score there is nothing to order a merge round by.
+    assert all(q["showRankingScore"] for q in sent)
+
+
+def test_only_the_dump_derived_types_dedupe(monkeypatch):
+    """Songs and albums collapse near-duplicates; artists and user-created rows must not,
+    or two distinct rows sharing a name would hide each other."""
+    from app.search import fts
+
+    sent = _stub_multi_search(monkeypatch, {})
+    asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
+    distinct = {ct: q.get("distinct") for (ct, _), q in zip(fts.MUSIC_TARGETS, sent)}
+
+    assert distinct["songs"] == "dedup_key"
+    assert distinct["projects"] == "dedup_key"
+    for content_type in ("artists", "music_videos", "performance_videos",
+                         "events", "event_series"):
+        assert distinct[content_type] is None
+
+
+def test_a_rare_type_survives_a_page_full_of_songs(monkeypatch):
+    """The regression this quota exists for: a music video scoring below every same-titled
+    song used to land around rank 100, so it never reached the first page."""
+    from app.search import fts
+
+    _stub_multi_search(monkeypatch, {
+        "songs": [0.9] * 50,        # 50 identically-titled songs, all outranking the video
+        "music_videos": [0.4],
+    })
+    page = asyncio.run(fts.search_music(None, "abracadabra", limit=20, offset=0))
+
+    # It lands in the first round (6 songs + the video), not at rank 100.
+    assert page.index(("music_videos", 0)) == 6
+    # Still relevance-ordered within that round, so the better-scoring songs come first.
+    assert page[0] == ("songs", 0)
+    # The rest of the page is songs, because nothing else matched - a quota reserves a turn,
+    # it does not hold slots empty.
+    assert sum(1 for content_type, _ in page if content_type == "songs") == 19
+
+
+def test_one_type_alone_still_fills_the_page(monkeypatch):
+    """Quotas must not shrink a page: types with no hits contribute nothing to a round, so
+    a songs-only query returns 20 songs rather than the 6 a fixed slot count would give."""
+    from app.search import fts
+
+    _stub_multi_search(monkeypatch, {"songs": [0.9] * 100})
+    page = asyncio.run(fts.search_music(None, "vogue", limit=20, offset=0))
+
+    assert len(page) == 20
+    assert {content_type for content_type, _ in page} == {"songs"}
+
+
+def test_paging_does_not_repeat_or_skip(monkeypatch):
+    """Page 2 must continue the same merged ordering, since the merge is recomputed per
+    request rather than carried in a cursor."""
+    from app.search import fts
+
+    hits = {"songs": [0.9] * 40, "projects": [0.8] * 40, "music_videos": [0.4] * 5}
+    _stub_multi_search(monkeypatch, hits)
+
+    first = asyncio.run(fts.search_music(None, "q", limit=20, offset=0))
+    second = asyncio.run(fts.search_music(None, "q", limit=20, offset=20))
+
+    assert len(first) == len(second) == 20
+    assert not set(first) & set(second)
+
+
+def test_deep_offsets_stay_bounded(monkeypatch):
+    """A deep offset must not turn into an unbounded per-type fetch."""
+    from app.search import fts
+
+    sent = _stub_multi_search(monkeypatch, {})
+    asyncio.run(fts.search_music(None, "q", limit=20, offset=100_000))
+    assert all(q["limit"] == fts._MAX_POOL_PER_TYPE for q in sent)
 
 
 def test_the_artist_picker_does_not_dedupe(monkeypatch):

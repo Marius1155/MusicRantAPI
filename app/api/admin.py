@@ -1,0 +1,343 @@
+"""Staff-only account tools: find a user, suspend or close them, change a role, read the log.
+
+Content moderation lives with the content it moderates (covers.py, reports.py, song_merges.py);
+this module owns the user record itself plus the overview that ties the queues together.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import require_staff
+from app.core.database import get_db
+from app.core.redis import revoke_all_refresh_tokens
+from app.models.media import Cover, CoverStatus
+from app.models.moderation import AdminAction
+from app.models.social import MergeStatus, Report, ReportStatus, SongMergeRequest
+from app.models.user import SubscriptionStatus, User, UserRole
+from app.schemas.admin import (
+    AdminActionListResponse,
+    AdminActionResponse,
+    AdminOverviewResponse,
+    AdminUserListResponse,
+    AdminUserResponse,
+    CloseAccountRequest,
+    RoleChangeRequest,
+    SuspendRequest,
+)
+from app.services import moderation
+from app.workers.notification_tasks import enqueue_push
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["admin"])
+
+
+def _notify(user_id: int | None, title: str, body: str, data: dict) -> None:
+    """Best-effort push; an admin action never fails because the broker hiccuped."""
+    if not user_id:
+        return
+    try:
+        enqueue_push(user_id, title, body, data)
+    except Exception:  # pragma: no cover - fire-and-forget
+        logger.warning("admin action push failed for user %s", user_id)
+
+
+def _user_row(user: User, names: dict[int, str]) -> AdminUserResponse:
+    source = moderation.premium_source(user)
+    return AdminUserResponse(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        profile_picture=user.profile_picture,
+        role=user.role,
+        created_at=user.created_at,
+        is_active=user.is_active,
+        is_verified=user.is_verified,
+        is_suspended=user.is_suspended,
+        suspended_until=user.suspended_until,
+        suspended_at=user.suspended_at,
+        suspension_reason=user.suspension_reason,
+        suspended_by_id=user.suspended_by_id,
+        suspended_by_username=names.get(user.suspended_by_id),
+        deleted_at=user.deleted_at,
+        closed_reason=user.closed_reason,
+        subscription_tier=user.subscription_tier,
+        subscription_status=user.subscription_status,
+        subscription_expires_at=user.subscription_expires_at,
+        is_founder=user.is_founder,
+        premium_source=source,
+        premium_source_label=moderation.PREMIUM_SOURCE_LABELS[source],
+        comped_by_id=user.comped_by_id,
+        comped_by_username=names.get(user.comped_by_id),
+        comped_at=user.comped_at,
+        comp_reason=user.comp_reason,
+        last_purchase_price=user.last_purchase_price,
+        last_purchase_currency=user.last_purchase_currency,
+        purchase_offer_code=user.purchase_offer_code,
+        followers_count=user.followers_count,
+        reviews_count=user.reviews_count,
+    )
+
+
+async def _get_user(user_id: int, db: AsyncSession) -> User:
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found.")
+    return user
+
+
+async def _respond(user: User, db: AsyncSession) -> AdminUserResponse:
+    names = await moderation.usernames(db, {user.suspended_by_id, user.comped_by_id})
+    return _user_row(user, names)
+
+
+@router.get("/admin/overview", response_model=AdminOverviewResponse)
+async def overview(
+    _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db),
+):
+    """Queue depths for the admin home screen, so staff know what needs attention."""
+    from app.api.reports import DATA_TYPES, MODERATION_TYPES
+
+    async def count(model, *where):
+        return await db.scalar(select(func.count()).select_from(model).where(*where)) or 0
+
+    return AdminOverviewResponse(
+        pending_covers=await count(Cover, Cover.status == CoverStatus.PENDING),
+        pending_moderation_reports=await count(
+            Report, Report.status == ReportStatus.PENDING,
+            Report.content_type.in_(MODERATION_TYPES),
+        ),
+        pending_data_reports=await count(
+            Report, Report.status == ReportStatus.PENDING,
+            Report.content_type.in_(DATA_TYPES),
+        ),
+        pending_song_merges=await count(
+            SongMergeRequest, SongMergeRequest.status == MergeStatus.PENDING,
+        ),
+        suspended_users=await count(User, User.is_suspended.is_(True)),
+        comped_users=await count(
+            User, User.subscription_status == SubscriptionStatus.COMPED,
+        ),
+    )
+
+
+# Users
+
+@router.get("/admin/users", response_model=AdminUserListResponse)
+async def search_users(
+    q: str | None = Query(None, min_length=1, max_length=100),
+    suspended: bool | None = Query(None),
+    comped: bool | None = Query(None),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Find an account by the start of its username or email, or by exact id. No query = newest
+    first, which makes the filters usable on their own ("show me everyone I've comped")."""
+    where = []
+    if q:
+        # Prefix, not substring: lower(username)/lower(email) are indexed, and a leading
+        # wildcard would throw that away and seq-scan the whole users table.
+        prefix = f"{q.lower()}%"
+        matches = [
+            func.lower(User.username).like(prefix),
+            func.lower(User.email).like(prefix),
+        ]
+        if q.isdigit():
+            matches.append(User.id == int(q))
+        where.append(or_(*matches))
+    if suspended is not None:
+        where.append(User.is_suspended.is_(suspended))
+    if comped is not None:
+        comp = User.subscription_status == SubscriptionStatus.COMPED
+        where.append(comp if comped else ~comp)
+
+    total = await db.scalar(select(func.count()).select_from(User).where(*where)) or 0
+    rows = (await db.execute(
+        select(User).where(*where).order_by(User.id.desc()).limit(limit).offset(offset)
+    )).scalars().all()
+    names = await moderation.usernames(
+        db, {u.suspended_by_id for u in rows} | {u.comped_by_id for u in rows}
+    )
+    return AdminUserListResponse(
+        items=[_user_row(u, names) for u in rows], total=total, limit=limit, offset=offset,
+    )
+
+
+@router.get("/admin/users/{user_id}", response_model=AdminUserResponse)
+async def user_detail(
+    user_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db),
+):
+    return await _respond(await _get_user(user_id, db), db)
+
+
+@router.post("/admin/users/{user_id}/suspend", response_model=AdminUserResponse)
+async def suspend_user(
+    user_id: int,
+    body: SuspendRequest,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Suspend an account for a fixed window (or permanently) and kill its sessions."""
+    user = await _get_user(user_id, db)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't suspend yourself.")
+    if user.role == UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Superusers can't be suspended.")
+    if user.role != UserRole.USER and admin.role != UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a superuser can suspend staff.")
+
+    until = moderation.apply_suspension(user, admin.id, body.duration, body.reason)
+    moderation.log_action(
+        db, admin.id, "user.suspend", "users", user.id,
+        f"{body.duration}{f' - {body.reason}' if body.reason else ''}",
+    )
+    await db.commit()
+    await revoke_all_refresh_tokens(user_id)  # kill sessions immediately
+    await db.refresh(user)
+
+    ends = "permanently" if until is None else f"until {until:%d %b %Y}"
+    _notify(
+        user.id, "Your account is suspended",
+        f"Your account has been suspended {ends}."
+        + (f" Reason: {body.reason}" if body.reason else ""),
+        {"type": "account_suspended", "duration": body.duration},
+    )
+    return await _respond(user, db)
+
+
+@router.post("/admin/users/{user_id}/unsuspend", response_model=AdminUserResponse)
+async def unsuspend_user(
+    user_id: int,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _get_user(user_id, db)
+    if not user.is_suspended:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That account isn't suspended.")
+    moderation.clear_suspension(user)
+    moderation.log_action(db, admin.id, "user.unsuspend", "users", user.id)
+    await db.commit()
+    await db.refresh(user)
+    _notify(
+        user.id, "Your account is back",
+        "Your suspension has been lifted. Welcome back.",
+        {"type": "account_unsuspended"},
+    )
+    return await _respond(user, db)
+
+
+@router.post("/admin/users/{user_id}/close", response_model=AdminUserResponse)
+async def close_account(
+    user_id: int,
+    body: CloseAccountRequest,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Close an account the way a user-requested deletion does: deactivate, stamp deleted_at
+    (the purge job takes the PII after the grace window) and revoke every session."""
+    user = await _get_user(user_id, db)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't close your own account here.")
+    if user.role == UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Superusers can't be closed.")
+    if user.deleted_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That account is already closed.")
+
+    user.is_active = False
+    user.deleted_at = datetime.now(timezone.utc)
+    user.closed_by_id = admin.id
+    user.closed_reason = body.reason
+    moderation.log_action(db, admin.id, "user.close", "users", user.id, body.reason)
+    await db.commit()
+    await revoke_all_refresh_tokens(user_id)
+    await db.refresh(user)
+    return await _respond(user, db)
+
+
+@router.post("/admin/users/{user_id}/reopen", response_model=AdminUserResponse)
+async def reopen_account(
+    user_id: int,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Undo a close, while the grace window means there is still an account to restore."""
+    user = await _get_user(user_id, db)
+    if user.deleted_at is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That account isn't closed.")
+    user.is_active = True
+    user.deleted_at = None
+    user.closed_by_id = None
+    user.closed_reason = None
+    moderation.log_action(db, admin.id, "user.reopen", "users", user.id)
+    await db.commit()
+    await db.refresh(user)
+    return await _respond(user, db)
+
+
+@router.put("/admin/users/{user_id}/role", response_model=AdminUserResponse)
+async def set_role(
+    user_id: int,
+    body: RoleChangeRequest,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Promote or demote. Superuser-only: handing out moderation powers is not a moderator call."""
+    if admin.role != UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a superuser can change roles.")
+    user = await _get_user(user_id, db)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't change your own role.")
+    user.role = body.role
+    moderation.log_action(db, admin.id, "user.role", "users", user.id, body.role.value)
+    await db.commit()
+    await db.refresh(user)
+    return await _respond(user, db)
+
+
+# Audit log
+
+@router.get("/admin/audit", response_model=AdminActionListResponse)
+async def audit_log(
+    target_type: str | None = Query(None, max_length=50),
+    target_id: int | None = Query(None, ge=1),
+    admin_id: int | None = Query(None, ge=1),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Newest first. Filterable by target so a user's page can show its own history."""
+    where = []
+    if target_type:
+        where.append(AdminAction.target_type == target_type)
+    if target_id:
+        where.append(AdminAction.target_id == target_id)
+    if admin_id:
+        where.append(AdminAction.admin_id == admin_id)
+
+    total = await db.scalar(select(func.count()).select_from(AdminAction).where(*where)) or 0
+    rows = (await db.execute(
+        select(AdminAction).where(*where)
+        .order_by(AdminAction.created_at.desc(), AdminAction.id.desc())
+        .limit(limit).offset(offset)
+    )).scalars().all()
+    names = await moderation.usernames(db, {r.admin_id for r in rows})
+    return AdminActionListResponse(
+        items=[
+            AdminActionResponse(
+                id=r.id, admin_id=r.admin_id, admin_username=names.get(r.admin_id),
+                action=r.action, target_type=r.target_type, target_id=r.target_id,
+                detail=r.detail, created_at=r.created_at,
+            )
+            for r in rows
+        ],
+        total=total, limit=limit, offset=offset,
+    )

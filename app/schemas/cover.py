@@ -37,9 +37,3 @@ class CoverResponse(BaseModel):
     secondary_color_dark_text: str
     secondary_color_dark_star: str
 
-
-class PendingCoversResponse(BaseModel):
-    items: list[CoverResponse]
-    total: int
-    limit: int
-    offset: int

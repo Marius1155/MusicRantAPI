@@ -10,11 +10,23 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import SubscriptionStatus, SubscriptionTier, User, UserRole
 from app.schemas.subscription import CompGrantRequest, SubscriptionStateResponse
+from app.services import moderation
 from app.workers.notification_tasks import enqueue_push
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["subscriptions"])
+
+
+def _clear_comp(user: User) -> None:
+    """Drop a comp back to free, including its audit trail fields."""
+    user.subscription_tier = SubscriptionTier.FREE
+    user.subscription_status = SubscriptionStatus.NONE
+    user.subscription_expires_at = None
+    user.comped_by_id = None
+    user.comped_at = None
+    user.comp_reason = None
+
 
 # statuses that represent a real paid entitlement; never clobber these with a comp
 _PAID_STATUSES = (SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING)
@@ -57,6 +69,13 @@ async def grant_comp(
     user.subscription_status = SubscriptionStatus.COMPED
     user.subscription_expires_at = body.expires_at  # None = lifetime
     user.comped_by_id = admin.id
+    user.comped_at = datetime.now(timezone.utc)
+    user.comp_reason = body.reason
+    moderation.log_action(
+        db, admin.id, "comp.grant", "users", user.id,
+        f"{body.tier} {'lifetime' if body.lifetime else f'until {body.expires_at:%Y-%m-%d}'}"
+        + (f" - {body.reason}" if body.reason else ""),
+    )
     await db.commit()
     await db.refresh(user)
 
@@ -88,10 +107,8 @@ async def revoke_comp(
             detail="Only the granting admin or a superuser can revoke this comp.",
         )
 
-    user.subscription_tier = SubscriptionTier.FREE
-    user.subscription_status = SubscriptionStatus.NONE
-    user.subscription_expires_at = None
-    user.comped_by_id = None
+    _clear_comp(user)
+    moderation.log_action(db, admin.id, "comp.revoke", "users", user.id)
     await db.commit()
     await db.refresh(user)
 
@@ -164,6 +181,16 @@ def _grant_entitlement(user: User, event: dict, *, set_founder: bool) -> bool:
     )
     user.subscription_expires_at = _ms_to_dt(event.get("expiration_at_ms"))
     user.comped_by_id = None  # a real purchase supersedes any admin comp
+    user.comped_at = None
+    user.comp_reason = None
+    # what they actually paid; drives the full-price / discounted split in the admin list
+    price = event.get("price_in_purchased_currency")
+    if price is None:
+        price = event.get("price")
+    if price is not None:
+        user.last_purchase_price = float(price)
+        user.last_purchase_currency = event.get("currency")
+    user.purchase_offer_code = event.get("offer_code") or None
     if set_founder and not user.is_founder and _is_founder_purchase(event):
         user.is_founder = True  # set once, never unset
     return True

@@ -38,6 +38,34 @@ MUSIC_TARGETS = [
     ("event_series", EventSeries),
 ]
 
+# How many rows of a type may appear before every other matching type has had its turn.
+#
+# Without this a single type owns the page. Relevance ties are broken by popularity_score,
+# and the catalog holds dozens of songs per title while a music video or event is one
+# user-created row sitting at 0.0 - so "Abracadabra" put its music video at rank ~100,
+# behind every same-named song and album. The numbers are a page of 20 split by how much of
+# the catalog each type actually is: songs and albums dominate because they should, but they
+# can no longer bury the rest.
+MUSIC_QUOTA = {
+    "songs": 6,
+    "projects": 5,
+    "artists": 2,
+    "music_videos": 2,
+    "performance_videos": 2,
+    "events": 2,
+    "event_series": 1,
+}
+
+# Only the MusicBrainz-derived types collapse near-duplicates. The catalog carries "Vogue"
+# 26 times so a blended page wants one of them, but artists and the user-created types must
+# not dedupe: two artists can share a name, and two events or performances sharing one are
+# different rows, so collapsing would hide a row the user is looking for. This matches what
+# the single-type pickers already do (see search_artists and _single_type).
+_DEDUP_TYPES = {"songs", "projects"}
+
+# Ceiling on hits pulled per type, so a deep offset cannot turn into an unbounded fetch.
+_MAX_POOL_PER_TYPE = 200
+
 
 # Meilisearch-backed catalog search.
 #
@@ -150,12 +178,57 @@ async def search(
     return await run(fuzzy=True)
 
 
+async def _blended_catalog_ids(
+    query: str, *, limit: int, offset: int
+) -> list[tuple[str, int]]:
+    """(content_type, id) across every music type, relevance-ordered but quota-merged.
+
+    One filtered query per type in a single round trip, then merged in rounds: a type's
+    first MUSIC_QUOTA[type] hits land in round 0, the next in round 1, and so on, with each
+    round ordered by the engine's own relevance score. Because all seven queries hit the
+    same index, those scores are directly comparable, so ordering within a round is the
+    ranking Meilisearch would have produced anyway - the rounds only stop one type from
+    taking every slot.
+
+    Types with few or no hits simply contribute less to each round, so a query matching
+    only songs still returns a full page of songs rather than a short one.
+    """
+    need = offset + limit
+    per_type = min(need, _MAX_POOL_PER_TYPE)
+    results = await meili.multi_search([
+        {
+            "indexUid": meili.CATALOG_INDEX,
+            "q": query,
+            "limit": per_type,
+            "filter": f"content_type = {content_type}",
+            # Needed to order a round: without it hits carry no cross-query comparable score.
+            "showRankingScore": True,
+            **({"distinct": "dedup_key"} if content_type in _DEDUP_TYPES else {}),
+        }
+        for content_type, _ in MUSIC_TARGETS
+    ])
+
+    ranked: list[tuple[int, float, str, int]] = []
+    for (content_type, _), result in zip(MUSIC_TARGETS, results):
+        quota = MUSIC_QUOTA.get(content_type, 1)
+        for position, hit in enumerate(result.get("hits", [])):
+            # Negated so a plain ascending sort puts the better score first.
+            ranked.append(
+                (position // quota, -hit.get("_rankingScore", 0.0),
+                 content_type, hit["entity_id"])
+            )
+    # Sorting on (round, score) only: ties keep MUSIC_TARGETS order because the sort is
+    # stable, which makes paging deterministic across requests.
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    return [(content_type, entity_id) for _, _, content_type, entity_id in ranked[offset:need]]
+
+
 async def search_music(
     session: AsyncSession, query: str, *, limit: int = DEFAULT_LIMIT, offset: int = 0
 ) -> list[tuple[str, int]]:
     """Blended catalog search: (content_type, id) ranked across all music types."""
     if meili.enabled():
-        return await _catalog_ids(query, limit=limit, offset=offset)
+        return await _blended_catalog_ids(query, limit=limit, offset=offset)
     return await _search_music_postgres(session, query, limit=limit, offset=offset)
 
 

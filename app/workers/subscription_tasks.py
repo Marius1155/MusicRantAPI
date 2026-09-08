@@ -15,6 +15,7 @@ from app.core.database import async_session_factory
 from app.core.redis import mark_once
 from app.integrations.email import send_trial_ending_email
 from app.models.user import SubscriptionStatus, SubscriptionTier, User
+from app.services import moderation
 from app.workers.celery_app import celery_app, run_async
 from app.workers.notification_tasks import enqueue_push
 
@@ -46,6 +47,8 @@ async def _expire_comped_subscriptions() -> None:
             user.subscription_status = SubscriptionStatus.NONE
             user.subscription_expires_at = None
             user.comped_by_id = None
+            user.comped_at = None
+            user.comp_reason = None
 
         if users:
             await session.commit()
@@ -106,3 +109,40 @@ async def _notify_expiring_trials() -> None:
 
     if sent:
         logger.info("Sent %d trial-ending reminder(s)", sent)
+
+
+@celery_app.task(name="app.workers.subscription_tasks.lift_expired_suspensions")
+def lift_expired_suspensions() -> None:
+    run_async(_lift_expired_suspensions())
+
+
+async def _lift_expired_suspensions() -> None:
+    """Clear timed suspensions whose window has passed.
+
+    get_current_user already lifts one the moment its owner comes back, so this exists for the
+    users who don't: without it a served-out suspension sits in the admin lists forever.
+    """
+    now = datetime.now(timezone.utc)
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(User).where(
+                User.is_suspended.is_(True),
+                User.suspended_until.is_not(None),
+                User.suspended_until <= now,
+            )
+        )
+        users = result.scalars().all()
+        for user in users:
+            moderation.clear_suspension(user)
+        if users:
+            await session.commit()
+            for user in users:
+                try:
+                    enqueue_push(
+                        user.id, "Your account is back",
+                        "Your suspension has ended. Welcome back.",
+                        {"type": "account_unsuspended"},
+                    )
+                except Exception:  # pragma: no cover - fire-and-forget
+                    logger.warning("unsuspend push failed for user %s", user.id)
+            logger.info("Lifted %d expired suspension(s)", len(users))

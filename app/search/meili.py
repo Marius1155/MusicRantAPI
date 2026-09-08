@@ -226,6 +226,18 @@ async def search(
     return (payload or {}).get("hits", [])
 
 
+async def multi_search(queries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run several searches in one round trip; results come back in the order given.
+
+    The blended music search needs one query per content_type rather than a single
+    unfiltered one, so that no type can crowd the others off the page - see
+    fts._blended_catalog_ids. Doing that as seven sequential requests would pay the
+    round trip seven times.
+    """
+    payload = await _request("POST", "/multi-search", json={"queries": queries})
+    return (payload or {}).get("results", [])
+
+
 async def add_documents(index: str, docs: list[dict[str, Any]]) -> Any:
     """Upsert documents. Meilisearch queues the task and returns immediately."""
     if not docs:

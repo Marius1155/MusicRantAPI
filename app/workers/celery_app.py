@@ -78,6 +78,10 @@ celery_app.conf.update(
                 "task": "app.workers.subscription_tasks.expire_comped_subscriptions",
                 "schedule": crontab(hour=3, minute=45),
             },
+            "lift-expired-suspensions": {
+                "task": "app.workers.subscription_tasks.lift_expired_suspensions",
+                "schedule": crontab(minute="*/30"),
+            },
             "notify-expiring-trials": {
                 "task": "app.workers.subscription_tasks.notify_expiring_trials",
                 "schedule": crontab(hour=16, minute=0),

@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -89,8 +89,16 @@ class User(SearchableMixin, Base):
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     # admin moderation suspension (distinct from deletion); blocks auth, reversible
     is_suspended: Mapped[bool] = mapped_column(Boolean, default=False)
+    # when the suspension lifts by itself; null while suspended = permanent until an admin lifts it
+    suspended_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    suspension_reason: Mapped[str | None] = mapped_column(String(500))
+    suspended_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     # set on deletion request; a scheduled job purges PII after the grace window
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # set when an admin closed the account rather than the user asking for it
+    closed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    closed_reason: Mapped[str | None] = mapped_column(String(500))
     subscription_tier: Mapped[SubscriptionTier] = mapped_column(
         SQLEnum(SubscriptionTier, name="subscriptiontier"), default=SubscriptionTier.FREE
     )
@@ -104,6 +112,14 @@ class User(SearchableMixin, Base):
     subscription_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # admin who granted a comped subscription (audit); null otherwise
     comped_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    comped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    comp_reason: Mapped[str | None] = mapped_column(String(500))
+    # What the last store purchase actually cost, so admins can tell a full-price subscriber from
+    # someone on an intro/promo rate. Mirrored from the RevenueCat event; null for comps and frees.
+    last_purchase_price: Mapped[float | None] = mapped_column(Float)
+    last_purchase_currency: Mapped[str | None] = mapped_column(String(8))
+    # the store offer/promo code the purchase came through, when it came through one
+    purchase_offer_code: Mapped[str | None] = mapped_column(String(64))
     role: Mapped[UserRole] = mapped_column(
         SQLEnum(UserRole, name="userrole"), default=UserRole.USER, index=True
     )

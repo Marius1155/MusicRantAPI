@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user, require_staff
@@ -15,12 +15,12 @@ from app.core import realtime
 from app.core.database import get_db
 from app.integrations.cloudinary_uploads import destroy_media
 from app.core.ratelimit import rate_limit
-from app.core.redis import revoke_all_refresh_tokens
 from app.models.messaging import Message
 from app.models.social import Report, ReportStatus, Review
 from app.models.user import User
-from app.schemas.report import ReportCreateRequest, ReportListResponse, ReportResponse
-from app.services import ratings
+from app.schemas.admin import AdminReportListResponse, AdminReportResponse
+from app.schemas.report import ReportCreateRequest, ReportResponse
+from app.services import moderation, ratings
 from app.services import messaging as messaging_svc
 from app.workers.rating_tasks import enqueue_artist_rating_recompute, enqueue_series_rating_recompute
 
@@ -71,7 +71,41 @@ async def create_report(
 
 # Admin
 
-@router.get("/admin/reports", response_model=ReportListResponse)
+def _excerpt(text: str | None, limit: int = 140) -> str | None:
+    """One-line preview of a body of text for the queue."""
+    if not text:
+        return None
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
+
+
+async def _target_context(db: AsyncSession, content_type: str, object_id: int):
+    """(owner_user_id, preview) for a reported object, so the queue reads without a second hop."""
+    if content_type == "reviews":
+        review = await db.get(Review, object_id)
+        if review is None:
+            return None, None
+        return review.user_id, _excerpt(review.text or review.title) or "(no text)"
+    if content_type == "messages":
+        message = await db.get(Message, object_id)
+        if message is None:
+            return None, None
+        return message.sender_id, _excerpt(message.text) or f"({message.message_type.value} message)"
+    if content_type == "users":
+        user = await db.get(User, object_id)
+        return (user.id, f"@{user.username}") if user else (None, None)
+
+    model = ratings.ORDER_MODELS.get(content_type)
+    if model is None:
+        return None, None
+    entity = await db.get(model, object_id)
+    if entity is None:
+        return None, None
+    name = getattr(entity, "title", None) or getattr(entity, "name", None)
+    return None, name or f"{content_type} #{object_id}"
+
+
+@router.get("/admin/reports", response_model=AdminReportListResponse)
 async def list_reports(
     category: str | None = Query(None, pattern="^(moderation|data)$"),
     status_filter: ReportStatus = Query(ReportStatus.PENDING, alias="status"),
@@ -80,6 +114,8 @@ async def list_reports(
     _staff: User = Depends(require_staff),
     db: AsyncSession = Depends(get_db),
 ):
+    """The moderation queue, oldest first, each row carrying who reported what and a preview
+    of the thing itself - judging a report from ids alone is not workable."""
     where = [Report.status == status_filter]
     if category == "moderation":
         where.append(Report.content_type.in_(MODERATION_TYPES))
@@ -89,7 +125,50 @@ async def list_reports(
     rows = (await db.execute(
         select(Report).where(*where).order_by(Report.created_at).limit(limit).offset(offset)
     )).scalars().all()
-    return ReportListResponse(items=list(rows), total=total or 0, limit=limit, offset=offset)
+
+    # how many people reported the same target (a pile-on is the strongest signal in the queue)
+    targets = {(r.content_type, r.object_id) for r in rows}
+    counts: dict[tuple[str, int], int] = {}
+    if targets:
+        count_rows = await db.execute(
+            select(Report.content_type, Report.object_id, func.count())
+            .where(
+                Report.status == ReportStatus.PENDING,
+                tuple_(Report.content_type, Report.object_id).in_(targets),
+            )
+            .group_by(Report.content_type, Report.object_id)
+        )
+        counts = {(ct, oid): n for ct, oid, n in count_rows.all()}
+
+    context = {
+        (r.content_type, r.object_id): await _target_context(db, r.content_type, r.object_id)
+        for r in {(r.content_type, r.object_id): r for r in rows}.values()
+    }
+    names = await moderation.usernames(
+        db, {r.user_id for r in rows} | {owner for owner, _ in context.values()}
+    )
+
+    items = []
+    for report in rows:
+        owner_id, preview = context[(report.content_type, report.object_id)]
+        items.append(AdminReportResponse(
+            id=report.id,
+            content_type=report.content_type,
+            object_id=report.object_id,
+            reason=report.reason,
+            status=report.status,
+            created_at=report.created_at,
+            resolved_at=report.resolved_at,
+            resolved_by_id=report.resolved_by_id,
+            reporter_id=report.user_id,
+            reporter_username=names.get(report.user_id),
+            target_user_id=owner_id,
+            target_username=names.get(owner_id),
+            target_preview=preview,
+            report_count=counts.get((report.content_type, report.object_id), 1),
+            category="moderation" if report.content_type in MODERATION_TYPES else "data",
+        ))
+    return AdminReportListResponse(items=items, total=total or 0, limit=limit, offset=offset)
 
 
 async def _settle(db: AsyncSession, report_id: int, new_status: ReportStatus, admin: User) -> Report:
@@ -148,27 +227,3 @@ async def dismiss_report(
     await db.refresh(report)
     return report
 
-
-# User suspension (deliberate, admin-accessible; separate from report resolution)
-
-@router.post("/admin/users/{user_id}/suspend", status_code=status.HTTP_204_NO_CONTENT)
-async def suspend_user(
-    user_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db),
-):
-    user = await db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found.")
-    user.is_suspended = True
-    await db.commit()
-    await revoke_all_refresh_tokens(user_id)  # kill sessions immediately
-
-
-@router.post("/admin/users/{user_id}/unsuspend", status_code=status.HTTP_204_NO_CONTENT)
-async def unsuspend_user(
-    user_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db),
-):
-    user = await db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found.")
-    user.is_suspended = False
-    await db.commit()

@@ -24,9 +24,3 @@ class ReportResponse(BaseModel):
     created_at: datetime
     resolved_at: datetime | None
 
-
-class ReportListResponse(BaseModel):
-    items: list[ReportResponse]
-    total: int
-    limit: int
-    offset: int

@@ -6,6 +6,7 @@ from app.models.media import Cover, MusicVideo, PerformanceVideo  # noqa
 from app.models.messaging import (  # noqa
     Conversation, ConversationParticipant, Message, MessageReaction,
 )
+from app.models.moderation import AdminAction  # noqa
 from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist  # noqa
 from app.models.social import (  # noqa
     Bookmark, BookmarkCategory, BookmarkInCategory, Notification, ObjectCategoryRating,
