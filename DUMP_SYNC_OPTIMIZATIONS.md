@@ -87,16 +87,33 @@ labels" sync - exactly how artists are already handled.
 
 ---
 
-## 3. Second-tier fan-out, same treatment
+## 3. Second-tier fan-out - MEASURED, and NOT worth fixing
 
-Worth doing after labels, same reasoning - high fan-out, low-value derived data:
+The raw per-branch counts suggested `recording_tag` (147,738) and `l_recording_url`
+(119,656) were worth ~25% of a run. They are not. Measured with the `label` branch already
+removed, counting only release groups these branches pull in that **no other branch already
+would**:
 
-- **`recording_tag` (147,738)** - genre votes. A vote on one recording re-derives the whole
-  album. Genres are already a junction table; the tag counts could refresh in place.
-- **`l_recording_url` (119,656)** - streaming links, which MusicBrainz bots rewrite in bulk.
-  A Spotify URL correction should update the link row, not rebuild the album.
+```
+   505,859   all other branches
+   549,405   + recording_tag + l_recording_url
+    43,546   unique to the two combined     <-- 7.9% of the run
+    31,528     unique to recording_tag alone
+    10,248     unique to l_recording_url alone
+```
 
----
+Almost every album a tag vote or a streaming-link edit touches is already being re-derived
+because of `recording`, `track` or `release` - which genuinely do change the album.
+
+**7.9% is not worth the fix.** It would need a song-level derive path that does not exist,
+recording->song mapping through the merge map, and new failure modes for songs whose album
+was never imported: 3-4h in the most correctness-sensitive code, to save ~27 min on a full
+refresh or **~4 min on a biweekly one**. Label normalisation was 50% for comparable effort.
+
+Revisit only if the derive gets cheap enough that 8% starts to matter, or if a future dump
+shows a very different distribution - the measurement is one query
+(`git log` for scripts/, or re-run the per-branch counts) and should be redone rather than
+assumed.
 
 ## 4. Concurrency: ~112 is the ceiling, and it is contention
 
