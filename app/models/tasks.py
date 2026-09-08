@@ -62,6 +62,9 @@ class SyncRunStatus(str, enum.Enum):
 class SyncItemKind(str, enum.Enum):
     RELEASE_GROUP = "RELEASE_GROUP"
     ARTIST = "ARTIST"
+    # Labels are their own item so a label edit costs one row update instead of dragging
+    # that label's whole catalogue in for a re-derive.
+    LABEL = "LABEL"
 
 
 class SyncItemStatus(str, enum.Enum):

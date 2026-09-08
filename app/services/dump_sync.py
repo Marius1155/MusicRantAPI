@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.importers import ensure_import_state
+from app.models.music import Project
 from app.models.tasks import (
     SyncItem,
     SyncItemKind,
@@ -74,6 +75,7 @@ class PlanResult:
     run_id: int
     rg_count: int
     artist_count: int
+    label_count: int
     carried_forward: int
     candidate_high_water: datetime | None
 
@@ -139,10 +141,35 @@ async def _carry_forward(db: AsyncSession) -> dict[SyncItemKind, set[str]]:
                SyncRun.status != SyncRunStatus.DRAINING)
     )).all()
     out: dict[SyncItemKind, set[str]] = {SyncItemKind.RELEASE_GROUP: set(),
-                                         SyncItemKind.ARTIST: set()}
+                                         SyncItemKind.ARTIST: set(),
+                                         SyncItemKind.LABEL: set()}
     for kind, mbid in rows:
         out[kind].add(mbid)
     return out
+
+
+async def _check_labels_backfilled(db: AsyncSession) -> None:
+    """Refuse to plan until projects.label_id is populated.
+
+    Change detection no longer has a `label` branch - a label edit is applied by
+    derive_labels via projects.label_id instead of re-deriving that label's catalogue. If
+    label_id is still null, that propagation reaches nothing, so a rename would be silently
+    dropped and the watermark would move past it. Exactly the class of silent loss the
+    ledger exists to prevent, so it is a hard stop rather than a warning.
+
+    Run scripts/backfill_labels.py (needs the app DB scaled up) before the next plan.
+    """
+    unlinked = await db.scalar(
+        select(func.count()).select_from(Project)
+        .where(Project.record_label.isnot(None), Project.record_label != "",
+               Project.label_id.is_(None))
+    )
+    if unlinked:
+        raise SyncNotReady(
+            f"{unlinked:,} project(s) have a record_label but no label_id. Change detection "
+            "no longer re-derives albums when a label changes, so those albums would miss a "
+            "rename. Run scripts/backfill_labels.py first."
+        )
 
 
 async def plan_run() -> PlanResult:
@@ -158,6 +185,8 @@ async def plan_run() -> PlanResult:
             raise SyncNotReady(
                 f"run {open_run.id} is still draining; finish or fail it before planning another"
             )
+
+        await _check_labels_backfilled(db)
 
         state = await ensure_import_state(db)
         since = state.last_dump_sync_at
@@ -180,11 +209,13 @@ async def plan_run() -> PlanResult:
                 )
             rg_mbids = await mq.fetch_changed_release_group_mbids(mdb, since)
             artist_mbids = await mq.fetch_changed_artist_mbids(mdb, since)
+            label_mbids = await mq.fetch_changed_label_mbids(mdb, since)
 
         carried = await _carry_forward(db)
         rg_mbids |= carried[SyncItemKind.RELEASE_GROUP]
         artist_mbids |= carried[SyncItemKind.ARTIST]
-        carried_n = len(carried[SyncItemKind.RELEASE_GROUP]) + len(carried[SyncItemKind.ARTIST])
+        label_mbids |= carried[SyncItemKind.LABEL]
+        carried_n = sum(len(v) for v in carried.values())
 
         run = SyncRun(
             status=SyncRunStatus.DRAINING, since=since, candidate_high_water=high_water,
@@ -195,7 +226,8 @@ async def plan_run() -> PlanResult:
         await db.flush()
 
         for kind, mbids in ((SyncItemKind.RELEASE_GROUP, rg_mbids),
-                            (SyncItemKind.ARTIST, artist_mbids)):
+                            (SyncItemKind.ARTIST, artist_mbids),
+                            (SyncItemKind.LABEL, label_mbids)):
             ordered = sorted(mbids)
             for i in range(0, len(ordered), _INSERT_CHUNK):
                 await db.execute(
@@ -208,7 +240,8 @@ async def plan_run() -> PlanResult:
 
         logger.info("planned run %s: %d release groups, %d artists (%d carried forward)",
                     run.id, run.rg_count, run.artist_count, carried_n)
-        return PlanResult(run.id, run.rg_count, run.artist_count, carried_n, high_water)
+        return PlanResult(run.id, run.rg_count, run.artist_count, len(label_mbids),
+                          carried_n, high_water)
 
 
 # Draining

@@ -108,6 +108,23 @@ class SongArtist(Base):
     release_date: Mapped[str] = mapped_column(String(10), default="", server_default="")
 
 
+class Label(Base):
+    """A record label, keyed on its MusicBrainz gid.
+
+    Keyed on the gid rather than the name deliberately. A label rename must stay a
+    single-row UPDATE - if identity were the name, a rename would look like a brand new
+    label and every album on it would need re-deriving, which is exactly the fan-out this
+    table exists to remove. Measured on the 2026-09-07 run: 538,969 of 1,088,374 albums
+    were re-derived solely because a label row's last_updated moved.
+    """
+
+    __tablename__ = "labels"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    musicbrainz_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(500), index=True)
+
+
 class Project(SearchableMixin, Base):
     __tablename__ = "projects"
     __table_args__ = (
@@ -132,7 +149,12 @@ class Project(SearchableMixin, Base):
     project_type: Mapped[ProjectType] = mapped_column(
         SQLEnum(ProjectType, name="projecttype"), index=True
     )
+    # Kept in step with labels.name so reads never need a join; a rename updates it
+    # in place (incremental.refresh_label_name) instead of re-deriving the album.
     record_label: Mapped[str | None] = mapped_column(String(500), index=True)
+    label_id: Mapped[int | None] = mapped_column(
+        ForeignKey("labels.id", ondelete="SET NULL"), index=True
+    )
     barcode: Mapped[str | None] = mapped_column(String(20))  # UPC/EAN from the chosen release; used for lazy Apple album lookups
     # Last time we queried Apple Music for this album's link (null = never). Same 30-day gating as Song.
     apple_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

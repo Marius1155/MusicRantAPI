@@ -11,13 +11,14 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import select, update, update as sa_update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.models.artist import Artist
 from app.models.mixins import build_search_text
-from app.models.music import Project, ProjectArtist, Song, SongArtist
+from app.models.music import Label, Project, ProjectArtist, Song, SongArtist
 from app.search import indexing
 
 logger = logging.getLogger(__name__)
@@ -125,3 +126,52 @@ async def _rebuild_search_text(entity_ids: list[int], Model, Junction, fk: str) 
             await indexing.best_effort(
                 indexing.sync_catalog(db, content_type, [u["id"] for u in updates])
             )
+
+
+async def derive_labels(mbids: list[str]) -> int:
+    """Apply changed labels: upsert the row, and propagate a rename to its albums.
+
+    This is what replaces the `label` branch of release-group change detection. That branch
+    re-derived every album on a changed label - 538,969 of 1,088,374 release groups on the
+    2026-09-07 run, half the work - to update one cached string. Here a rename is one UPDATE
+    of the label plus one indexed UPDATE of the projects that point at it.
+
+    Only the *name* propagates, because it is the only label attribute we store. A change to
+    a label's area, type or founding date updates the labels row and touches nothing else,
+    which is exactly the fan-out we wanted gone.
+
+    Returns the number of projects whose cached name was corrected.
+    """
+    if not mbids:
+        return 0
+
+    mirror_factory = mirror_session_factory()
+    async with mirror_factory() as mdb:
+        rows = await mq.fetch_labels_by_mbid(mdb, mbids)
+    if not rows:
+        return 0
+
+    touched = 0
+    async with async_session_factory() as session:
+        async with session.begin():
+            for row in rows:
+                gid, name = row["gid"], row["name"]
+                label_id = await session.scalar(
+                    pg_insert(Label)
+                    .values(musicbrainz_id=gid, name=name)
+                    .on_conflict_do_update(
+                        index_elements=["musicbrainz_id"], set_={"name": name}
+                    )
+                    .returning(Label.id)
+                )
+                # Only the rows actually out of date, so a no-op label edit writes nothing.
+                res = await session.execute(
+                    sa_update(Project)
+                    .where(Project.label_id == label_id, Project.record_label.is_distinct_from(name))
+                    .values(record_label=name)
+                )
+                touched += res.rowcount or 0
+
+    if touched:
+        logger.info("labels: %d project(s) had their cached label name corrected", touched)
+    return touched

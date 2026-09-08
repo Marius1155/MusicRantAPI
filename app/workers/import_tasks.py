@@ -10,7 +10,11 @@ from app.core.database import async_session_factory, mirror_session_factory
 from app.imports.musicbrainz import mirror_queries as mq
 from app.imports.musicbrainz.derive import derive_artists, derive_release_groups
 from app.imports.musicbrainz.importers import ensure_import_state
-from app.imports.musicbrainz.incremental import get_artist_names, refresh_artist_search_text
+from app.imports.musicbrainz.incremental import (
+    derive_labels,
+    get_artist_names,
+    refresh_artist_search_text,
+)
 from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 from app.search import indexing, meili
 from app.workers.celery_app import celery_app, run_async
@@ -126,6 +130,8 @@ async def _derive_artists_batch_async(artist_mbids: list[str]) -> None:
 # run should not need a code change to get them.
 DRAIN_RG_BATCH = int(os.getenv("DRAIN_RG_BATCH", "40"))
 DRAIN_ARTIST_BATCH = int(os.getenv("DRAIN_ARTIST_BATCH", "100"))
+# Labels are one row update each, so they can go in far bigger slices.
+DRAIN_LABEL_BATCH = int(os.getenv("DRAIN_LABEL_BATCH", "2000"))
 # Exit before the 280s Beat expiry so the next tick is never dropped, and far short of the
 # 600s soft limit so a tick is never killed mid-batch. 0 disables the deadline, for a
 # standalone drainer that is not running under Beat's schedule or Celery's time limits.
@@ -176,14 +182,17 @@ async def _drain_sync_ledger() -> None:
         while deadline is None or time.monotonic() < deadline:
             rgs = await dump_sync.claim(db, run_id, SyncItemKind.RELEASE_GROUP, DRAIN_RG_BATCH)
             artists = await dump_sync.claim(db, run_id, SyncItemKind.ARTIST, DRAIN_ARTIST_BATCH)
+            labels = await dump_sync.claim(db, run_id, SyncItemKind.LABEL, DRAIN_LABEL_BATCH)
             await db.commit()   # publish the claims before the slow work starts
-            if not rgs and not artists:
+            if not rgs and not artists and not labels:
                 break
             did_work = True
             if rgs:
                 await _apply_items(db, rgs, _derive_rgs)
             if artists:
                 await _apply_items(db, artists, _derive_artists_only)
+            if labels:
+                await _apply_items(db, labels, _derive_labels_only)
             await db.commit()   # bank this batch before starting the next
 
         if not did_work:
@@ -216,6 +225,17 @@ async def _derive_artists_only(mbids: list[str]) -> None:
     if artist_ids and meili.enabled():
         async with async_session_factory() as db:
             await indexing.best_effort(indexing.sync_catalog(db, "artists", artist_ids))
+
+
+async def _derive_labels_only(mbids: list[str]) -> None:
+    """Apply changed labels: upsert the row and propagate a rename to its albums.
+
+    Deliberately cheap. This is what replaced the `label` branch of release-group change
+    detection, which re-derived every album on a changed label - half of the 2026-09-07 run -
+    to update one cached string.
+    """
+    await derive_labels(mbids)
+
 
 
 async def _apply_items(db, items: list[tuple[int, str]], fn) -> None:

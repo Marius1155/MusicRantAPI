@@ -263,3 +263,62 @@ def test_batches_are_small_enough_to_bank_progress_often():
     batch would still be cut off with nothing settled."""
     from app.workers import import_tasks
     assert import_tasks.DRAIN_RG_BATCH <= 50
+
+
+# --- label normalisation ----------------------------------------------------
+
+def test_change_detection_no_longer_fans_out_from_the_label_table():
+    """A label's own attributes changing must not drag its whole catalogue in.
+
+    Measured on the 2026-09-07 run: the `label` branch alone accounted for 538,969 of
+    1,088,374 release groups - half the work - to update one cached string. `release_label`
+    must stay, because that is the album moving to a different label.
+    """
+    import inspect
+
+    from app.imports.musicbrainz import mirror_queries as mq
+
+    src = inspect.getsource(mq.fetch_changed_release_group_mbids)
+    assert "FROM label l" not in src, "the label fan-out branch is back"
+    assert "release_label rl" in src, "release_label must stay - that association does matter"
+
+
+def test_labels_are_keyed_on_the_mbid_not_the_name():
+    """Identity has to survive a rename, or a renamed label looks new and every album on it
+    needs re-deriving - the exact fan-out this table removes."""
+    from app.models.music import Label
+
+    assert Label.__table__.c.musicbrainz_id.unique is True
+    assert not Label.__table__.c.name.unique
+
+
+def test_planning_refuses_until_label_ids_are_backfilled():
+    """With the label branch gone, a rename propagates through projects.label_id. If that is
+    null the propagation reaches nothing and the change is silently lost as the watermark
+    moves past it - so planning must hard-stop rather than warn."""
+    import asyncio as aio
+
+    from app.services import dump_sync
+
+    class _DB:
+        async def scalar(self, *_a, **_kw):
+            return 1234        # projects with a record_label but no label_id
+
+    try:
+        aio.run(dump_sync._check_labels_backfilled(_DB()))
+    except dump_sync.SyncNotReady as exc:
+        assert "backfill_labels" in str(exc)
+    else:
+        raise AssertionError("planning should refuse while label_id is unpopulated")
+
+
+def test_planning_proceeds_once_everything_is_linked():
+    import asyncio as aio
+
+    from app.services import dump_sync
+
+    class _DB:
+        async def scalar(self, *_a, **_kw):
+            return 0
+
+    aio.run(dump_sync._check_labels_backfilled(_DB()))   # must not raise

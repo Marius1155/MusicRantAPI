@@ -56,8 +56,9 @@ async def cmd_plan() -> None:
         r = await plan_run()
     except SyncNotReady as exc:
         sys.exit(f"not planning: {exc}")
-    log.info("run %d planned: %d release groups, %d artists (%d carried forward from earlier "
-             "failures)", r.run_id, r.rg_count, r.artist_count, r.carried_forward)
+    log.info("run %d planned: %d release groups, %d artists, %d labels (%d carried forward "
+             "from earlier failures)", r.run_id, r.rg_count, r.artist_count, r.label_count,
+             r.carried_forward)
     log.info("candidate high-water-mark: %s", r.candidate_high_water)
     log.info("Beat drains this automatically every 5 minutes; --drain runs it here instead.")
 

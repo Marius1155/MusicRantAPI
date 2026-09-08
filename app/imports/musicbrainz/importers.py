@@ -11,7 +11,7 @@ from app.models.genre import ArtistGenresOrdered, MusicGenre, ProjectGenresOrder
 from app.services.popularity import sync_link_rows
 from app.models.media import Cover, CoverStatus
 from app.models.mixins import build_search_text
-from app.models.music import Project, ProjectArtist, ProjectSong, Song, SongArtist
+from app.models.music import Label, Project, ProjectArtist, ProjectSong, Song, SongArtist
 from app.models.artist import Artist
 from app.models.tasks import ImportState, ImportTaskStatus, ImportTaskType, UnresolvedImportTask
 from app.imports.musicbrainz.constants import (
@@ -68,6 +68,7 @@ class ParsedProject:
     release_date: str | None
     artist_credit_id: int
     record_label: str | None
+    label_mbid: str | None = None   # MusicBrainz gid of that label; keys the labels row
     barcode: str | None = None              # UPC/EAN from chosen release (Apple album lookups)
     expected_track_count: int | None = None  # declared tracklist length (None = unknown)
     links: dict[str, str] = field(default_factory=dict)  # streaming columns
@@ -76,6 +77,29 @@ class ParsedProject:
 
 
 # Genre upsert
+
+async def upsert_label(
+    session: AsyncSession, mbid: str, name: str, cache: dict[str, int]
+) -> int:
+    """Insert-or-update the label and return its id (cache is shared across the batch).
+
+    Keyed on the MusicBrainz gid, never the name: a rename must land on the existing row,
+    otherwise every album on that label would need re-deriving to pick up the new name -
+    the exact fan-out the labels table exists to remove.
+    """
+    if mbid in cache:
+        return cache[mbid]
+
+    stmt = (
+        pg_insert(Label)
+        .values(musicbrainz_id=mbid, name=name)
+        .on_conflict_do_update(index_elements=["musicbrainz_id"], set_={"name": name})
+        .returning(Label.id)
+    )
+    label_id = (await session.execute(stmt)).scalar_one()
+    cache[mbid] = label_id
+    return label_id
+
 
 async def upsert_genre(session: AsyncSession, title: str, cache: dict[str, int]) -> int:
     """Insert the genre if missing and return its id (cache is shared across the batch)."""
@@ -271,10 +295,22 @@ async def upsert_song(
 
 # Project upsert
 
-async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
+async def upsert_project(
+    session: AsyncSession, parsed: ParsedProject, label_cache: dict[str, int] | None = None
+) -> int:
     """Upsert an album/EP/single, keyed on release_group_mbid."""
     valid_tracks = [t for t in parsed.tracks]
     total_length = sum(t.length or 0 for t in valid_tracks)
+
+    # record_label stays alongside label_id on purpose: every read path and the API response
+    # keep working unchanged, with no join and no client release. The varchar is dropped in a
+    # later migration once label_id is backfilled and verified.
+    label_id = None
+    if parsed.label_mbid and parsed.record_label:
+        label_id = await upsert_label(
+            session, parsed.label_mbid, parsed.record_label,
+            label_cache if label_cache is not None else {},
+        )
 
     values: dict = {
         "musicbrainz_id": parsed.release_mbid,
@@ -285,6 +321,7 @@ async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
         "number_of_songs": len(valid_tracks),
         "length": total_length,
         "record_label": parsed.record_label,
+        "label_id": label_id,
         "search_text": parsed.search_text,
     }
     set_: dict = {
@@ -294,6 +331,7 @@ async def upsert_project(session: AsyncSession, parsed: ParsedProject) -> int:
         "number_of_songs": len(valid_tracks),
         "length": total_length,
         "record_label": parsed.record_label,
+        "label_id": label_id,
         "search_text": parsed.search_text,
     }
     if parsed.barcode:

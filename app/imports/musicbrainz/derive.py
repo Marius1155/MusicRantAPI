@@ -336,9 +336,14 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
             artist_detail.setdefault(row["artist_id"], row)
         artist_ids = list(artist_detail)
 
-        label_by_release: dict[int, str] = {}
+        # (name, gid) per release. The name is cached on the project so reads need no join;
+        # the gid is what upsert_project keys the labels row on.
+        label_by_release: dict[int, tuple[str, str]] = {}
         for row in await mq.fetch_labels(mdb, chosen_release_ids):
-            label_by_release.setdefault(row["release"], row["label_name"])
+            if row["label_mbid"]:
+                label_by_release.setdefault(
+                    row["release"], (row["label_name"], row["label_mbid"])
+                )
 
         genre_names = await _get_genre_names(mdb)
         rg_tags = _group(await mq.fetch_release_group_tags(mdb, rg_ids), "entity_id")
@@ -430,6 +435,10 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
     # value is not retried (it would fail the same way three times) and is recorded instead.
     for attempt in range(1, _PROJECT_TX_ATTEMPTS + 1):
         try:
+            # Per attempt, not per batch: upsert_label writes inside this transaction, so a
+            # rollback takes those rows with it. A cache shared across attempts would hand
+            # the retry label ids that no longer exist, and it would fail on the foreign key.
+            label_cache: dict[str, int] = {}
             async with async_session_factory() as session:
                 async with session.begin():
                     for rg_id, rel in chosen.items():
@@ -463,7 +472,8 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                             release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
                             project_type=project_type, release_date=release_date,
                             artist_credit_id=rg["artist_credit"],
-                            record_label=label_by_release.get(rel_id),
+                            record_label=(label_by_release.get(rel_id) or (None, None))[0],
+                            label_mbid=(label_by_release.get(rel_id) or (None, None))[1],
                             barcode=(rel.get("barcode") or None),
                             expected_track_count=(expected_by_release.get(rel_id) or None),
                             links=classify_music_links(_link_rows(
@@ -474,7 +484,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                                 rg["name"], *_credit_names(rg["artist_credit"], credit_artists, artist_detail)
                             ),
                         )
-                        project_db_id = await upsert_project(session, parsed_project)
+                        project_db_id = await upsert_project(session, parsed_project, label_cache)
                         result.project_ids.append(project_db_id)
                         result.rg_to_project_id[rg["gid"]] = project_db_id
 

@@ -342,13 +342,18 @@ async def fetch_artists_by_mbid(session: AsyncSession, artist_mbids: list[str]) 
 # Labels
 
 async def fetch_labels(session: AsyncSession, release_ids: list[int]) -> list[dict]:
-    """release, label_name - ordered so the first per release is stable."""
+    """release, label_name, label_mbid - ordered so the first per release is stable.
+
+    The gid comes back too because our labels table is keyed on it: identity has to survive
+    a rename, otherwise a renamed label looks new and drags its whole catalogue into the
+    next re-derive.
+    """
     if not release_ids:
         return []
     return await _rows(
         session,
         """
-        SELECT rl.release, l.name AS label_name
+        SELECT rl.release, l.name AS label_name, l.gid::text AS label_mbid
         FROM release_label rl
         JOIN label l ON l.id = rl.label
         WHERE rl.release IN :release_ids
@@ -444,7 +449,18 @@ async def fetch_artist_url_links(session: AsyncSession, artist_ids: list[int]) -
 # are caught via the release/recording rows that reference them.)
 
 async def fetch_changed_release_group_mbids(session: AsyncSession, since: datetime) -> set[str]:
-    """Release group gids whose derived data may have changed since `since`."""
+    """Release group gids whose derived data may have changed since `since`.
+
+    There is deliberately no `label` branch. A label's own attributes changing used to drag
+    every album on that label in for a full re-derive - measured at 538,969 of 1,088,374
+    release groups on the 2026-09-07 run, half the work, to update one cached string.
+    Labels are their own entity now: fetch_changed_label_mbids finds them, derive_labels
+    updates the row, and incremental.refresh_label_name propagates a rename to the affected
+    projects with one indexed UPDATE.
+
+    `release_label` stays, because that is the *association* changing - this album is now on
+    a different label - which genuinely does change the album's derived data.
+    """
     rows = await _rows(
         session,
         """
@@ -502,13 +518,6 @@ async def fetch_changed_release_group_mbids(session: AsyncSession, since: dateti
             JOIN release_group rg ON rg.id = r.release_group
             WHERE rl.last_updated > :since
 
-            UNION
-            SELECT rg.gid::text
-            FROM label l
-            JOIN release_label rl ON rl.label = l.id
-            JOIN release r ON r.id = rl.release
-            JOIN release_group rg ON rg.id = r.release_group
-            WHERE l.last_updated > :since
 
             UNION
             SELECT rg.gid::text
@@ -537,6 +546,33 @@ async def fetch_changed_release_group_mbids(session: AsyncSession, since: dateti
         since=since,
     )
     return {r["gid"] for r in rows}
+
+
+async def fetch_changed_label_mbids(session: AsyncSession, since: datetime) -> set[str]:
+    """Label gids whose own attributes changed since `since`.
+
+    Cheap by design: one indexed scan of a 348k-row table, and each hit costs a single row
+    update on our side rather than re-deriving that label's whole catalogue.
+    """
+    rows = await _rows(
+        session,
+        "SELECT l.gid::text AS gid FROM label l WHERE l.last_updated > :since",
+        since=since,
+    )
+    return {r["gid"] for r in rows}
+
+
+async def fetch_labels_by_mbid(session: AsyncSession, mbids: list[str]) -> list[dict]:
+    """gid + name for a set of labels. uuid to uuid, never gid::text = ANY(...) - casting
+    defeats the gid index (measured 32.6s vs 1.2s on recordings)."""
+    if not mbids:
+        return []
+    return await _rows(
+        session,
+        "SELECT l.gid::text AS gid, l.name FROM label l "
+        "WHERE l.gid = ANY(CAST(:mbids AS uuid[]))",
+        mbids=mbids,
+    )
 
 
 async def fetch_changed_artist_mbids(session: AsyncSession, since: datetime) -> set[str]:
