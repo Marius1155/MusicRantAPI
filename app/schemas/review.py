@@ -184,6 +184,9 @@ class MediaResponse(BaseModel):
     url: str
     width: int
     height: int
+    # Video only, and null until the transcode finishes; the client shows its own placeholder
+    # until then rather than guessing a URL.
+    poster_url: str | None = None
 
 
 class SubReviewResponse(BaseModel):

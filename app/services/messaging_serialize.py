@@ -33,6 +33,7 @@ def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shar
         "type": m.message_type.value,
         "text": None if deleted else m.text,
         "media_url": None if deleted else m.media_url,
+        "poster_url": None if deleted else m.poster_url,
         "width": m.width, "height": m.height,
         "time": m.time, "edited_at": m.edited_at, "is_deleted": deleted,
         "replying_to_id": m.replying_to_id, "reply_preview": _reply_preview(reply),

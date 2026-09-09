@@ -66,6 +66,8 @@ async def _finalize(task, job_id: str, prefix: str, version: int, user_id: int) 
 
 
 async def _make_poster(prefix: str, version: int, frames: list[str]) -> None:
+    """Build the poster renditions and record the URL, plus the real dimensions the post was
+    created without."""
     if not frames:
         return
     data = await s3_media.read_media(sorted(frames)[0])
@@ -76,7 +78,24 @@ async def _make_poster(prefix: str, version: int, frames: list[str]) -> None:
     except ImageRejected as exc:
         logger.warning("poster frame for %s unusable: %s", prefix, exc)
         return
-    await s3_media.store_renditions(s3_media.poster_prefix(prefix), version, result)
+    url = await s3_media.store_renditions(s3_media.poster_prefix(prefix), version, result)
+    await _record_poster(prefix, url, result.width, result.height)
+
+
+async def _record_poster(prefix: str, url: str, width: int, height: int) -> None:
+    from app.models.messaging import Message
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            media = await session.scalar(
+                select(ReviewMedia).where(ReviewMedia.public_id == prefix)
+            )
+            if media is not None:
+                media.poster_url, media.width, media.height = url, width, height
+                return
+            message = await session.scalar(select(Message).where(Message.public_id == prefix))
+            if message is not None:
+                message.poster_url, message.width, message.height = url, width, height
 
 
 async def _generate(data: bytes):

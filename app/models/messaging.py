@@ -101,6 +101,7 @@ class Message(Base):
     # Cloudinary public id for an image/video message (null for text/gif), so the asset can
     # be destroyed when the message is deleted / the sender is purged.
     public_id: Mapped[str | None] = mapped_column(String(255))
+    poster_url: Mapped[str | None] = mapped_column(String(500))  # video only, set after transcode
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

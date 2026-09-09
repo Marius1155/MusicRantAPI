@@ -209,7 +209,8 @@ async def build_review_response(
         bookmarks_count=review.bookmarks_count,
         date_created=review.date_created,
         date_updated=review.date_updated,
-        media=[MediaResponse(kind=m.kind, url=m.url, width=m.width, height=m.height) for m in media_rows],
+        media=[MediaResponse(kind=m.kind, url=m.url, width=m.width, height=m.height,
+                             poster_url=m.poster_url) for m in media_rows],
         ordering=ordering,
         subreviews=[
             SubReviewResponse(topic=s.topic, stars=float(s.stars), text=s.text, position=s.position)

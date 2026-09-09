@@ -123,6 +123,7 @@ class MessageResponse(BaseModel):
     type: str
     text: str | None
     media_url: str | None
+    poster_url: str | None = None
     width: int
     height: int
     time: datetime

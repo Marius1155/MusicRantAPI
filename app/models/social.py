@@ -229,6 +229,9 @@ class ReviewMedia(Base):
     public_id: Mapped[str | None] = mapped_column(String(255), index=True)
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
+    # Video only, and set after the transcode: the poster's ceiling rendition depends on the
+    # captured frame's orientation, so the client cannot derive it from the video URL.
+    poster_url: Mapped[str | None] = mapped_column(String(500))
 
 
 class ReviewArtist(Base):

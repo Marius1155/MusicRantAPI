@@ -15,7 +15,7 @@ NOW = datetime(2026, 6, 15, tzinfo=timezone.utc)
 def _msg(**kw):
     base = dict(
         id=1, conversation_id=7, sender_id=3, message_type=MessageType.TEXT, text="hi",
-        media_url=None, width=0, height=0, time=NOW, edited_at=None, is_deleted=False,
+        media_url=None, poster_url=None, width=0, height=0, time=NOW, edited_at=None, is_deleted=False,
         replying_to_id=None, client_msg_id=None,
         shared_content_type=None, shared_object_id=None,
     )
