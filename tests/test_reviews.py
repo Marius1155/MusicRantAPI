@@ -248,13 +248,6 @@ def test_topics_by_type_disjoint_enough():
         assert ratings.TOPICS_BY_TYPE.get(ct)
 
 
-# --- Cloudinary signing / webhook ------------------------------------------
-
-def _cloud(monkeypatch):
-    monkeypatch.setattr(cu.settings, "CLOUDINARY_CLOUD_NAME", "demo")
-    monkeypatch.setattr(cu.settings, "CLOUDINARY_API_KEY", "key")
-    monkeypatch.setattr(cu.settings, "CLOUDINARY_API_SECRET", "secret")
-
 
 def test_rating_propagates_popularity_to_link_rows():
     db = _Capture()
