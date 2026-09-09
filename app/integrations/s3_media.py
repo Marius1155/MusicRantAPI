@@ -200,12 +200,24 @@ async def build_upload_url(key: str, content_type: str, size: int, *, video: boo
     return {"upload_url": url, "key": key, "headers": headers, "expires_in": settings.MEDIA_UPLOAD_URL_TTL_SEC}
 
 
-async def read_upload(key: str) -> bytes | None:
-    """Read back what the client uploaded. None if it is not there."""
+class UploadTooLarge(MediaError):
+    """The object in the bucket is bigger than we agreed to accept."""
+
+
+async def read_upload(key: str, *, max_bytes: int | None = None) -> bytes | None:
+    """Read back what the client uploaded. None if it is not there.
+
+    The size declared when the URL was minted is not binding - a presigned PUT does not
+    enforce it - so the real check happens here, against what S3 says is actually in the
+    bucket, before the body is pulled into memory.
+    """
     try:
         obj = await asyncio.to_thread(
             _client().get_object, Bucket=settings.S3_UPLOADS_BUCKET, Key=key
         )
+        actual = int(obj.get("ContentLength") or 0)
+        if max_bytes is not None and actual > max_bytes:
+            raise UploadTooLarge(f"uploaded {actual} bytes, limit is {max_bytes}")
         return await asyncio.to_thread(obj["Body"].read)
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):

@@ -51,16 +51,22 @@ async def presign(user_id: int, content_type: str, size: int, *, video: bool = F
     """A one-shot URL the client PUTs raw bytes to. The token identifies it at confirm."""
     if not s3_media.configured():
         raise _unavailable()
+    # Validate before signing so a rejection is cheap, and log it: a 422 the client cannot
+    # explain is undiagnosable from the access log alone.
+    try:
+        s3_media.validate_upload(content_type, size, video=video)
+    except s3_media.MediaError as exc:
+        logger.info("upload refused for user %s: %s (declared %s, %d bytes)",
+                    user_id, exc, content_type, size)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
     token = secrets.token_urlsafe(16)
     try:
         signed = await s3_media.build_upload_url(
             s3_media.upload_key(user_id, token), content_type, size, video=video
         )
     except s3_media.MediaError as exc:
-        # A bad content type or size is the client's fault; anything else is ours.
-        if "unsupported content type" in str(exc) or "outside" in str(exc):
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-        logger.warning("presign failed: %s", exc)
+        logger.warning("presign failed for user %s: %s", user_id, exc)
         raise _unavailable() from exc
     return UploadTicket(
         upload_url=signed["upload_url"],
@@ -78,6 +84,7 @@ async def confirm(
     token: str,
     current_url: str | None,
     moderate: bool = True,
+    video: bool = False,
 ) -> ConfirmedMedia:
     """Read the upload back, moderate it, generate renditions, store them.
 
@@ -85,8 +92,14 @@ async def confirm(
     anything lands in the bucket CloudFront serves, so a rejected upload was never public.
     """
     key = s3_media.upload_key(user_id, token)
+    limit = settings.MEDIA_MAX_VIDEO_BYTES if video else settings.MEDIA_MAX_UPLOAD_BYTES
     try:
-        data = await s3_media.read_upload(key)
+        data = await s3_media.read_upload(key, max_bytes=limit)
+    except s3_media.UploadTooLarge as exc:
+        logger.info("oversized upload from user %s: %s", user_id, exc)
+        await s3_media.delete_upload(key)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "That file is too large.") from exc
     except s3_media.MediaError as exc:
         logger.warning("could not read upload %s: %s", key, exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded image.") from exc

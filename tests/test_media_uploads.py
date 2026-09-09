@@ -22,8 +22,9 @@ def configured(monkeypatch):
 class FakeStore:
     """Records what the confirm path did, in order."""
 
-    def __init__(self, upload: bytes | None):
+    def __init__(self, upload: bytes | None, reported_size: int | None = None):
         self.upload = upload
+        self.reported_size = reported_size
         self.calls: list[str] = []
         self.renditions: dict[tuple[str, int], list[int]] = {}
         self.originals: list[tuple[str, int, str]] = []
@@ -31,8 +32,11 @@ class FakeStore:
         self.verdict = None
 
     def install(self, monkeypatch):
-        async def read_upload(key):
+        async def read_upload(key, *, max_bytes=None):
             self.calls.append("read")
+            size = self.reported_size if self.reported_size is not None else len(self.upload or b"")
+            if max_bytes is not None and size > max_bytes:
+                raise s3_media.UploadTooLarge(f"uploaded {size} bytes, limit is {max_bytes}")
             return self.upload
 
         async def moderate(data):
@@ -159,3 +163,15 @@ def test_presign_is_unavailable_when_media_is_not_configured(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(media_uploads.presign(7, "image/jpeg", 1000))
     assert exc.value.status_code == 503
+
+
+def test_an_oversized_object_is_refused_even_though_it_declared_otherwise(monkeypatch):
+    """A presigned PUT does not enforce the declared size, so the real check is here."""
+    store = FakeStore(_jpeg(), reported_size=settings.MEDIA_MAX_UPLOAD_BYTES + 1)
+    store.install(monkeypatch)
+
+    with pytest.raises(HTTPException) as exc:
+        _confirm()
+    assert exc.value.status_code == 422
+    assert store.deleted == ["uploads/7/tok"]
+    assert store.renditions == {}

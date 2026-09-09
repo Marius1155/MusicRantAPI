@@ -31,7 +31,9 @@ class Settings(BaseSettings):
     S3_MEDIA_BUCKET: str = ""              # server-write-only, the CloudFront origin
     MEDIA_CDN_DOMAIN: str = ""             # e.g. media.musicrant.app; blank = media is unconfigured
     MEDIA_UPLOAD_URL_TTL_SEC: int = 900    # presigned PUT validity
-    MEDIA_MAX_UPLOAD_BYTES: int = 15 * 1024 * 1024
+    # Headroom for a modern phone photo; we re-encode anyway and the quarantine
+    # bucket empties itself daily, so a generous cap costs nothing.
+    MEDIA_MAX_UPLOAD_BYTES: int = 40 * 1024 * 1024
     MEDIA_MAX_VIDEO_BYTES: int = 200 * 1024 * 1024
     # Rekognition moderation: "" = off. Labels at or above the confidence threshold reject.
     MEDIA_MODERATION: str = ""             # e.g. "rekognition"
