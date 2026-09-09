@@ -6,7 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache_public
 from app.core.database import get_db
-from app.schemas.common import MusicVideoSummary, Paginated, PerformanceSummary
+from app.schemas.common import (
+    MusicVideoSummary,
+    Paginated,
+    PerformanceSummary,
+    SongSummary,
+)
 from app.schemas.detail import SongDetailResponse
 from app.services.catalog import songs as svc
 
@@ -22,6 +27,21 @@ async def song_detail(song_id: int, db: AsyncSession = Depends(get_db)):
     if song is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Song not found.")
     return song
+
+
+@router.get("/songs/{song_id}/versions", response_model=Paginated[SongSummary])
+async def song_versions(
+    song_id: int,
+    limit: int = _Limit,
+    offset: int = _Offset,
+    db: AsyncSession = Depends(get_db),
+):
+    """Other recordings of the same work: live takes, edits, remixes and covers.
+
+    Empty for a song with no known work, and for one whose work has no other recordings.
+    The song page embeds the first few, so this is only needed for "see all".
+    """
+    return await svc.list_song_versions(db, song_id, limit=limit, offset=offset)
 
 
 @router.get("/songs/{song_id}/music-videos", response_model=Paginated[MusicVideoSummary])

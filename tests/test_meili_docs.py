@@ -245,3 +245,70 @@ def test_health_reports_false_instead_of_raising(monkeypatch):
     monkeypatch.setattr(settings, "MEILISEARCH_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(settings, "MEILISEARCH_TIMEOUT", 0.05)
     assert asyncio.run(meili.health()) is False
+
+
+# --- work-based dedup -------------------------------------------------------
+
+def test_same_work_collapses_across_recordings():
+    """Madonna's twelve "Vogue" recordings (studio, tours, edits) are one song; search
+    should offer one of them."""
+    from app.search import meili
+
+    studio = meili.build_catalog_doc("songs", 442664, "Vogue", ["Madonna"],
+                                     work_mbid="1d2f45f0-0000-4000-8000-000000000001")
+    live = meili.build_catalog_doc("songs", 30347972, "Vogue (live)", ["Madonna"],
+                                   work_mbid="1d2f45f0-0000-4000-8000-000000000001")
+    assert studio["dedup_key"] == live["dedup_key"]
+
+
+def test_different_works_with_one_title_stay_apart():
+    """The regression this exists for: Madonna has two distinct songs called "Forbidden
+    Love" (Bedtime Stories 1994, Confessions on a Dance Floor 2005). Title + artist made
+    them one key, so searching "Forbidden Love Madonna" only ever returned the 1994 one."""
+    from app.search import meili
+
+    ballad = meili.build_catalog_doc("songs", 510881, "Forbidden Love", ["Madonna"],
+                                     work_mbid="aaaaaaaa-0000-4000-8000-000000000001")
+    dance = meili.build_catalog_doc("songs", 4571356, "Forbidden Love", ["Madonna"],
+                                    work_mbid="bbbbbbbb-0000-4000-8000-000000000002")
+    assert ballad["dedup_key"] != dance["dedup_key"]
+
+
+def test_no_work_falls_back_to_title_and_artist():
+    """Unknown work (no link, or a medley linking several) keeps the old behaviour rather
+    than splitting one song into many."""
+    from app.search import meili
+
+    a = meili.build_catalog_doc("songs", 1, "Vogue", ["Madonna"])
+    b = meili.build_catalog_doc("songs", 2, "Vogue", ["Madonna"])
+    assert a["dedup_key"] == b["dedup_key"] == "songs|vogue|madonna"
+
+
+def test_a_work_never_collides_with_a_title():
+    """The work is prefixed, so a title that happens to look like an MBID cannot collide
+    with a real work key."""
+    from app.search import meili
+
+    work = meili.normalise_dedup_key("songs", "x", "a", "aaaaaaaa-0000-4000-8000-00000000000f")
+    titled = meili.normalise_dedup_key("songs", "aaaaaaaa-0000-4000-8000-00000000000f", "a")
+    assert work != titled
+
+
+def test_the_work_is_case_insensitive():
+    """MBIDs arrive from two paths (derivation and the backfill); casing must not split a
+    group in half."""
+    from app.search import meili
+
+    upper = meili.build_catalog_doc("songs", 1, "Vogue", ["Madonna"],
+                                    work_mbid="AAAAAAAA-0000-4000-8000-000000000001")
+    lower = meili.build_catalog_doc("songs", 2, "Vogue", ["Madonna"],
+                                    work_mbid="aaaaaaaa-0000-4000-8000-000000000001")
+    assert upper["dedup_key"] == lower["dedup_key"]
+
+
+def test_other_types_are_unaffected():
+    """Only songs carry a work; albums and videos still dedupe on the title."""
+    from app.search import meili
+
+    doc = meili.build_catalog_doc("projects", 7, "Erotica", ["Madonna"])
+    assert doc["dedup_key"] == "projects|erotica|madonna"

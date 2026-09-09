@@ -36,6 +36,9 @@ class Song(SearchableMixin, Base):
     __table_args__ = (
         # partial: only user-added songs set added_by_id, so deleting a user doesn't seq-scan
         Index("ix_songs_added_by_id", "added_by_id", postgresql_where=text("added_by_id IS NOT NULL")),
+        # partial for the same reason: ~4 in 5 songs have no work, and `work_mbid = ?` can
+        # never match a NULL. Serves the song page's alternative-versions list.
+        Index("ix_songs_work_mbid", "work_mbid", postgresql_where=text("work_mbid IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -45,6 +48,13 @@ class Song(SearchableMixin, Base):
     # dedup key. `isrcs` keeps the full set so Apple Music can be queried by all.
     isrc: Mapped[str | None] = mapped_column(String(12), unique=True, index=True)
     isrcs: Mapped[list[str] | None] = mapped_column(ARRAY(String(12)))
+    # MusicBrainz work this recording is *of*, set only when the recording links to exactly
+    # one work. It is what separates "the same song again" from "a different song with the
+    # same name": Madonna has twelve recordings of the work "Vogue" (studio, tours, edits)
+    # but two distinct works both titled "Forbidden Love". Search dedupes on this - see
+    # meili.normalise_dedup_key. Null when MusicBrainz has no work link, or when the
+    # recording links to several (a medley), where no single work identifies it.
+    work_mbid: Mapped[str | None] = mapped_column(String(36))
     # Unbounded: MusicBrainz titles run past 1000 chars (see migration 0049).
     title: Mapped[str] = mapped_column(Text, index=True)
     length: Mapped[int] = mapped_column(Integer)

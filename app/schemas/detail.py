@@ -83,6 +83,11 @@ class SongDetailResponse(SongCore):
     cover: CoverRef | None = None
     projects: list["ProjectSummary"] = []
     categories: list[CategoryRatingOut] = []
+    # Other recordings of the same MusicBrainz work: live takes, edits, remixes and covers.
+    # Embedded (capped) rather than fetched separately, like `projects`, so the page needs no
+    # second round trip and the client can hide the section when the list is empty. The full
+    # set is paginated at GET /songs/{id}/versions.
+    alternative_versions: list["SongSummary"] = []
 
 
 # Genre

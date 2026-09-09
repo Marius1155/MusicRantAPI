@@ -353,6 +353,8 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
         rel_links = _group(await mq.fetch_release_url_links(mdb, chosen_release_ids), "entity_id")
         rg_links = _group(await mq.fetch_release_group_url_links(mdb, rg_ids), "entity_id")
         rec_links = _group(await mq.fetch_recording_url_links(mdb, recording_ids), "entity_id")
+        rec_works = {r["entity_id"]: r["work_mbid"]
+                     for r in await mq.fetch_recording_works(mdb, recording_ids)}
         art_links = _group(await mq.fetch_artist_url_links(mdb, artist_ids), "entity_id")
 
     # Write into the app DB. Three short transactions (artists, then songs, then
@@ -403,6 +405,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     is_video=False, release_date=rec_release_date.get(rec_id, ""),
                     links=classify_music_links(_link_rows(rec_links.get(rec_id, []))),
                     isrcs=all_isrcs.get(rec_id, []),
+                    work_mbid=rec_works.get(rec_id),
                     search_text=build_search_text(
                         d["name"], *_credit_names(d["artist_credit"], credit_artists, artist_detail)
                     ),

@@ -425,6 +425,36 @@ async def _fetch_url_links(
     )
 
 
+async def fetch_recording_works(
+    session: AsyncSession, recording_ids: list[int]
+) -> list[dict]:
+    """The work each recording is *of*, for recordings linked to exactly one.
+
+    Search dedupes songs on the work, because title + artist cannot tell "the same song
+    again" from "a different song with the same name" - Madonna has twelve recordings of
+    the work "Vogue" but two distinct works both called "Forbidden Love".
+
+    Recordings linked to several works are skipped: a medley is a recording of all of them
+    and no single one identifies it, so picking one would fold the medley into whichever it
+    picked. Those keep a null work and fall back to the title.
+    """
+    if not recording_ids:
+        return []
+    return await _rows(
+        session,
+        """
+        SELECT lrw.entity0 AS entity_id, max(w.gid::text) AS work_mbid
+        FROM l_recording_work lrw
+        JOIN work w ON w.id = lrw.entity1
+        WHERE lrw.entity0 IN :ids
+        GROUP BY lrw.entity0
+        HAVING count(DISTINCT lrw.entity1) = 1
+        """,
+        expanding=["ids"],
+        ids=recording_ids,
+    )
+
+
 async def fetch_release_url_links(session: AsyncSession, release_ids: list[int]) -> list[dict]:
     return await _fetch_url_links(session, "l_release_url", release_ids)
 

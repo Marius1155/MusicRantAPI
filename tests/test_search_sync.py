@@ -62,7 +62,7 @@ def _review(rid, **kw):
 
 def test_a_row_that_still_exists_is_upserted(monkeypatch):
     cap = _Captured().install(monkeypatch)
-    db = _FakeDB([[(1, "Detour", 5.0)], [(1, "Kim Petras")]])
+    db = _FakeDB([[(1, "Detour", 5.0, None)], [(1, "Kim Petras")]])
     added, removed = asyncio.run(indexing.sync_catalog(db, "songs", [1]))
     assert (added, removed) == (1, 0)
     assert cap.added[0][1][0]["id"] == "songs-1"
@@ -72,10 +72,28 @@ def test_a_merged_away_song_has_its_document_removed(monkeypatch):
     """song_merge deletes the loser row. Asking to sync it must produce a deletion, not a
     no-op - otherwise the merged-away song keeps ranking and hydrates to a blank result."""
     cap = _Captured().install(monkeypatch)
-    db = _FakeDB([[(10, "Winner", 1.0)], [(10, "Artist")]])   # id 11 is gone
+    db = _FakeDB([[(10, "Winner", 1.0, None)], [(10, "Artist")]])   # id 11 is gone
     added, removed = asyncio.run(indexing.sync_catalog(db, "songs", [10, 11]))
     assert (added, removed) == (1, 1)
     assert cap.deleted[0][1] == ["songs-11"]
+
+
+def test_a_songs_work_reaches_its_document(monkeypatch):
+    """sync_catalog must select and pass the work. Rebuilding a doc without it would drop
+    the song back to the title+artist key and re-collide it with the artist's other song
+    of the same name."""
+    cap = _Captured().install(monkeypatch)
+    db = _FakeDB([[(1, "Forbidden Love", 0.0, "aaaa-bbbb")], [(1, "Madonna")]])
+    asyncio.run(indexing.sync_catalog(db, "songs", [1]))
+    assert cap.added[0][1][0]["dedup_key"] == "songs|work:aaaa-bbbb|madonna"
+
+
+def test_types_without_a_work_are_not_asked_for_one(monkeypatch):
+    """Only songs have the column; selecting it on projects would be a SQL error."""
+    cap = _Captured().install(monkeypatch)
+    db = _FakeDB([[(4, "Erotica", 0.0)], [(4, "Madonna")]])
+    asyncio.run(indexing.sync_catalog(db, "projects", [4]))
+    assert cap.added[0][1][0]["dedup_key"] == "projects|erotica|madonna"
 
 
 def test_nothing_is_sent_when_meilisearch_is_unconfigured(monkeypatch):
@@ -86,7 +104,7 @@ def test_nothing_is_sent_when_meilisearch_is_unconfigured(monkeypatch):
 
 def test_duplicate_ids_are_collapsed(monkeypatch):
     cap = _Captured().install(monkeypatch)
-    db = _FakeDB([[(1, "A", 0.0)], [(1, "Artist")]])
+    db = _FakeDB([[(1, "A", 0.0, None)], [(1, "Artist")]])
     asyncio.run(indexing.sync_catalog(db, "songs", [1, 1, 1]))
     assert len(cap.added[0][1]) == 1
 

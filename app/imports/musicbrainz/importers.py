@@ -48,6 +48,7 @@ class ParsedRecording:
     links: dict[str, str] = field(default_factory=dict)  # streaming columns
     isrcs: list[str] = field(default_factory=list)        # full ISRC set (Apple lookups)
     search_text: str = ""       # title + artist names, for Postgres FTS
+    work_mbid: str | None = None  # MusicBrainz work, when exactly one; search dedupes on it
 
 
 @dataclass
@@ -244,6 +245,8 @@ async def upsert_song(
             update_values["release_date"] = parsed.release_date
         if parsed.isrcs:
             update_values["isrcs"] = parsed.isrcs
+        if parsed.work_mbid:
+            update_values["work_mbid"] = parsed.work_mbid
         for col, url in parsed.links.items():  # links only when present
             if url:
                 update_values[col] = url
@@ -264,6 +267,7 @@ async def upsert_song(
         "release_date": parsed.release_date or "",
         "is_out": True,
         "search_text": parsed.search_text,
+        "work_mbid": parsed.work_mbid,
     }
     conflict_set: dict = {
         "title": parsed.name,
@@ -274,6 +278,11 @@ async def upsert_song(
         conflict_set["release_date"] = parsed.release_date
     if parsed.isrcs:
         conflict_set["isrcs"] = parsed.isrcs
+    # Only when the mirror gave us one, like release_date and isrcs above: a recording whose
+    # work link was dropped upstream must not blank a work we already hold, or the song
+    # would silently rejoin the title+artist dedup group it was pulled out of.
+    if parsed.work_mbid:
+        conflict_set["work_mbid"] = parsed.work_mbid
     # links only; Apple fields (preview, apple_music_id, ...) belong to enrichment
     for col, url in parsed.links.items():
         if url:

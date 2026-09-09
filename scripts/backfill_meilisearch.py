@@ -83,7 +83,8 @@ async def _max_id(db, model) -> int:
 
 
 async def backfill_catalog(content_type: str, batch: int, limit: int | None,
-                           shard: int = 0, shards: int = 1) -> int:
+                           shard: int = 0, shards: int = 1,
+                           only_with_work: bool = False) -> int:
     """Index one catalog type by walking the id space in ranges.
 
     Ranges, not "fetch N rows then look their artists up". Measured on prod: paging 10k rows
@@ -101,6 +102,11 @@ async def backfill_catalog(content_type: str, batch: int, limit: int | None,
     model, junction, fk = CATALOG_TARGETS[content_type]
     title = indexing.title_column(model)
     tag = f"[{shard}/{shards}] " if shards > 1 else ""
+    # Songs without a work keep the old title+artist dedup_key, so after the work backfill
+    # only the ones that got a work actually changed - roughly a fifth of the table. The
+    # id-range scan still reads the same pages, but a fifth of the documents are pushed,
+    # and pushing is what Meilisearch spends its time on.
+    work_only = only_with_work and getattr(model, "work_mbid", None) is not None
 
     async with async_session_factory() as db:
         top = await _max_id(db, model)
@@ -116,29 +122,37 @@ async def backfill_catalog(content_type: str, batch: int, limit: int | None,
     while after < hi_bound:
         hi = min(after + batch, hi_bound)
         async with async_session_factory() as db:
+            # Only songs have a work; it is part of their dedup_key, so a rebuild that
+            # omitted it would quietly drop every song back to the title+artist key and
+            # undo the work backfill.
+            work = getattr(model, "work_mbid", null().label("work_mbid"))
             stmt = (
-                select(model.id, title, model.popularity_score, Artist.name)
+                select(model.id, title, model.popularity_score, work, Artist.name)
                 .select_from(model)
                 .outerjoin(junction, getattr(junction, fk) == model.id)
                 .outerjoin(Artist, Artist.id == junction.artist_id)
                 .where(model.id > after, model.id <= hi)
                 .order_by(model.id, junction.position)
             ) if junction is not None else (
-                select(model.id, title, model.popularity_score, null().label('name'))
+                select(model.id, title, model.popularity_score, work,
+                       null().label('name'))
                 .where(model.id > after, model.id <= hi)
                 .order_by(model.id)
             )
+            if work_only:
+                stmt = stmt.where(model.work_mbid.isnot(None))
             rows = (await db.execute(stmt)).all()
 
         # The join fans out one row per artist credit; fold back to one doc per entity.
-        grouped: dict[int, tuple[str, float, list[str]]] = {}
-        for rid, row_title, score, artist in rows:
-            entry = grouped.setdefault(rid, (row_title, score, []))
+        grouped: dict[int, tuple[str, float, str | None, list[str]]] = {}
+        for rid, row_title, score, work_mbid, artist in rows:
+            entry = grouped.setdefault(rid, (row_title, score, work_mbid, []))
             if artist:
-                entry[2].append(artist)
+                entry[3].append(artist)
         docs = [
-            meili.build_catalog_doc(content_type, rid, t, names, popularity_score=sc)
-            for rid, (t, sc, names) in grouped.items()
+            meili.build_catalog_doc(content_type, rid, t, names,
+                                    popularity_score=sc, work_mbid=wk)
+            for rid, (t, sc, wk, names) in grouped.items()
         ]
         await _push(meili.CATALOG_INDEX, docs)
 
@@ -227,7 +241,8 @@ async def preflight() -> None:
 
 async def main(indexes: list[str], batch: int, limit: int | None,
                shard: int = 0, shards: int = 1,
-               content_types: list[str] | None = None) -> None:
+               content_types: list[str] | None = None,
+               only_with_work: bool = False) -> None:
     if not meili.enabled():
         log.error("MEILISEARCH_URL is not set.")
         return
@@ -238,7 +253,8 @@ async def main(indexes: list[str], batch: int, limit: int | None,
         if shard == 0:
             await meili.configure_index(meili.CATALOG_INDEX)
         for content_type in (content_types or CATALOG_TARGETS):
-            n = await backfill_catalog(content_type, batch, limit, shard, shards)
+            n = await backfill_catalog(content_type, batch, limit, shard, shards,
+                                       only_with_work)
             log.info("%s: %d docs", content_type, n)
     # users and posts are small and not sharded, so only one process does them; the others
     # would just redo identical work.
@@ -262,6 +278,9 @@ if __name__ == "__main__":
     ap.add_argument("--shard", type=int, default=0, help="this process's index, 0..shards-1")
     ap.add_argument("--check", action="store_true", help="connectivity + counts + estimate, then exit")
     ap.add_argument("--restart", action="store_true", help="ignore checkpoints and start from the top")
+    ap.add_argument("--only-with-work", action="store_true",
+                    help="songs only: reindex just the rows that have a work_mbid, i.e. the "
+                         "ones whose dedup_key the work backfill actually changed")
     # Without this, --index catalog always walks all seven types, so topping up the four
     # small user-created ones would mean re-paging 32M songs to reach them.
     ap.add_argument("--content-type", action="append", dest="content_types",
@@ -281,4 +300,5 @@ if __name__ == "__main__":
         asyncio.run(preflight())
     else:
         chosen = ["catalog", "users", "posts"] if a.index == "all" else [a.index]
-        asyncio.run(main(chosen, a.batch, a.limit, a.shard, a.shards, a.content_types))
+        asyncio.run(main(chosen, a.batch, a.limit, a.shard, a.shards, a.content_types,
+                         a.only_with_work))

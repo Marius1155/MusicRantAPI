@@ -88,18 +88,34 @@ def catalog_doc_id(content_type: str, entity_id: int) -> str:
     return f"{content_type}-{entity_id}"
 
 
-def normalise_dedup_key(content_type: str, title: str | None, primary_artist: str | None) -> str:
+def normalise_dedup_key(
+    content_type: str, title: str | None, primary_artist: str | None,
+    work_mbid: str | None = None,
+) -> str:
     """Collapse key for near-duplicate catalog rows.
 
-    The catalog carries the same song many times over - "Vogue" by Madonna has 26 rows
-    across live albums, bootlegs and greatest-hits compilations (the Various-Artists
-    cleanup removed a different 3.6M rows, but not these). Grouping on normalised
-    title + primary artist lets Meilisearch return one of them.
+    The catalog carries the same song many times over - Madonna has twelve "Vogue" rows
+    across tours, edits and greatest-hits releases (the Various-Artists cleanup removed a
+    different 3.6M rows, but not these). Grouping them lets Meilisearch return one.
+
+    **The work is the key when we know it.** Title + artist alone cannot tell "the same song
+    again" from "a different song with the same name", because both look identical on every
+    field we store: Madonna's twelve Vogues and her two distinct "Forbidden Love"s (Bedtime
+    Stories 1994, Confessions on a Dance Floor 2005) each carry different ISRCs, different
+    lengths and different albums. Only the MusicBrainz work separates them - the Vogues are
+    all recordings of one work, the Forbidden Loves are two works - which is why title+artist
+    silently hid one of them from search. The work is prefixed so a work MBID can never
+    collide with a folded title.
+
+    Falls back to title + artist when the work is unknown (no MusicBrainz work link, or a
+    medley linking several), which is the pre-work behaviour: over-collapsing, but never
+    splitting one song into many.
 
     content_type is part of the key so a song and an album of the same name never collapse
     into each other - only rows of the same kind are candidates.
     """
-    return "|".join([content_type, _fold(title), _fold(primary_artist)])
+    identity = f"work:{work_mbid.lower()}" if work_mbid else _fold(title)
+    return "|".join([content_type, identity, _fold(primary_artist)])
 
 
 def _fold(value: str | None) -> str:
@@ -117,9 +133,12 @@ def _fold(value: str | None) -> str:
 
 def build_catalog_doc(
     content_type: str, entity_id: int, title: str, artists: Iterable[str] = (), *,
-    popularity_score: float = 0.0,
+    popularity_score: float = 0.0, work_mbid: str | None = None,
 ) -> dict[str, Any]:
-    """One catalog row as an index document. artists is empty for types that have none."""
+    """One catalog row as an index document. artists is empty for types that have none.
+
+    work_mbid only applies to songs; every other type passes None and dedupes on the title.
+    """
     names = [a for a in artists if a]
     return {
         "id": catalog_doc_id(content_type, entity_id),
@@ -128,7 +147,9 @@ def build_catalog_doc(
         "title": title or "",
         "artists": " ".join(names),
         "popularity_score": popularity_score or 0.0,
-        "dedup_key": normalise_dedup_key(content_type, title, names[0] if names else None),
+        "dedup_key": normalise_dedup_key(
+            content_type, title, names[0] if names else None, work_mbid
+        ),
     }
 
 

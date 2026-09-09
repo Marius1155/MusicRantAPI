@@ -90,16 +90,20 @@ async def sync_catalog(db: AsyncSession, content_type: str, ids: Iterable[int]) 
     model, junction, fk = CATALOG_TARGETS[content_type]
     title = title_column(model)
 
-    rows = (await db.execute(
-        select(model.id, title, model.popularity_score).where(model.id.in_(ids))
-    )).all()
+    # Only songs carry a work, and it changes their dedup key, so it has to be selected
+    # here rather than defaulted - a doc rebuilt without it would silently fall back to
+    # title+artist and start colliding with the artist's other song of the same name.
+    work = getattr(model, "work_mbid", None)
+    columns = [model.id, title, model.popularity_score] + ([work] if work is not None else [])
+    rows = (await db.execute(select(*columns).where(model.id.in_(ids)))).all()
     found = [r[0] for r in rows]
     names = await artist_names(db, junction, fk, found)
 
     docs = [
-        meili.build_catalog_doc(content_type, rid, row_title, names.get(rid, ()),
-                                popularity_score=score)
-        for rid, row_title, score in rows
+        meili.build_catalog_doc(content_type, row[0], row[1], names.get(row[0], ()),
+                                popularity_score=row[2],
+                                work_mbid=row[3] if work is not None else None)
+        for row in rows
     ]
     gone = [meili.catalog_doc_id(content_type, i) for i in set(ids) - set(found)]
 
