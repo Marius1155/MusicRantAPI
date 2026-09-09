@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_premium
-from app.core.cache import cache_public
+from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations.youtube import (
@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["videos"])
 
-_cache = [Depends(cache_public())]
+_cache = [Depends(cache_detail())]
 
 
 def _join_names(items: list[str]) -> str:

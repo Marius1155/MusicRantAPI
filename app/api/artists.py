@@ -7,7 +7,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.cache import cache_public
+from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.schemas.common import (
     ArtistSummary,
@@ -20,7 +20,7 @@ from app.schemas.common import (
 from app.schemas.detail import ArtistDetailResponse
 from app.services.catalog import artists as svc
 
-router = APIRouter(tags=["artists"], dependencies=[Depends(cache_public())])
+router = APIRouter(tags=["artists"], dependencies=[Depends(cache_detail())])
 
 _Limit = Query(20, ge=1, le=100)
 _Offset = Query(0, ge=0)
@@ -38,7 +38,7 @@ async def artist_detail(artist_id: int, db: AsyncSession = Depends(get_db)):
 @router.get("/artists/{artist_id}/projects", response_model=Paginated[ProjectSummary])
 async def artist_projects(
     artist_id: int,
-    kind: str = Query("all", pattern="^(album|single_ep|all)$"),
+    kind: str = Query("all", pattern="^(album|compilation|single_ep|all)$"),
     sort: str = _Sort,
     exclude: int | None = None,
     limit: int = _Limit,

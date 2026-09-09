@@ -73,18 +73,35 @@ async def get_artist_detail(db: AsyncSession, artist_id: int) -> ArtistDetailRes
     return ArtistDetailResponse(**core.model_dump(), genres=genres)
 
 
+# MusicBrainz secondary types that mean "not a new studio album". Soundtracks sit here with
+# compilations: both are collections a listener browses separately from the real records.
+COMPILATION_TYPES = ("Compilation", "Soundtrack")
+
+
 async def list_artist_projects(
     db: AsyncSession, artist_id: int, *, kind: str, sort: str, exclude: int | None,
     limit: int, offset: int,
 ) -> Paginated[ProjectSummary]:
-    """kind: 'album' | 'single_ep' | 'all'. One ProjectArtist row per project, so no dupes."""
+    """kind: 'album' | 'compilation' | 'single_ep' | 'all'. One ProjectArtist row per project.
+
+    'album' is a real studio album: compilations, greatest-hits and soundtracks are the same
+    ProjectType but a different thing to a listener, so they get their own shelf.
+    """
     base = (
         select(Project)
         .join(ProjectArtist, ProjectArtist.project_id == Project.id)
         .where(ProjectArtist.artist_id == artist_id)
     )
     if kind == "album":
-        base = base.where(Project.project_type.in_(_ALBUM_TYPES))
+        base = base.where(
+            Project.project_type.in_(_ALBUM_TYPES),
+            ~Project.secondary_types.overlap(COMPILATION_TYPES),
+        )
+    elif kind == "compilation":
+        base = base.where(
+            Project.project_type.in_(_ALBUM_TYPES),
+            Project.secondary_types.overlap(COMPILATION_TYPES),
+        )
     elif kind == "single_ep":
         base = base.where(Project.project_type.in_(_SINGLE_EP_TYPES))
     if exclude is not None:

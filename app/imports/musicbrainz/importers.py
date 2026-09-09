@@ -75,6 +75,7 @@ class ParsedProject:
     links: dict[str, str] = field(default_factory=dict)  # streaming columns
     tracks: list[ParsedTrack] = field(default_factory=list)
     search_text: str = ""       # title + artist names, for Postgres FTS
+    secondary_types: list[str] = field(default_factory=list)  # MB: "Compilation", "Live", ...
 
 
 # Genre upsert
@@ -325,6 +326,7 @@ async def upsert_project(
         "release_group_mbid": parsed.release_group_mbid,
         "title": parsed.title,
         "project_type": parsed.project_type,
+        "secondary_types": parsed.secondary_types,
         "release_date": parsed.release_date or "",
         "number_of_songs": len(valid_tracks),
         "length": total_length,

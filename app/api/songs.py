@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.cache import cache_public
+from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.schemas.common import (
     MusicVideoSummary,
@@ -15,7 +15,7 @@ from app.schemas.common import (
 from app.schemas.detail import SongDetailResponse
 from app.services.catalog import songs as svc
 
-router = APIRouter(tags=["songs"], dependencies=[Depends(cache_public())])
+router = APIRouter(tags=["songs"], dependencies=[Depends(cache_detail())])
 
 _Limit = Query(20, ge=1, le=100)
 _Offset = Query(0, ge=0)

@@ -60,6 +60,10 @@ class ProjectDetailResponse(ProjectCore):
     songs: list[ProjectSongItem] = []
     covers: list[CoverRef] = []
     categories: list[CategoryRatingOut] = []
+    # False until the lazy cover job has run for this album at least once. It separates
+    # "artwork is still on its way" from "we looked and there is none", which the client
+    # needs before it can promise a cover is coming or let anyone submit one.
+    cover_lookup_done: bool = False
 
 
 # Song

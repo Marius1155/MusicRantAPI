@@ -93,6 +93,9 @@ async def get_project_detail(db: AsyncSession, project_id: int) -> ProjectDetail
     return ProjectDetailResponse(
         **core.model_dump(), genres=genres, artists=artists, songs=songs, covers=covers,
         categories=categories,
+        # cover_checked_at is stamped by the lazy cover job whether or not it found art, so
+        # its presence is exactly "we have already looked".
+        cover_lookup_done=project.cover_checked_at is not None,
     )
 
 

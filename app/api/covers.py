@@ -38,6 +38,7 @@ from app.schemas.admin import (
 from app.schemas.cover import ConfirmCoverRequest, CoverResponse, CoverUploadUrlResponse
 from app.schemas.detail import CoverDetailResponse
 from app.services import moderation
+from app.services.cache_invalidation import purge_object_soon
 from app.services.catalog import covers as detail_svc
 from app.utils.colors import COLOR_FIELDS, process_album_colors
 from app.workers.notification_tasks import enqueue_push
@@ -234,6 +235,7 @@ async def approve_cover(
     cover.status = CoverStatus.APPROVED
     moderation.log_action(db, admin.id, "cover.approve", "covers", cover.id)
     await db.commit()
+    purge_object_soon("projects", cover.object_id)
     await db.refresh(cover)
     _notify(
         cover.added_by_id, "Cover approved",
@@ -257,6 +259,7 @@ async def disapprove_cover(
     cover.status = CoverStatus.DISAPPROVED
     moderation.log_action(db, admin.id, "cover.disapprove", "covers", cover.id)
     await db.commit()
+    purge_object_soon("projects", cover.object_id)
     await db.refresh(cover)
     _notify(
         cover.added_by_id, "Cover not approved",
@@ -301,6 +304,7 @@ async def replace_cover(
     )
     await db.commit()
     await db.refresh(replacement)
+    purge_object_soon("projects", cover.object_id)
 
     _notify(
         cover.added_by_id, "Cover not approved",

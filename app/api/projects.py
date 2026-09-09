@@ -4,13 +4,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.cache import cache_public
+from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.schemas.common import MusicVideoSummary, Paginated, PerformanceSummary
 from app.schemas.detail import ProjectDetailResponse
 from app.services.catalog import projects as svc
 
-router = APIRouter(tags=["projects"], dependencies=[Depends(cache_public())])
+router = APIRouter(tags=["projects"], dependencies=[Depends(cache_detail())])
 
 
 @router.get("/projects/{project_id}", response_model=ProjectDetailResponse)

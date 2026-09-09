@@ -18,7 +18,7 @@ from app.models.media import (
     music_video_songs, performance_video_artists,
 )
 from app.models.music import Project, ProjectArtist, Song, SongArtist
-from app.schemas.common import ArtistRef, OrderingObject
+from app.schemas.common import ArtistRef, Colors12, OrderingObject
 
 
 async def resolve_orderings(
@@ -69,19 +69,26 @@ async def _song_artists(db: AsyncSession, ids: list[int]) -> dict[int, list[Arti
     return out
 
 
-async def _project_cover_images(db: AsyncSession, ids: list[int]) -> dict[int, str]:
-    """The approved position-1 cover image per project (the imported primary art)."""
+async def _project_covers(db: AsyncSession, ids: list[int]) -> dict[int, Cover]:
+    """The approved position-1 cover per project (the imported primary art)."""
     if not ids:
         return {}
     rows = (await db.execute(
-        select(Cover.object_id, Cover.image).where(
+        select(Cover).where(
             Cover.content_type == "projects",
             Cover.object_id.in_(ids),
             Cover.position == 1,
             Cover.status == CoverStatus.APPROVED,
         )
-    )).all()
-    return {oid: img for oid, img in rows}
+    )).scalars().all()
+    return {c.object_id: c for c in rows}
+
+
+def _palette(source) -> Colors12 | None:
+    """The 12 colors off any cover/entity that carries them; None if never extracted."""
+    if source is None or not getattr(source, "primary_color_light", ""):
+        return None
+    return Colors12.model_validate(source, from_attributes=True)
 
 
 # Per-type handlers
@@ -89,10 +96,13 @@ async def _project_cover_images(db: AsyncSession, ids: list[int]) -> dict[int, s
 async def _projects(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], OrderingObject]:
     rows = (await db.execute(select(Project).where(Project.id.in_(ids)))).scalars().all()
     artists = await _project_artists(db, ids)
-    covers = await _project_cover_images(db, ids)
+    covers = await _project_covers(db, ids)
     return {
         ("projects", p.id): OrderingObject(
-            title=p.title, image=covers.get(p.id), artists=artists.get(p.id, [])
+            title=p.title,
+            image=covers[p.id].image if p.id in covers else None,
+            artists=artists.get(p.id, []),
+            colors=_palette(covers.get(p.id)),
         )
         for p in rows
     }
@@ -104,13 +114,14 @@ async def _songs(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], Orde
     # a song has no art of its own; borrow the best project's cover
     from app.services.catalog.builders import _song_best_projects
     best = await _song_best_projects(db, ids)
-    covers = await _project_cover_images(db, list(set(best.values())))
+    covers = await _project_covers(db, list(set(best.values())))
     out: dict[tuple[str, int], OrderingObject] = {}
     for s in rows:
         pid = best.get(s.id)
+        cover = covers.get(pid) if pid else None
         out[("songs", s.id)] = OrderingObject(
-            title=s.title, image=covers.get(pid) if pid else None, artists=artists.get(s.id, []),
-            project_id=pid,
+            title=s.title, image=cover.image if cover else None, artists=artists.get(s.id, []),
+            project_id=pid, colors=_palette(cover),
         )
     return out
 
@@ -137,7 +148,9 @@ async def _covers(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], Ord
             proj = projects.get(c.object_id)
             title = proj.title if proj else ""
             artists = p_artists.get(c.object_id, [])
-        out[("covers", c.id)] = OrderingObject(title=title, image=c.image, artists=artists)
+        out[("covers", c.id)] = OrderingObject(
+            title=title, image=c.image, artists=artists, colors=_palette(c),
+        )
     return out
 
 
@@ -167,7 +180,8 @@ async def _music_videos(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int
     artists = await _mv_artists(db, ids)
     return {
         ("music_videos", m.id): OrderingObject(
-            title=m.title, image=m.thumbnail, artists=artists.get(m.id, [])
+            title=m.title, image=m.thumbnail, artists=artists.get(m.id, []),
+            colors=_palette(m),
         )
         for m in rows
     }
@@ -194,7 +208,8 @@ async def _performances(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int
     artists = await _perf_artists(db, ids)
     return {
         ("performance_videos", p.id): OrderingObject(
-            title=p.title, image=p.thumbnail, artists=artists.get(p.id, [])
+            title=p.title, image=p.thumbnail, artists=artists.get(p.id, []),
+            colors=_palette(p),
         )
         for p in rows
     }
@@ -202,17 +217,30 @@ async def _performances(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int
 
 async def _events(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], OrderingObject]:
     rows = (await db.execute(select(Event).where(Event.id.in_(ids)))).scalars().all()
-    return {("events", e.id): OrderingObject(title=e.name, image=e.picture) for e in rows}
+    return {
+        ("events", e.id): OrderingObject(title=e.name, image=e.picture, colors=_palette(e))
+        for e in rows
+    }
 
 
 async def _event_series(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], OrderingObject]:
     rows = (await db.execute(select(EventSeries).where(EventSeries.id.in_(ids)))).scalars().all()
-    return {("event_series", s.id): OrderingObject(title=s.name, image=s.picture) for s in rows}
+    return {
+        ("event_series", s.id): OrderingObject(
+            title=s.name, image=s.picture, colors=_palette(s),
+        )
+        for s in rows
+    }
 
 
 async def _artists(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], OrderingObject]:
     rows = (await db.execute(select(Artist).where(Artist.id.in_(ids)))).scalars().all()
-    return {("artists", a.id): OrderingObject(title=a.name, image=a.picture or None) for a in rows}
+    return {
+        ("artists", a.id): OrderingObject(
+            title=a.name, image=a.picture or None, colors=_palette(a),
+        )
+        for a in rows
+    }
 
 
 _HANDLERS = {

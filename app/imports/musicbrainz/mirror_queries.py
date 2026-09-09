@@ -65,6 +65,29 @@ async def fetch_release_groups(session: AsyncSession, rg_mbids: list[str]) -> li
     )
 
 
+async def fetch_release_group_secondary_types(
+    session: AsyncSession, rg_ids: list[int]
+) -> list[dict]:
+    """release_group id -> one row per secondary type name ("Compilation", "Live", ...).
+
+    Orthogonal to the primary type: these are what separate a greatest-hits package or a
+    soundtrack from an artist's actual albums.
+    """
+    if not rg_ids:
+        return []
+    return await _rows(
+        session,
+        """
+        SELECT j.release_group AS rg_id, st.name
+        FROM release_group_secondary_type_join j
+        JOIN release_group_secondary_type st ON st.id = j.secondary_type
+        WHERE j.release_group IN :rg_ids
+        """,
+        expanding=["rg_ids"],
+        rg_ids=rg_ids,
+    )
+
+
 async def fetch_release_groups_by_barcode(
     session: AsyncSession, barcodes: list[str]
 ) -> list[dict]:

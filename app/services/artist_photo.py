@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.services.cache_invalidation import purge_object
 from app.core.throttle import acquire
 from app.integrations.apple_music import (
     extract_apple_artist_id,
@@ -185,6 +186,10 @@ async def run_artist_photo_enrichment(
             else:
                 display_picture = artist.picture or None
                 display_colors = {f: getattr(artist, f) for f in COLOR_FIELDS}
+
+    if new_picture:
+        # The artist page cached without a photo; drop it so the new one shows now.
+        await purge_object("artists", artist_id)
 
     return ArtistPhotoResult(
         status=status,

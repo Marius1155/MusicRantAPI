@@ -267,6 +267,13 @@ class Settings(BaseSettings):
 
     # Sharing / deep links (served by app/api/links.py, behind Cloudflare)
     APP_BASE_URL: str = "https://musicrant.app"
+
+    # Edge cache invalidation. Detail/list responses are cached by Cloudflare (see core/cache.py);
+    # when an object's vital data changes we purge its URLs instead of waiting out s-maxage.
+    # Unset = purging is skipped (local/dev), and the TTL alone applies.
+    API_BASE_URL: str = "https://api.musicrant.app"
+    CLOUDFLARE_ZONE_ID: str = ""
+    CLOUDFLARE_API_TOKEN: str = ""
     IOS_APP_ID: str = ""                        # "TEAMID.com.musicrant.app" (for apple-app-site-association)
     IOS_APP_STORE_ID: str = ""                  # numeric App Store id (App Store URL)
     ANDROID_PACKAGE_NAME: str = ""              # "app.musicrant" (assetlinks.json)

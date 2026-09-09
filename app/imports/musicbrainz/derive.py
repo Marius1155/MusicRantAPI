@@ -225,6 +225,12 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
             if cur is None or date_sort_key(*parts) < date_sort_key(*cur):
                 earliest_date[d["release"]] = parts
 
+        # "Compilation", "Live", "Soundtrack"... - what separates a greatest-hits package
+        # from an artist's actual albums. Orthogonal to the primary type.
+        rg_secondary: dict[int, list[str]] = defaultdict(list)
+        for row in await mq.fetch_release_group_secondary_types(mdb, rg_ids):
+            rg_secondary[row["rg_id"]].append(row["name"])
+
         rg_first_iso: dict[int, str] = {}
         for d in await mq.fetch_rg_first_release_dates(mdb, rg_ids):
             iso = iso_from_parts(d["year"], d["month"], d["day"])
@@ -474,6 +480,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                         parsed_project = ParsedProject(
                             release_group_mbid=rg["gid"], release_mbid=rel["gid"], title=rg["name"],
                             project_type=project_type, release_date=release_date,
+                            secondary_types=sorted(rg_secondary.get(rg_id, [])),
                             artist_credit_id=rg["artist_credit"],
                             label_name=(label_by_release.get(rel_id) or (None, None))[0],
                             label_mbid=(label_by_release.get(rel_id) or (None, None))[1],

@@ -126,6 +126,9 @@ class OrderingObject(BaseModel):
     image: str | None = None
     artists: list[ArtistRef] = []
     project_id: int | None = None  # for songs (no detail view): the project to open on tap
+    # The object's own palette, so a card referencing it can be tinted with its colors
+    # instead of a flat gray. Null when the source has no extracted palette yet.
+    colors: Colors12 | None = None
 
 
 # Card summaries (list items)

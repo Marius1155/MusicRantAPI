@@ -46,7 +46,10 @@ class Song(SearchableMixin, Base):
     musicbrainz_id: Mapped[str | None] = mapped_column(String(36), unique=True)
     # Canonical ISRC (lexicographically smallest of the recording's ISRCs) - the
     # dedup key. `isrcs` keeps the full set so Apple Music can be queried by all.
-    isrc: Mapped[str | None] = mapped_column(String(12), unique=True, index=True)
+    # unique only: the UNIQUE constraint's index already serves every isrc lookup, and
+    # `index=True` was quietly creating a second identical btree on the same column - two
+    # index writes per row on a 28M-row table for no read benefit (migration 0069).
+    isrc: Mapped[str | None] = mapped_column(String(12), unique=True)
     isrcs: Mapped[list[str] | None] = mapped_column(ARRAY(String(12)))
     # MusicBrainz work this recording is *of*, set only when the recording links to exactly
     # one work. It is what separates "the same song again" from "a different song with the
@@ -173,6 +176,12 @@ class Project(SearchableMixin, Base):
     apple_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Last time we tried to fetch/upload this album's cover (null = never). Gates lazy cover uploads.
     cover_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # MusicBrainz release-group secondary types ("Compilation", "Live", "Soundtrack", "Remix"...).
+    # Orthogonal to project_type, which only says album/EP/single: a compilation IS an album.
+    # Stored as the raw MB names so a new split (live albums, soundtracks) needs no migration.
+    secondary_types: Mapped[list[str]] = mapped_column(
+        ARRAY(String(32)), default=list, server_default="{}"
+    )
 
     # Denormalized review distribution
     reviews_count: Mapped[int] = mapped_column(Integer, default=0)

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_premium, require_staff
-from app.core.cache import cache_public
+from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations.cloudinary_uploads import (
@@ -41,7 +41,7 @@ from app.workers import search_tasks
 
 router = APIRouter(tags=["events"])
 
-_cache = [Depends(cache_public())]
+_cache = [Depends(cache_detail())]
 
 
 # Create (subscribers)
