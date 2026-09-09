@@ -24,6 +24,9 @@ _client = None
 # enforces, so a 60s clip gets one every 6s.
 FRAME_CAPTURE_COUNT = 10
 
+# Longest side of the transcode, whichever way up the clip is.
+MAX_DIMENSION = 1280
+
 
 class MediaConvertError(Exception):
     """Job submission or lookup failed."""
@@ -53,7 +56,10 @@ def _job_settings(input_url: str, output_prefix: str, duration_seconds: float) -
         "Inputs": [{
             "FileInput": input_url,
             "AudioSelectors": {"Audio Selector 1": {"DefaultSelection": "DEFAULT"}},
-            "VideoSelector": {},
+            # Phones record portrait as landscape frames plus a rotation matrix in the
+            # container. MediaConvert ignores that by default, which turns every portrait clip
+            # on its side; AUTO applies it.
+            "VideoSelector": {"Rotate": "AUTO"},
             "TimecodeSource": "ZEROBASED",
         }],
         "OutputGroups": [
@@ -67,10 +73,13 @@ def _job_settings(input_url: str, output_prefix: str, duration_seconds: float) -
                     "NameModifier": "720p",
                     "ContainerSettings": {"Container": "MP4", "Mp4Settings": {}},
                     "VideoDescription": {
-                        # Height only: width follows the source aspect instead of pillarboxing
-                        # a portrait clip, which is most of what gets posted.
-                        "Height": 720,
-                        "ScalingBehavior": "DEFAULT",
+                        # A square box with FIT_NO_UPSCALE caps the longest side and lets the
+                        # frame follow the source aspect, so portrait comes out 720x1280 and
+                        # landscape 1280x720 - no pillarboxing either way. Measured, not
+                        # assumed: DEFAULT pads to the stated resolution.
+                        "Width": MAX_DIMENSION,
+                        "Height": MAX_DIMENSION,
+                        "ScalingBehavior": "FIT_NO_UPSCALE",
                         "CodecSettings": {
                             "Codec": "H_264",
                             "H264Settings": {
@@ -101,7 +110,9 @@ def _job_settings(input_url: str, output_prefix: str, duration_seconds: float) -
                     "NameModifier": "frame",
                     "ContainerSettings": {"Container": "RAW"},
                     "VideoDescription": {
-                        "Height": 720,
+                        "Width": MAX_DIMENSION,
+                        "Height": MAX_DIMENSION,
+                        "ScalingBehavior": "FIT_NO_UPSCALE",
                         "CodecSettings": {
                             "Codec": "FRAME_CAPTURE",
                             "FrameCaptureSettings": {

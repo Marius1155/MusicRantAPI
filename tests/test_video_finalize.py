@@ -1,8 +1,9 @@
-"""Poster-frame selection for a finished transcode."""
+"""Transcode job settings and poster-frame selection."""
 import io
 
 from PIL import Image
 
+from app.integrations.mediaconvert import FRAME_CAPTURE_COUNT, MAX_DIMENSION, _job_settings
 from app.workers.video_tasks import _best_frame
 
 
@@ -30,3 +31,29 @@ def test_no_frames_means_no_poster():
 def test_unreadable_frames_fall_back_to_the_first():
     frames = [("f0", b"not an image"), ("f1", b"also not an image")]
     assert _best_frame(frames) == frames[0][1]
+
+
+# --- job settings ---------------------------------------------------------
+
+def test_the_job_applies_container_rotation():
+    """Phones store portrait as landscape frames plus a rotation matrix. Ignoring it, which is
+    MediaConvert's default, puts every portrait clip on its side."""
+    settings = _job_settings("s3://in/clip.mp4", "posts/1/tok/v1", 30.0)
+    assert settings["Inputs"][0]["VideoSelector"]["Rotate"] == "AUTO"
+
+
+def test_both_outputs_cap_the_longest_side_without_padding():
+    settings = _job_settings("s3://in/clip.mp4", "posts/1/tok/v1", 30.0)
+    for group in settings["OutputGroups"]:
+        video = group["Outputs"][0]["VideoDescription"]
+        assert video["Width"] == video["Height"] == MAX_DIMENSION, group["Name"]
+        # DEFAULT would pillarbox a portrait clip into a landscape frame.
+        assert video["ScalingBehavior"] == "FIT_NO_UPSCALE", group["Name"]
+
+
+def test_frames_are_spread_across_the_clip():
+    settings = _job_settings("s3://in/clip.mp4", "posts/1/tok/v1", 60.0)
+    frames = next(g for g in settings["OutputGroups"] if g["Name"] == "frames")
+    capture = frames["Outputs"][0]["VideoDescription"]["CodecSettings"]["FrameCaptureSettings"]
+    assert capture["MaxCaptures"] == FRAME_CAPTURE_COUNT
+    assert capture["FramerateDenominator"] == 6  # one every 6s over a 60s clip
