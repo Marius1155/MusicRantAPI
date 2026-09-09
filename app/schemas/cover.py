@@ -1,11 +1,12 @@
 from pydantic import BaseModel
 
 from app.models.media import CoverStatus
-from app.schemas.profile import UploadSignatureResponse
+from app.schemas.profile import ImageUploadTicket
 
 
-class CoverUploadUrlResponse(UploadSignatureResponse):
-    """Signed Cloudinary params + the token to echo back when confirming the upload."""
+class CoverUploadUrlResponse(ImageUploadTicket):
+    """Presigned upload plus the token to echo back when confirming. token duplicates
+    media_token so the existing client field keeps working."""
     token: str
 
 

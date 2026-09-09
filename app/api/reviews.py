@@ -21,14 +21,15 @@ from app.api.auth import get_current_user, get_current_user_optional
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
+from app.integrations import s3_media
 from app.integrations.cloudinary_uploads import (
-    CloudinaryError,
     build_signed_media_upload,
     destroy_media,
     fetch_media,
     public_id_for_post,
     verify_notification_signature,
 )
+from app.services import media_uploads
 from app.models.event import Event
 from app.models.mixins import build_search_text
 from app.models.music import ProjectSong, Song
@@ -243,67 +244,63 @@ async def post_media_upload_url(
     body: MediaUploadRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Signed Cloudinary params for each photo/video, before creating the post."""
+    """A presigned PUT per photo/video, minted before the post exists."""
     items = []
-    for kind in body.kinds:
-        token = secrets.token_hex(8)
-        public_id = public_id_for_post(current_user.id, token)
-        try:
-            params = build_signed_media_upload(public_id, kind)
-        except CloudinaryError:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Media uploads are not available right now.",
-            )
-        items.append(SignedUpload(token=token, kind=kind, **params))
+    for item in body.items:
+        if item.kind == "video":
+            token = secrets.token_hex(8)
+            params = build_signed_media_upload(public_id_for_post(current_user.id, token), "video")
+            items.append(SignedUpload(token=token, kind=item.kind, cloudinary=params))
+            continue
+        ticket = await media_uploads.presign(current_user.id, item.content_type, item.size)
+        items.append(SignedUpload(
+            token=ticket.media_token, kind=item.kind, upload_url=ticket.upload_url,
+            headers=ticket.headers, expires_in=ticket.expires_in,
+        ))
     return MediaUploadResponse(items=items)
 
 
 async def _resolve_media(user: User, body: CreatePostRequest) -> list[dict]:
-    """Read back uploaded assets (trust Cloudinary, not the client); destroy everything
-    and fail the post if any asset is missing/rejected/too long."""
+    """Turn the uploaded tokens into stored renditions. Anything already written is removed
+    if a later item fails, so a rejected post leaves nothing behind."""
     media: list[dict] = []
-    fetched: list[tuple[str, str]] = []  # (public_id, resource_type) to clean up on failure
-
-    def fail(code: int, detail: str):
-        return HTTPException(status_code=code, detail=detail)
+    stored: list[str] = []  # prefixes to unwind on failure
 
     try:
         if body.gif is not None:
+            # Giphy is hot-linked, nothing of ours to store.
             media.append({"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
                           "width": body.gif.width, "height": body.gif.height})
         elif body.video is not None:
+            # Video is the one path still on Cloudinary: it needs a transcode we have no
+            # ffmpeg for, so it waits on MediaConvert (MEDIA_S3_PLAN.md 5).
             pid = public_id_for_post(user.id, body.video)
             res = await fetch_media(pid, "video")
             if res is None:
-                raise fail(status.HTTP_400_BAD_REQUEST, "Uploaded video not found.")
-            url, w, h, duration, moderation = res
-            fetched.append((pid, "video"))
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded video not found.")
+            url, width, height, duration, moderation = res
             if duration and duration > settings.POST_VIDEO_MAX_SECONDS:
-                raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                           f"Video exceeds {settings.POST_VIDEO_MAX_SECONDS}s.")
+                await destroy_media(pid, "video")
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    f"Video exceeds {settings.POST_VIDEO_MAX_SECONDS}s.")
             if moderation == "rejected":
-                raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY, "Video rejected by moderation.")
-            media.append({"kind": MediaKind.VIDEO, "url": url, "public_id": pid, "width": w, "height": h})
+                await destroy_media(pid, "video")
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    "Video rejected by moderation.")
+            media.append({"kind": MediaKind.VIDEO, "url": url, "public_id": pid,
+                          "width": width, "height": height})
         elif body.photos:
-            for i, token in enumerate(body.photos):
-                pid = public_id_for_post(user.id, token)
-                res = await fetch_media(pid, "image")
-                if res is None:
-                    raise fail(status.HTTP_400_BAD_REQUEST, "An uploaded photo was not found.")
-                url, w, h, _dur, moderation = res
-                fetched.append((pid, "image"))
-                if moderation == "rejected":
-                    raise fail(status.HTTP_422_UNPROCESSABLE_ENTITY, "A photo was rejected by moderation.")
-                media.append({"kind": MediaKind.IMAGE, "url": url, "public_id": pid,
-                              "width": w, "height": h, "position": i})
-    except CloudinaryError:
-        for pid, rt in fetched:
-            await destroy_media(pid, rt)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read uploaded media.")
+            for position, token in enumerate(body.photos):
+                prefix = s3_media.post_prefix(user.id, token)
+                result = await media_uploads.confirm(
+                    role="post", prefix=prefix, user_id=user.id, token=token, current_url=None,
+                )
+                stored.append(prefix)
+                media.append({"kind": MediaKind.IMAGE, "url": result.url, "public_id": prefix,
+                              "width": result.width, "height": result.height, "position": position})
     except HTTPException:
-        for pid, rt in fetched:
-            await destroy_media(pid, rt)
+        for prefix in stored:
+            await s3_media.delete_media(prefix)
         raise
     return media
 
@@ -700,7 +697,10 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
     media_rows = (await db.execute(select(ReviewMedia).where(ReviewMedia.review_id == review.id))).scalars().all()
     for m in media_rows:
         if m.public_id:
-            await destroy_media(m.public_id, "video" if m.kind == MediaKind.VIDEO else "image")
+            if m.kind == MediaKind.VIDEO:
+                await destroy_media(m.public_id, "video")
+            else:
+                await s3_media.delete_media(m.public_id)
 
     rl_id = review.ranked_list_id
     review.ranked_list_id = None

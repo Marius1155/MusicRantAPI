@@ -1,7 +1,9 @@
 """Events & event series: subscribers create them (also created inline during performance
-import); admins attach the picture afterward via a signed Cloudinary upload.
+import); admins attach the picture afterward via a presigned S3 upload.
 """
 from __future__ import annotations
+
+from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,13 +12,8 @@ from app.api.auth import require_premium, require_staff
 from app.core.cache import cache_detail
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.integrations.cloudinary_uploads import (
-    CloudinaryError,
-    build_signed_upload,
-    destroy_image,
-    fetch_image,
-    public_id_for_event,
-)
+from app.integrations import s3_media
+from app.services import media_uploads
 from app.models.event import Event, EventSeries
 from app.models.user import User
 from app.schemas.event import (
@@ -34,7 +31,7 @@ from app.schemas.common import (
     SongSummary,
 )
 from app.schemas.detail import EventDetailResponse, EventSeriesDetailResponse
-from app.schemas.profile import UploadSignatureResponse
+from app.schemas.profile import ConfirmImageRequest, ImageUploadRequest, ImageUploadTicket
 from app.services.catalog import events as detail_svc
 from app.services.events import create_event, create_event_series
 from app.workers import search_tasks
@@ -74,42 +71,25 @@ async def create_new_event(
 
 # Admin picture upload (signed Cloudinary, 12 colors, auto-confirmed)
 
-async def _upload_url(kind: str, entity_id: int) -> UploadSignatureResponse:
-    try:
-        return UploadSignatureResponse(**build_signed_upload(public_id_for_event(kind, entity_id)))
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Image uploads are not available right now.",
-        )
+async def _upload_url(user_id: int, body: ImageUploadRequest) -> ImageUploadTicket:
+    ticket = await media_uploads.presign(user_id, body.content_type, body.size)
+    return ImageUploadTicket(**asdict(ticket))
 
 
-async def _confirm_image(kind: str, entity, db: AsyncSession):
-    from app.utils.colors import COLOR_FIELDS, process_album_colors
+async def _confirm_image(kind: str, entity, user_id: int, token: str, db: AsyncSession):
+    from app.utils.colors import COLOR_FIELDS
 
-    try:
-        result = await fetch_image(public_id_for_event(kind, entity.id))
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not read the uploaded image."
-        )
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No uploaded image found; upload to Cloudinary first.",
-        )
-    url, colors, moderation = result
-    if moderation == "rejected":
-        await destroy_image(public_id_for_event(kind, entity.id))
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="That image was rejected by content moderation.",
-        )
-    palette = process_album_colors(colors)
-    entity.picture = url
+    confirmed = await media_uploads.confirm(
+        role="event",
+        prefix=s3_media.event_prefix(kind, entity.id),
+        user_id=user_id,
+        token=token,
+        current_url=entity.picture,
+    )
+    entity.picture = confirmed.url
     entity.picture_is_confirmed = True
     for field in COLOR_FIELDS:
-        setattr(entity, field, palette[field])
+        setattr(entity, field, confirmed.colors[field])
     await db.commit()
     await db.refresh(entity)
     return entity
@@ -131,40 +111,44 @@ async def _get_series(series_id: int, db: AsyncSession) -> EventSeries:
 
 @router.post(
     "/admin/events/{event_id}/image/upload-url",
-    response_model=UploadSignatureResponse,
+    response_model=ImageUploadTicket,
     dependencies=[Depends(rate_limit(20, 300, "eventimg"))],
 )
 async def event_image_upload_url(
-    event_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
+    event_id: int, body: ImageUploadRequest,
+    staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
 ):
     await _get_event(event_id, db)
-    return await _upload_url("event", event_id)
+    return await _upload_url(staff.id, body)
 
 
 @router.put("/admin/events/{event_id}/image", response_model=EventResponse)
 async def confirm_event_image(
-    event_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
+    event_id: int, body: ConfirmImageRequest,
+    staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
 ):
-    return await _confirm_image("event", await _get_event(event_id, db), db)
+    return await _confirm_image("event", await _get_event(event_id, db), staff.id, body.media_token, db)
 
 
 @router.post(
     "/admin/event-series/{series_id}/image/upload-url",
-    response_model=UploadSignatureResponse,
+    response_model=ImageUploadTicket,
     dependencies=[Depends(rate_limit(20, 300, "eventimg"))],
 )
 async def series_image_upload_url(
-    series_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
+    series_id: int, body: ImageUploadRequest,
+    staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
 ):
     await _get_series(series_id, db)
-    return await _upload_url("series", series_id)
+    return await _upload_url(staff.id, body)
 
 
 @router.put("/admin/event-series/{series_id}/image", response_model=EventSeriesResponse)
 async def confirm_series_image(
-    series_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
+    series_id: int, body: ConfirmImageRequest,
+    staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)
 ):
-    return await _confirm_image("series", await _get_series(series_id, db), db)
+    return await _confirm_image("series", await _get_series(series_id, db), staff.id, body.media_token, db)
 
 
 # Public detail views + lists (CDN-cacheable)

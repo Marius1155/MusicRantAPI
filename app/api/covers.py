@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
@@ -19,13 +20,8 @@ from app.api.auth import require_premium_or_staff, require_staff
 from app.core.cache import cache_public
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.integrations.cloudinary_uploads import (
-    CloudinaryError,
-    build_signed_upload,
-    destroy_image,
-    fetch_image,
-    public_id_for_cover,
-)
+from app.integrations import s3_media
+from app.services import media_uploads
 from app.models.media import Cover, CoverStatus
 from app.models.artist import Artist
 from app.models.music import Project, ProjectArtist
@@ -40,7 +36,8 @@ from app.schemas.detail import CoverDetailResponse
 from app.services import moderation
 from app.services.cache_invalidation import purge_object_soon
 from app.services.catalog import covers as detail_svc
-from app.utils.colors import COLOR_FIELDS, process_album_colors
+from app.schemas.profile import ImageUploadRequest
+from app.utils.colors import COLOR_FIELDS
 from app.workers.notification_tasks import enqueue_push
 
 logger = logging.getLogger(__name__)
@@ -67,22 +64,15 @@ def _notify(user_id: int | None, title: str, body: str, data: dict) -> None:
 )
 async def cover_upload_url(
     project_id: int,
+    body: ImageUploadRequest,
     current_user: User = Depends(require_premium_or_staff),
     db: AsyncSession = Depends(get_db),
 ):
-    """Mint a signed Cloudinary upload for a new alternative cover on this project."""
+    """Presigned upload for a new alternative cover on this project."""
     if await db.get(Project, project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-    token = secrets.token_hex(8)
-    public_id = public_id_for_cover(project_id, current_user.id, token)
-    try:
-        params = build_signed_upload(public_id)
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Image uploads are not available right now.",
-        )
-    return CoverUploadUrlResponse(**params, token=token)
+    ticket = await media_uploads.presign(current_user.id, body.content_type, body.size)
+    return CoverUploadUrlResponse(**asdict(ticket), token=ticket.media_token)
 
 
 @router.post(
@@ -104,31 +94,15 @@ async def confirm_cover(
 async def _ingest_upload(
     db: AsyncSession, project_id: int, uploader_id: int, token: str, new_status: CoverStatus
 ) -> Cover:
-    """Read back a just-uploaded Cloudinary asset and store it as a cover in [new_status]."""
+    """Store a just-uploaded image as a cover in [new_status], renditions and all."""
     if await db.get(Project, project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
 
-    public_id = public_id_for_cover(project_id, uploader_id, token)
-    try:
-        result = await fetch_image(public_id)
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not read the uploaded image."
-        )
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No uploaded image found; upload to Cloudinary first.",
-        )
-    url, colors, verdict = result
-    if verdict == "rejected":  # automated pre-filter before the manual queue
-        await destroy_image(public_id)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="That image was rejected by content moderation.",
-        )
-
-    palette = process_album_colors(colors)
+    prefix = s3_media.submitted_cover_prefix(project_id, uploader_id, token)
+    confirmed = await media_uploads.confirm(
+        role="cover", prefix=prefix, user_id=uploader_id, token=token, current_url=None,
+    )
+    url, public_id, palette = confirmed.url, prefix, confirmed.colors
     # Position 1 is the imported primary cover; user uploads take the next free slot.
     for _ in range(5):
         max_pos = await db.scalar(
@@ -255,7 +229,7 @@ async def disapprove_cover(
     """Reject a cover: delete the Cloudinary asset, keep the row for the record."""
     cover = await _get_pending(cover_id, db)
     if cover.public_id:
-        await destroy_image(cover.public_id)
+        await s3_media.delete_media(cover.public_id)
     cover.status = CoverStatus.DISAPPROVED
     moderation.log_action(db, admin.id, "cover.disapprove", "covers", cover.id)
     await db.commit()
@@ -296,7 +270,7 @@ async def replace_cover(
     )
 
     if cover.public_id:
-        await destroy_image(cover.public_id)
+        await s3_media.delete_media(cover.public_id)
     cover.status = CoverStatus.DISAPPROVED
     moderation.log_action(
         db, admin.id, "cover.replace", "covers", cover.id,

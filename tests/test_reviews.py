@@ -197,16 +197,21 @@ def test_ordering_allows_artists():
 
 def test_media_upload_rejects_mix():
     with pytest.raises(ValidationError):
-        MediaUploadRequest(kinds=["video", "image"])
+        MediaUploadRequest(items=[{"kind": "video"}, {"kind": "image"}])
 
 
 def test_media_upload_rejects_too_many():
     with pytest.raises(ValidationError):
-        MediaUploadRequest(kinds=["image"] * 5)
+        MediaUploadRequest(items=[{"kind": "image"}] * 5)
 
 
 def test_media_upload_ok():
-    assert MediaUploadRequest(kinds=["image", "image"]).kinds == ["image", "image"]
+    req = MediaUploadRequest(items=[
+        {"kind": "image", "content_type": "image/jpeg", "size": 1000},
+        {"kind": "image", "content_type": "image/png", "size": 2000},
+    ])
+    assert [i.kind for i in req.items] == ["image", "image"]
+
 
 
 def test_review_bad_content_type():

@@ -4,6 +4,7 @@ group management. Real-time sends also come over the WebSocket (app/ws.py), whic
 from __future__ import annotations
 
 import secrets
+from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, or_, select
@@ -15,10 +16,11 @@ from app.core import realtime
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
+from app.integrations import s3_media
 from app.integrations.cloudinary_uploads import (
-    CloudinaryError, build_signed_media_upload, build_signed_upload, destroy_image,
-    destroy_media, fetch_image, fetch_media, public_id_for_conversation,
+    CloudinaryError, build_signed_media_upload, destroy_media, fetch_media,
 )
+from app.services import media_uploads
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
 )
@@ -30,7 +32,7 @@ from app.schemas.messaging import (
     SendMessageRequest, ShareRequest, ShareResponse, ShareResult, StartDMRequest,
     UpdateGroupRequest, UserMini,
 )
-from app.schemas.profile import UploadSignatureResponse
+from app.schemas.profile import ConfirmImageRequest, ImageUploadRequest, ImageUploadTicket
 from app.services import messaging as svc
 from app.services import messaging_serialize as ser
 from app.services import share as share_svc
@@ -45,9 +47,9 @@ def _msg_public_id(user_id: int, token: str) -> str:
 
 # Shared send pipeline (used by REST + WS)
 
-async def _resolve_media(sender: User, body: SendMessageRequest) -> dict:
-    """Turn a send request into the message's stored fields, reading media back from
-    Cloudinary (no NSFW moderation on DMs). Returns kwargs for svc.send_message."""
+async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
+    """Turn a send request into the message's stored fields, reading the media back from
+    storage rather than trusting the client. DMs are not NSFW-scanned, only reportable."""
     mtype = MessageType(body.type)
     if mtype == MessageType.TEXT:
         return {"message_type": mtype, "text": body.text}
@@ -56,24 +58,34 @@ async def _resolve_media(sender: User, body: SendMessageRequest) -> dict:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "A GIF message needs gif_url.")
         return {"message_type": mtype, "media_url": body.gif_url,
                 "width": body.width, "height": body.height}
-    # IMAGE / VIDEO: read the uploaded asset back for the real url + dimensions
+    # IMAGE / VIDEO: read the upload back for the real url + dimensions, never trusting the client
     if not body.media_token:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Media messages need a media_token.")
-    resource_type = "image" if mtype == MessageType.IMAGE else "video"
-    public_id = _msg_public_id(sender.id, body.media_token)
-    try:
-        result = await fetch_media(public_id, resource_type)
-    except CloudinaryError:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded media.")
-    if result is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No uploaded media found.")
-    url, width, height, duration, _moderation = result
-    if resource_type == "video" and duration and duration > settings.MESSAGE_VIDEO_MAX_SECONDS:
-        await destroy_media(public_id, resource_type)
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            f"Videos can be at most {settings.MESSAGE_VIDEO_MAX_SECONDS}s.")
-    return {"message_type": mtype, "media_url": url, "public_id": public_id,
-            "width": width, "height": height}
+
+    if mtype == MessageType.VIDEO:
+        # Still on Cloudinary until MediaConvert lands (MEDIA_S3_PLAN.md 5).
+        public_id = _msg_public_id(sender.id, body.media_token)
+        try:
+            result = await fetch_media(public_id, "video")
+        except CloudinaryError:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded media.")
+        if result is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "No uploaded media found.")
+        url, width, height, duration, _moderation = result
+        if duration and duration > settings.MESSAGE_VIDEO_MAX_SECONDS:
+            await destroy_media(public_id, "video")
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"Videos can be at most {settings.MESSAGE_VIDEO_MAX_SECONDS}s.")
+        return {"message_type": mtype, "media_url": url, "public_id": public_id,
+                "width": width, "height": height}
+
+    prefix = s3_media.dm_prefix(conv.id, body.media_token)
+    confirmed = await media_uploads.confirm(
+        role="dm", prefix=prefix, user_id=sender.id, token=body.media_token,
+        current_url=None, moderate=False,  # DMs are private: reportable, not scanned
+    )
+    return {"message_type": mtype, "media_url": confirmed.url, "public_id": prefix,
+            "width": confirmed.width, "height": confirmed.height}
 
 
 async def dispatch_message(db: AsyncSession, conv: Conversation, sender: User, message: Message) -> dict:
@@ -89,7 +101,7 @@ async def process_send(db: AsyncSession, conv: Conversation, sender: User, body:
         parent = await db.get(Message, body.replying_to_id)
         if parent is None or parent.conversation_id != conv.id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Replied-to message not in this conversation.")
-    fields = await _resolve_media(sender, body)
+    fields = await _resolve_media(conv, sender, body)
     message, created = await svc.send_message(
         db, conv, sender, replying_to_id=body.replying_to_id,
         client_msg_id=body.client_msg_id, **fields,
@@ -292,16 +304,17 @@ async def message_upload_url(
     conv_id: int, body: MediaUploadRequest,
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    """Signed Cloudinary params for a DM photo/video (compressed, NOT NSFW-moderated)."""
+    """Upload target for a DM photo/video. DMs are private, so no NSFW moderation."""
     await svc.require_member(db, conv_id, current_user.id)
-    token = secrets.token_urlsafe(16)
-    resource_type = "image" if body.kind == "image" else "video"
-    try:
-        signed = build_signed_media_upload(_msg_public_id(current_user.id, token), resource_type,
-                                            with_moderation=False)
-    except CloudinaryError:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Uploads are unavailable right now.")
-    return {"media_token": token, **signed}
+    if body.kind == "video":
+        # Video still needs a transcode we have no ffmpeg for; MediaConvert is pending.
+        token = secrets.token_urlsafe(16)
+        signed = build_signed_media_upload(_msg_public_id(current_user.id, token), "video",
+                                           with_moderation=False)
+        return {"media_token": token, "cloudinary": signed}
+    ticket = await media_uploads.presign(current_user.id, body.content_type, body.size)
+    return {"media_token": ticket.media_token, "upload_url": ticket.upload_url,
+            "headers": ticket.headers, "expires_in": ticket.expires_in}
 
 
 # Edit / delete
@@ -337,7 +350,11 @@ async def delete_message(
     to_destroy = await svc.delete_message(db, message)
     await db.commit()
     if to_destroy is not None:
-        await destroy_media(*to_destroy)  # remove the Cloudinary asset
+        public_id, resource_type = to_destroy
+        if resource_type == "video":
+            await destroy_media(public_id, resource_type)
+        else:
+            await s3_media.delete_media(public_id)
     await svc.deliver(db, conv, {"type": realtime.EV_MESSAGE_DELETED, "conversation_id": conv.id,
                                  "message_id": message.id}, current_user)
 
@@ -475,43 +492,35 @@ async def _admin_group(conv_id: int, user_id: int, db: AsyncSession) -> Conversa
     return conv
 
 
-@router.post("/conversations/{conv_id}/picture/upload-url", response_model=UploadSignatureResponse,
+@router.post("/conversations/{conv_id}/picture/upload-url", response_model=ImageUploadTicket,
              dependencies=[Depends(rate_limit(20, 300, "convpic"))])
 async def conversation_picture_upload_url(
-    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    conv_id: int, body: ImageUploadRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     await _admin_group(conv_id, current_user.id, db)
-    try:
-        return UploadSignatureResponse(**build_signed_upload(public_id_for_conversation(conv_id)))
-    except CloudinaryError:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
-                            "Image uploads are not available right now.")
+    ticket = await media_uploads.presign(current_user.id, body.content_type, body.size)
+    return ImageUploadTicket(**asdict(ticket))
 
 
 @router.put("/conversations/{conv_id}/picture", response_model=ConversationDetail)
 async def set_conversation_picture(
-    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    conv_id: int, body: ConfirmImageRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    from app.utils.colors import COLOR_FIELDS, process_album_colors
+    from app.utils.colors import COLOR_FIELDS
 
     conv = await _admin_group(conv_id, current_user.id, db)
-    public_id = public_id_for_conversation(conv_id)
-    try:
-        result = await fetch_image(public_id)
-    except CloudinaryError:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded image.")
-    if result is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            "No uploaded image found; upload to Cloudinary first.")
-    url, colors, moderation = result
-    if moderation == "rejected":
-        await destroy_image(public_id)
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            "That image was rejected by content moderation.")
-    palette = process_album_colors(colors)
-    conv.picture = url
+    confirmed = await media_uploads.confirm(
+        role="avatar",
+        prefix=s3_media.conversation_prefix(conv_id),
+        user_id=current_user.id,
+        token=body.media_token,
+        current_url=conv.picture,
+    )
+    conv.picture = confirmed.url
     for field in COLOR_FIELDS:
-        setattr(conv, field, palette[field])
+        setattr(conv, field, confirmed.colors[field])
     await db.commit()
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
@@ -525,10 +534,7 @@ async def delete_conversation_picture(
     from app.utils.colors import COLOR_FIELDS
 
     conv = await _admin_group(conv_id, current_user.id, db)
-    try:
-        await destroy_image(public_id_for_conversation(conv_id))
-    except CloudinaryError:
-        pass  # asset already gone / Cloudinary unconfigured; clear the row regardless
+    await s3_media.delete_media(s3_media.conversation_prefix(conv_id))
     conv.picture = None
     for field in COLOR_FIELDS:
         setattr(conv, field, "")

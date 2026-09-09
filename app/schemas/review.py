@@ -21,31 +21,34 @@ def _check_stars(v: float) -> float:
 
 # Media upload
 
+class MediaUploadItem(BaseModel):
+    """One file the client is about to upload. Size and type are declared so a bad one is
+    refused before signing rather than after the transfer."""
+    kind: Literal["image", "video"]
+    content_type: str = Field(default="image/jpeg", max_length=100)
+    size: int = Field(default=1, gt=0)
+
+
 class MediaUploadRequest(BaseModel):
-    """Ask for signed Cloudinary params before creating the post."""
-    kinds: list[Literal["image", "video"]] = Field(min_length=1, max_length=4)
+    items: list[MediaUploadItem] = Field(min_length=1, max_length=4)
 
     @model_validator(mode="after")
     def _check_mix(self):
-        if "video" in self.kinds and len(self.kinds) > 1:
+        kinds = [item.kind for item in self.items]
+        if "video" in kinds and len(kinds) > 1:
             raise ValueError("a post may have 1 video OR up to 4 photos, not a mix")
         return self
 
 
 class SignedUpload(BaseModel):
+    """A presigned S3 PUT for photos; video still carries Cloudinary's signed params until
+    MediaConvert lands (MEDIA_S3_PLAN.md 5)."""
     token: str
     kind: str
-    cloud_name: str
-    api_key: str
-    upload_url: str
-    resource_type: str
-    public_id: str
-    overwrite: bool
-    invalidate: bool
-    timestamp: int
-    transformation: str
-    signature: str
-    moderation: str | None = None
+    upload_url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    expires_in: int = 0
+    cloudinary: dict | None = None
 
 
 class MediaUploadResponse(BaseModel):

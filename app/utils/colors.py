@@ -144,8 +144,8 @@ COLOR_FIELDS: tuple[str, ...] = tuple(
 )
 
 
-def _base_backgrounds(cloudinary_colors: list[list]) -> dict[str, str]:
-    if not cloudinary_colors:
+def _base_backgrounds(palette: list[list]) -> dict[str, str]:
+    if not palette:
         return {
             "primary_color_light": "#2c3e50",
             "secondary_color_light": "#7f8c8d",
@@ -153,7 +153,7 @@ def _base_backgrounds(cloudinary_colors: list[list]) -> dict[str, str]:
             "secondary_color_dark": "#aab7b8",
         }
 
-    parsed: list[tuple[str, float]] = [(row[0], row[1]) for row in cloudinary_colors]
+    parsed: list[tuple[str, float]] = [(row[0], row[1]) for row in palette]
     primary_light, secondary_light = _select_pair(parsed, _suits_white)
     primary_dark, secondary_dark = _select_pair(parsed, _suits_black)
     return {
@@ -164,9 +164,9 @@ def _base_backgrounds(cloudinary_colors: list[list]) -> dict[str, str]:
     }
 
 
-def process_album_colors(cloudinary_colors: list[list]) -> dict[str, str]:
+def process_album_colors(palette: list[list]) -> dict[str, str]:
     """Return the 12 cover colors: 4 backgrounds, each with a text and a star companion."""
-    backgrounds = _base_backgrounds(cloudinary_colors)
+    backgrounds = _base_backgrounds(palette)
     result: dict[str, str] = {}
     for field in _BG_FIELDS:
         bg = backgrounds[field]
@@ -177,8 +177,7 @@ def process_album_colors(cloudinary_colors: list[list]) -> dict[str, str]:
 
 
 def colors_from_rgb_palette(palette: list[tuple[int, int, int]]) -> dict[str, str]:
-    """Same 12 colors, but from a dominance-ordered RGB palette (e.g. ColourThief on a
-    YouTube thumbnail) instead of Cloudinary. The selector only uses hue/lightness and
-    list order, so a placeholder weight is fine."""
-    cloudinary_like = [[_rgb_to_hex(r / 255.0, g / 255.0, b / 255.0), 0.0] for r, g, b in palette]
-    return process_album_colors(cloudinary_like)
+    """Same 12 colors from a dominance-ordered RGB palette (ColourThief). The selector only
+    uses hue/lightness and list order, so a placeholder weight is fine."""
+    weighted = [[_rgb_to_hex(r / 255.0, g / 255.0, b / 255.0), 0.0] for r, g, b in palette]
+    return process_album_colors(weighted)

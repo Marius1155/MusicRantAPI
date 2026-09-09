@@ -371,7 +371,7 @@ async def upsert_project(
 async def upsert_cover(
     session: AsyncSession,
     project_id: int,
-    cloudinary_url: str,
+    image_url: str,
     colors: dict[str, str],
 ) -> int:
     """Upsert a project's primary cover (position 1). `colors` holds the 12 Cover color columns."""
@@ -380,14 +380,14 @@ async def upsert_cover(
         .values(
             content_type="projects",
             object_id=project_id,
-            image=cloudinary_url,
+            image=image_url,
             position=1,
             status=CoverStatus.APPROVED,
             **colors,
         )
         .on_conflict_do_update(
             index_elements=["content_type", "object_id", "position"],
-            set_={"image": cloudinary_url, **colors},
+            set_={"image": image_url, **colors},
         )
         .returning(Cover.id)
     )

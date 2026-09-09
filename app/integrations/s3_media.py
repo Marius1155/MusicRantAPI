@@ -113,6 +113,10 @@ def dm_prefix(conversation_id: int, token: str) -> str:
     return f"dm/{conversation_id}/{token}"
 
 
+def conversation_prefix(conversation_id: int) -> str:
+    return f"conversations/{conversation_id}/picture"
+
+
 def event_prefix(entity: str, entity_id: int) -> str:
     return f"events/{entity}_{entity_id}"
 
@@ -140,6 +144,8 @@ def role_for_prefix(prefix: str) -> str | None:
         return "post"
     if prefix.startswith("dm/"):
         return "dm"
+    if prefix.startswith("conversations/"):
+        return "avatar"
     if prefix.startswith("events/"):
         return "event"
     return None
