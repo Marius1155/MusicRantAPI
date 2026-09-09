@@ -228,4 +228,6 @@ async def start_video(*, prefix: str, user_id: int, token: str) -> str:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not process that video.") from exc
 
     video_tasks.enqueue_finalize(job_id, prefix, version, user_id)
-    return s3_media.video_url(prefix, version)
+    # Empty until the transcode lands: MediaConvert composes the output name from the input
+    # basename, so the real key is read off the bucket rather than guessed.
+    return ""

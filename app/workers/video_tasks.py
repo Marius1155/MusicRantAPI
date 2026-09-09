@@ -6,8 +6,10 @@ moderation across the frames. A rejection takes the post down exactly as a repor
 """
 from __future__ import annotations
 
+import io
 import logging
 
+from PIL import Image, ImageStat
 from sqlalchemy import select
 
 from app.core.config import settings
@@ -52,25 +54,62 @@ async def _finalize(task, job_id: str, prefix: str, version: int, user_id: int) 
         await s3_media.delete_media(prefix)
         return
 
-    frames = await s3_media.list_keys(s3_media.frames_prefix(prefix, version))
-    await _make_poster(prefix, version, frames)
+    mp4_key = await _locate_mp4(prefix, version)
+    if mp4_key is None:
+        logger.warning("job %s completed but wrote no mp4 under %s", job_id, prefix)
+        return
+    await s3_media.finalize_object(mp4_key, "video/mp4")
+
+    frames = await _read_frames(prefix, version)
     if await _frames_rejected(frames):
         logger.info("video %s rejected by frame moderation", prefix)
         await _take_down(prefix)
         return
 
-    # The frames were only ever moderation input; the poster is the thing we serve.
-    for key in frames:
-        await s3_media.delete_prefix(settings.S3_MEDIA_BUCKET, key)
+    await _make_poster(prefix, version, frames)
+    await _record_video(prefix, s3_media.cdn_url(mp4_key))
+
+    # The frames were only ever moderation input; the poster is what we serve.
+    await s3_media.delete_prefix(settings.S3_MEDIA_BUCKET, s3_media.frames_prefix(prefix, version))
     await s3_media.delete_upload(s3_media.upload_key(user_id, prefix.rsplit("/", 1)[-1]))
 
 
-async def _make_poster(prefix: str, version: int, frames: list[str]) -> None:
+async def _locate_mp4(prefix: str, version: int) -> str | None:
+    """MediaConvert names the output from the input basename plus the NameModifier, so read
+    the key back rather than reconstructing it."""
+    keys = await s3_media.list_keys(f"{prefix}/v{version}/")
+    return next((k for k in sorted(keys) if k.endswith(".mp4")), None)
+
+
+async def _read_frames(prefix: str, version: int) -> list[tuple[str, bytes]]:
+    frames = []
+    for key in sorted(await s3_media.list_keys(s3_media.frames_prefix(prefix, version))):
+        data = await s3_media.read_media(key)
+        if data is not None:
+            frames.append((key, data))
+    return frames
+
+
+async def _record_video(prefix: str, url: str) -> None:
+    from app.models.messaging import Message
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            media = await session.scalar(
+                select(ReviewMedia).where(ReviewMedia.public_id == prefix)
+            )
+            if media is not None:
+                media.url = url
+                return
+            message = await session.scalar(select(Message).where(Message.public_id == prefix))
+            if message is not None:
+                message.media_url = url
+
+
+async def _make_poster(prefix: str, version: int, frames: list[tuple[str, bytes]]) -> None:
     """Build the poster renditions and record the URL, plus the real dimensions the post was
     created without."""
-    if not frames:
-        return
-    data = await s3_media.read_media(sorted(frames)[0])
+    data = _best_frame(frames)
     if data is None:
         return
     try:
@@ -104,14 +143,31 @@ async def _generate(data: bytes):
     return await asyncio.to_thread(generate, data, "poster")
 
 
-async def _frames_rejected(frames: list[str]) -> bool:
+def _best_frame(frames: list[tuple[str, bytes]]) -> bytes | None:
+    """Pick the frame with the most going on in it.
+
+    Clips very often open on black or a fade, so frame zero makes a poor poster. Standard
+    deviation of luminance is a cheap stand-in for "has visible content".
+    """
+    if not frames:
+        return None
+    best, best_score = None, -1.0
+    for _key, data in frames:
+        try:
+            image = Image.open(io.BytesIO(data)).convert("L")
+            score = ImageStat.Stat(image).stddev[0]
+        except Exception:
+            continue
+        if score > best_score:
+            best, best_score = data, score
+    return best or frames[0][1]
+
+
+async def _frames_rejected(frames: list[tuple[str, bytes]]) -> bool:
     """Image moderation over the captured frames instead of video moderation over the clip."""
     if not settings.MEDIA_MODERATION:
         return False
-    for key in sorted(frames):
-        data = await s3_media.read_media(key)
-        if data is None:
-            continue
+    for key, data in frames:
         try:
             if await s3_media.moderate(data) == "rejected":
                 return True

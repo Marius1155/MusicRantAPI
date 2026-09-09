@@ -159,13 +159,8 @@ def original_key(prefix: str, version: int, extension: str) -> str:
     return f"_orig/{prefix}/v{version}/orig.{extension.lstrip('.')}"
 
 
-def video_key(prefix: str, version: int) -> str:
-    """MediaConvert appends the output NameModifier to the destination prefix."""
-    return f"{prefix}/v{version}/720p.mp4"
-
-
-def video_url(prefix: str, version: int) -> str:
-    return f"https://{settings.MEDIA_CDN_DOMAIN}/{video_key(prefix, version)}"
+def cdn_url(key: str) -> str:
+    return f"https://{settings.MEDIA_CDN_DOMAIN}/{key}"
 
 
 def frames_prefix(prefix: str, version: int) -> str:
@@ -280,6 +275,26 @@ async def list_keys(prefix: str) -> list[str]:
     except (BotoCoreError, ClientError) as exc:
         raise MediaError(f"could not list {prefix}: {exc}") from exc
     return [obj["Key"] for obj in response.get("Contents", [])]
+
+
+async def finalize_object(key: str, content_type: str) -> None:
+    """Stamp an object MediaConvert wrote with our content type and cache headers.
+
+    MediaConvert sets a sensible content type but no Cache-Control, and every other object we
+    serve is immutable. A copy onto itself with REPLACE is the only way to change metadata.
+    """
+    try:
+        await asyncio.to_thread(
+            _client().copy_object,
+            Bucket=settings.S3_MEDIA_BUCKET,
+            Key=key,
+            CopySource={"Bucket": settings.S3_MEDIA_BUCKET, "Key": key},
+            MetadataDirective="REPLACE",
+            ContentType=content_type,
+            CacheControl="public, max-age=31536000, immutable",
+        )
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning("could not set headers on %s: %s", key, exc)
 
 
 async def read_media(key: str) -> bytes | None:
