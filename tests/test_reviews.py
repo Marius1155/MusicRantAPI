@@ -1,5 +1,5 @@
 """Tests for the review/post machinery: rating histogram math, latest-only swap on
-re-review, per-category aggregates, request validation, and Cloudinary signing/webhook."""
+re-review, per-category aggregates, and request validation."""
 import asyncio
 from types import SimpleNamespace
 
@@ -7,7 +7,6 @@ import pytest
 from sqlalchemy.dialects import postgresql
 from pydantic import ValidationError
 
-from app.integrations import cloudinary_uploads as cu
 from app.models.social import SubReviewTopic
 from app.schemas.review import (
     CreatePostRequest, CreateReviewRequest, GifRef, MediaUploadRequest, SubReviewItem,
@@ -256,40 +255,6 @@ def _cloud(monkeypatch):
     monkeypatch.setattr(cu.settings, "CLOUDINARY_API_KEY", "key")
     monkeypatch.setattr(cu.settings, "CLOUDINARY_API_SECRET", "secret")
 
-
-def test_media_transformation():
-    assert "q_auto:good" in cu._media_transformation("image")
-    assert cu._media_transformation("video").startswith("c_limit")
-
-
-def test_build_signed_media_upload(monkeypatch):
-    _cloud(monkeypatch)
-    monkeypatch.setattr(cu.settings, "IMAGE_MODERATION", "")
-    params = cu.build_signed_media_upload("post_media/u1_abc", "image")
-    assert params["resource_type"] == "image"
-    assert params["upload_url"].endswith("/demo/image/upload")
-    assert params["signature"]  # signed
-    assert "transformation" in params
-
-
-def test_webhook_signature_roundtrip(monkeypatch):
-    _cloud(monkeypatch)
-    import hashlib
-    body = '{"notification_type":"moderation"}'
-    ts = "1700000000"
-    sig = hashlib.sha1(f"{body}{ts}secret".encode()).hexdigest()
-    assert cu.verify_notification_signature(body, ts, sig) is True
-    assert cu.verify_notification_signature(body, ts, "deadbeef") is False
-    assert cu.verify_notification_signature(body, ts, "") is False
-
-
-def test_public_id_for_post(monkeypatch):
-    monkeypatch.setattr(cu.settings, "POST_UPLOAD_FOLDER", "post_media")
-    assert cu.public_id_for_post(7, "tok") == "post_media/u7_tok"
-
-
-# Link rows carry a mirror of the entity's popularity so genre/artist lists can rank without
-# reading the entity; a rating has to move them in the same transaction.
 
 def test_rating_propagates_popularity_to_link_rows():
     db = _Capture()

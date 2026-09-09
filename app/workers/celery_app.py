@@ -49,6 +49,7 @@ celery_app.conf.update(
         "app.workers.subscription_tasks.*": {"queue": "normal"},
         "app.workers.rating_tasks.*":       {"queue": "normal"},
         "app.workers.feed_tasks.*":         {"queue": "normal"},
+        "app.workers.video_tasks.*":        {"queue": "normal"},
         # Single-item search indexing only; bulk catalog work rides the import path inline.
         "app.workers.search_tasks.*":       {"queue": "normal"},
     },

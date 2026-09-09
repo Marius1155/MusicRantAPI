@@ -3,7 +3,6 @@ group management. Real-time sends also come over the WebSocket (app/ws.py), whic
 `process_send` / `dispatch_message` here so both paths persist + fan out identically."""
 from __future__ import annotations
 
-import secrets
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -17,9 +16,6 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import s3_media
-from app.integrations.cloudinary_uploads import (
-    CloudinaryError, build_signed_media_upload, destroy_media, fetch_media,
-)
 from app.services import media_uploads
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
@@ -41,10 +37,6 @@ from app.services.relationships import is_blocked_either
 router = APIRouter(tags=["messaging"])
 
 
-def _msg_public_id(user_id: int, token: str) -> str:
-    return f"{settings.MESSAGE_UPLOAD_FOLDER}/u{user_id}_{token}"
-
-
 # Shared send pipeline (used by REST + WS)
 
 async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
@@ -63,21 +55,14 @@ async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequ
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Media messages need a media_token.")
 
     if mtype == MessageType.VIDEO:
-        # Still on Cloudinary until MediaConvert lands (MEDIA_S3_PLAN.md 5).
-        public_id = _msg_public_id(sender.id, body.media_token)
-        try:
-            result = await fetch_media(public_id, "video")
-        except CloudinaryError:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded media.")
-        if result is None:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "No uploaded media found.")
-        url, width, height, duration, _moderation = result
-        if duration and duration > settings.MESSAGE_VIDEO_MAX_SECONDS:
-            await destroy_media(public_id, "video")
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                f"Videos can be at most {settings.MESSAGE_VIDEO_MAX_SECONDS}s.")
-        return {"message_type": mtype, "media_url": url, "public_id": public_id,
-                "width": width, "height": height}
+        # Queued, not awaited: the clip lands when MediaConvert finishes. DM video is not
+        # NSFW-scanned either, so no frame moderation here - only reportable.
+        prefix = s3_media.dm_prefix(conv.id, body.media_token)
+        url = await media_uploads.start_video(
+            prefix=prefix, user_id=sender.id, token=body.media_token,
+        )
+        return {"message_type": mtype, "media_url": url, "public_id": prefix,
+                "width": 0, "height": 0}
 
     prefix = s3_media.dm_prefix(conv.id, body.media_token)
     confirmed = await media_uploads.confirm(
@@ -306,13 +291,9 @@ async def message_upload_url(
 ):
     """Upload target for a DM photo/video. DMs are private, so no NSFW moderation."""
     await svc.require_member(db, conv_id, current_user.id)
-    if body.kind == "video":
-        # Video still needs a transcode we have no ffmpeg for; MediaConvert is pending.
-        token = secrets.token_urlsafe(16)
-        signed = build_signed_media_upload(_msg_public_id(current_user.id, token), "video",
-                                           with_moderation=False)
-        return {"media_token": token, "cloudinary": signed}
-    ticket = await media_uploads.presign(current_user.id, body.content_type, body.size)
+    ticket = await media_uploads.presign(
+        current_user.id, body.content_type, body.size, video=body.kind == "video"
+    )
     return {"media_token": ticket.media_token, "upload_url": ticket.upload_url,
             "headers": ticket.headers, "expires_in": ticket.expires_in}
 
@@ -350,11 +331,7 @@ async def delete_message(
     to_destroy = await svc.delete_message(db, message)
     await db.commit()
     if to_destroy is not None:
-        public_id, resource_type = to_destroy
-        if resource_type == "video":
-            await destroy_media(public_id, resource_type)
-        else:
-            await s3_media.delete_media(public_id)
+        await s3_media.delete_media(to_destroy[0])
     await svc.deliver(db, conv, {"type": realtime.EV_MESSAGE_DELETED, "conversation_id": conv.id,
                                  "message_id": message.id}, current_user)
 

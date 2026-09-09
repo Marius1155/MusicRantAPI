@@ -42,12 +42,15 @@ class Settings(BaseSettings):
     # Sent by CloudFront on the regenerate-on-miss request, so /internal/media can tell a real
     # CDN miss from someone calling the endpoint directly. Blank = the route stays disabled.
     MEDIA_FALLBACK_SECRET: str = ""
+    # MediaConvert transcodes posted video; blank = video posting stays on the old path.
+    MEDIACONVERT_ROLE_ARN: str = ""
+    MEDIACONVERT_ENDPOINT: str = ""          # account-specific; looked up once when blank
 
     # SQS queue URLs (full https://sqs… URLs)
     SQS_HIGH_PRIORITY_URL: str = ""
     SQS_NORMAL_URL: str = ""
     SQS_IMPORT_URL: str = ""
-    # Lazy on-access enrichment queue: Apple Music lookups + Cloudinary cover uploads.
+    # Lazy on-access enrichment queue: Apple Music lookups + cover uploads.
     SQS_ENRICHMENT_URL: str = ""
     # True: enrichment runs on the Celery worker and crons run on Celery Beat (lean/no-NAT).
     # False: enrichment producers send raw JSON to the SQS queue for the Lambda consumer,
@@ -62,8 +65,8 @@ class Settings(BaseSettings):
     APPLE_MUSIC_RATE_PER_SEC: float = 5.0       # global polite request rate (token bucket)
     APPLE_MUSIC_TOKEN_TTL_DAYS: int = 150       # developer-token lifetime (Apple max ~180d)
     APPLE_ENRICH_TTL_DAYS: int = 30             # re-check gate (skip if checked within this window)
-    # Artist photos (lazy, from Apple Music, re-hosted on Cloudinary). Apple artist art is
-    # square+framed, so we fetch a high-quality master and let Cloudinary serve it downscaled.
+    # Artist photos (lazy, from Apple Music, re-hosted on S3). Apple artist art is
+    # square+framed, so we fetch a high-quality master and serve it downscaled.
     ARTIST_PHOTO_SIZE: int = 1000               # square master we request from Apple's artwork template
     ARTIST_PHOTO_MISS_TTL_DAYS: int = 30        # retry gate when an artist has no photo yet
     ARTIST_PHOTO_HIT_TTL_DAYS: int = 90         # refresh gate once a photo exists (artists rarely change it)
@@ -72,11 +75,7 @@ class Settings(BaseSettings):
     MB_DUMP_S3_PREFIX: str = "mbdump/"
     MB_REPLICATION_BASE_URL: str = "https://data.metabrainz.org/pub/musicbrainz/data/replication"
 
-    # Cloudinary
-    CLOUDINARY_CLOUD_NAME: str = ""
-    CLOUDINARY_API_KEY: str = ""
-    CLOUDINARY_API_SECRET: str = ""
-    CAA_FRONT_SIZE: int = 1200          # Cover Art Archive rendition (250/500/1200); stays under Cloudinary's 10MB free upload cap
+    CAA_FRONT_SIZE: int = 1200          # Cover Art Archive rendition (250/500/1200)
     COVER_ENRICH_TTL_DAYS: int = 30     # re-check gate for lazy cover uploads (skip if checked within this window)
 
     # Celery / import tuning
@@ -123,18 +122,12 @@ class Settings(BaseSettings):
     # window is for finishing signup, not for one code: codes expire in EMAIL_CODE_TTL_MIN,
     # and the user can resend or re-signup to get a fresh one any time before the cutoff.
     UNVERIFIED_ACCOUNT_GRACE_HOURS: int = 48
-    USER_UPLOAD_FOLDER: str = "user_uploads"   # Cloudinary folder for profile/banner images
-    COVER_UPLOAD_FOLDER: str = "cover_uploads" # Cloudinary folder for user-submitted album covers
-    EVENT_UPLOAD_FOLDER: str = "event_uploads" # Cloudinary folder for admin event/series images
-    ARTIST_PHOTO_FOLDER: str = "artist_photos" # Cloudinary folder for lazy artist photos
     ENABLE_DEV_ENDPOINTS: bool = False         # local-only debug routes (e.g. /dev/artist-photo)
     # Peers whose forwarded-IP headers we believe (the ALB reaches tasks from a VPC-private
     # address). Anything else is treated as the client itself, headers ignored.
     TRUSTED_PROXY_CIDRS: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
     YOUTUBE_API_KEY: str = ""                  # YouTube Data API v3 key (video metadata on import)
-    # Cloudinary moderation add-on ("" = off; e.g. "aws_rek", "webpurify").
-    # Costs per asset past the free quota (see CLAUDE.md media section).
-    IMAGE_MODERATION: str = ""
+
 
     # Sessions / devices
     MAX_DEVICES_PER_USER: int = 10             # concurrent sessions; oldest evicted past this
@@ -162,12 +155,10 @@ class Settings(BaseSettings):
     ORDERING_MIN_ITEMS: int = 2
 
     # Post media (Cloudinary; either 1 gif OR 1 video OR up to 4 photos)
-    POST_UPLOAD_FOLDER: str = "post_media"
     POST_MAX_PHOTOS: int = 4
     POST_IMAGE_MAX_DIM: int = 2048          # incoming transform caps the stored master
     POST_VIDEO_MAX_DIM: int = 1280
     POST_VIDEO_MAX_SECONDS: int = 60
-    VIDEO_MODERATION: str = ""              # e.g. "aws_rek_video"; blank = off
 
     # Notifications (in-app coalesced in Postgres; push throttle state in Redis)
     NOTIF_PUSH_COOLDOWN_SEC: int = 900         # like digests: 15 min between pushes per target
@@ -253,7 +244,6 @@ class Settings(BaseSettings):
     REVIEW_RANK_CANDIDATES: int = 300           # popularity-window size re-ranked in-app per page
     PINNED_REVIEWS_CAP: int = 5                  # max posts/reviews a user can pin to their profile
     # Messaging
-    MESSAGE_UPLOAD_FOLDER: str = "message_media"
     MESSAGE_TEXT_MAX: int = 5000
     MESSAGE_IMAGE_MAX_DIM: int = 2048
     MESSAGE_VIDEO_MAX_DIM: int = 1280

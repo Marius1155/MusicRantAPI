@@ -13,7 +13,7 @@ from app.api.auth import get_current_user, require_staff
 from app.api.reviews import _take_down
 from app.core import realtime
 from app.core.database import get_db
-from app.integrations.cloudinary_uploads import destroy_media
+from app.integrations import s3_media
 from app.core.ratelimit import rate_limit
 from app.models.messaging import Message
 from app.models.social import Report, ReportStatus, Review
@@ -210,7 +210,7 @@ async def resolve_report(
     if taken_down_msg is not None:
         conv_id, msg_id, to_destroy = taken_down_msg
         if to_destroy is not None:
-            await destroy_media(*to_destroy)
+            await s3_media.delete_media(to_destroy[0])
         event = {"type": realtime.EV_MESSAGE_DELETED, "conversation_id": conv_id, "message_id": msg_id}
         for p in await messaging_svc.active_participants(db, conv_id):
             await realtime.publish(p.user_id, event)

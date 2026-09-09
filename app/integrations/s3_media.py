@@ -159,6 +159,19 @@ def original_key(prefix: str, version: int, extension: str) -> str:
     return f"_orig/{prefix}/v{version}/orig.{extension.lstrip('.')}"
 
 
+def video_key(prefix: str, version: int) -> str:
+    """MediaConvert appends the output NameModifier to the destination prefix."""
+    return f"{prefix}/v{version}/720p.mp4"
+
+
+def video_url(prefix: str, version: int) -> str:
+    return f"https://{settings.MEDIA_CDN_DOMAIN}/{video_key(prefix, version)}"
+
+
+def frames_prefix(prefix: str, version: int) -> str:
+    return f"{prefix}/v{version}/frames/"
+
+
 def media_url(prefix: str, version: int, ceiling: int) -> str:
     return f"https://{settings.MEDIA_CDN_DOMAIN}/{rendition_key(prefix, version, ceiling)}"
 
@@ -240,6 +253,48 @@ async def read_upload(key: str, *, max_bytes: int | None = None) -> bytes | None
         raise MediaError(f"could not read upload {key}: {exc}") from exc
     except BotoCoreError as exc:
         raise MediaError(f"could not read upload {key}: {exc}") from exc
+
+
+async def upload_exists(key: str, *, max_bytes: int) -> bool | None:
+    """None when the object is missing, else whether it is within the limit. Used for video,
+    where the bytes are never pulled into the API at all."""
+    try:
+        head = await asyncio.to_thread(
+            _client().head_object, Bucket=settings.S3_UPLOADS_BUCKET, Key=key
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            return None
+        raise MediaError(f"could not stat {key}: {exc}") from exc
+    except BotoCoreError as exc:
+        raise MediaError(f"could not stat {key}: {exc}") from exc
+    return int(head.get("ContentLength") or 0) <= max_bytes
+
+
+async def list_keys(prefix: str) -> list[str]:
+    """Object keys under a media-bucket prefix."""
+    try:
+        response = await asyncio.to_thread(
+            _client().list_objects_v2, Bucket=settings.S3_MEDIA_BUCKET, Prefix=prefix
+        )
+    except (BotoCoreError, ClientError) as exc:
+        raise MediaError(f"could not list {prefix}: {exc}") from exc
+    return [obj["Key"] for obj in response.get("Contents", [])]
+
+
+async def read_media(key: str) -> bytes | None:
+    """Read an object back out of the served bucket (frames, for moderation)."""
+    try:
+        obj = await asyncio.to_thread(
+            _client().get_object, Bucket=settings.S3_MEDIA_BUCKET, Key=key
+        )
+        return await asyncio.to_thread(obj["Body"].read)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            return None
+        raise MediaError(f"could not read {key}: {exc}") from exc
+    except BotoCoreError as exc:
+        raise MediaError(f"could not read {key}: {exc}") from exc
 
 
 async def _put(bucket: str, key: str, data: bytes, content_type: str, cache: str | None) -> None:

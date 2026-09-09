@@ -17,8 +17,9 @@ import httpx
 from fastapi import HTTPException, status
 
 from app.core.config import settings
-from app.integrations import s3_media
+from app.integrations import mediaconvert, s3_media
 from app.services.renditions import DERIVED_ROLES, ImageRejected, RenditionSet, generate
+from app.workers import video_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -196,3 +197,35 @@ async def ingest_remote(
 
     return ConfirmedMedia(url=url, version=version, width=result.width,
                           height=result.height, colors=result.colors)
+
+
+async def start_video(*, prefix: str, user_id: int, token: str) -> str:
+    """Queue a posted video for transcode and return the URL its MP4 will land at.
+
+    Deliberately optimistic, matching what the Cloudinary path already did: the post is
+    created now and the clip appears when the job finishes. Moderation happens on the captured
+    frames afterwards, and a rejection takes the post down the same way a report does.
+    """
+    key = s3_media.upload_key(user_id, token)
+    try:
+        size_ok = await s3_media.upload_exists(key, max_bytes=settings.MEDIA_MAX_VIDEO_BYTES)
+    except s3_media.MediaError as exc:
+        logger.warning("could not stat video upload %s: %s", key, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the uploaded video.") from exc
+    if size_ok is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No uploaded video found.")
+    if not size_ok:
+        await s3_media.delete_upload(key)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That video is too large.")
+
+    version = 1
+    try:
+        job_id = await mediaconvert.submit(
+            key, f"{prefix}/v{version}", float(settings.POST_VIDEO_MAX_SECONDS)
+        )
+    except mediaconvert.MediaConvertError as exc:
+        logger.warning("mediaconvert submit failed for %s: %s", prefix, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not process that video.") from exc
+
+    video_tasks.enqueue_finalize(job_id, prefix, version, user_id)
+    return s3_media.video_url(prefix, version)

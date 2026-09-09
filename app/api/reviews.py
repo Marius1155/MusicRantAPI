@@ -8,11 +8,10 @@ and user rating aggregates update in the request tx; artist/series roll-ups go a
 from __future__ import annotations
 
 import logging
-import secrets
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,13 +21,6 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import s3_media
-from app.integrations.cloudinary_uploads import (
-    build_signed_media_upload,
-    destroy_media,
-    fetch_media,
-    public_id_for_post,
-    verify_notification_signature,
-)
 from app.services import media_uploads
 from app.models.event import Event
 from app.models.mixins import build_search_text
@@ -247,12 +239,9 @@ async def post_media_upload_url(
     """A presigned PUT per photo/video, minted before the post exists."""
     items = []
     for item in body.items:
-        if item.kind == "video":
-            token = secrets.token_hex(8)
-            params = build_signed_media_upload(public_id_for_post(current_user.id, token), "video")
-            items.append(SignedUpload(token=token, kind=item.kind, cloudinary=params))
-            continue
-        ticket = await media_uploads.presign(current_user.id, item.content_type, item.size)
+        ticket = await media_uploads.presign(
+            current_user.id, item.content_type, item.size, video=item.kind == "video"
+        )
         items.append(SignedUpload(
             token=ticket.media_token, kind=item.kind, upload_url=ticket.upload_url,
             headers=ticket.headers, expires_in=ticket.expires_in,
@@ -272,23 +261,16 @@ async def _resolve_media(user: User, body: CreatePostRequest) -> list[dict]:
             media.append({"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
                           "width": body.gif.width, "height": body.gif.height})
         elif body.video is not None:
-            # Video is the one path still on Cloudinary: it needs a transcode we have no
-            # ffmpeg for, so it waits on MediaConvert (MEDIA_S3_PLAN.md 5).
-            pid = public_id_for_post(user.id, body.video)
-            res = await fetch_media(pid, "video")
-            if res is None:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded video not found.")
-            url, width, height, duration, moderation = res
-            if duration and duration > settings.POST_VIDEO_MAX_SECONDS:
-                await destroy_media(pid, "video")
-                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                    f"Video exceeds {settings.POST_VIDEO_MAX_SECONDS}s.")
-            if moderation == "rejected":
-                await destroy_media(pid, "video")
-                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                    "Video rejected by moderation.")
-            media.append({"kind": MediaKind.VIDEO, "url": url, "public_id": pid,
-                          "width": width, "height": height})
+            # Transcode is queued, not awaited: the clip appears when MediaConvert finishes and
+            # the captured frames are moderated then (MEDIA_S3_PLAN.md 5). Dimensions arrive
+            # with the poster, so 0 means "use the default placeholder ratio for now".
+            prefix = s3_media.post_prefix(user.id, body.video)
+            url = await media_uploads.start_video(
+                prefix=prefix, user_id=user.id, token=body.video,
+            )
+            stored.append(prefix)
+            media.append({"kind": MediaKind.VIDEO, "url": url, "public_id": prefix,
+                          "width": 0, "height": 0})
         elif body.photos:
             for position, token in enumerate(body.photos):
                 prefix = s3_media.post_prefix(user.id, token)
@@ -697,10 +679,7 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
     media_rows = (await db.execute(select(ReviewMedia).where(ReviewMedia.review_id == review.id))).scalars().all()
     for m in media_rows:
         if m.public_id:
-            if m.kind == MediaKind.VIDEO:
-                await destroy_media(m.public_id, "video")
-            else:
-                await s3_media.delete_media(m.public_id)
+            await s3_media.delete_media(m.public_id)
 
     rl_id = review.ranked_list_id
     review.ranked_list_id = None
@@ -1046,40 +1025,3 @@ async def object_reviews(
 
     items = [await build_review_response(db, r, viewer) for r in page]
     return ObjectReviewsResponse(items=items, next_cursor=next_cursor)
-
-
-# Cloudinary moderation webhook (async NSFW takedown)
-
-@router.post("/webhooks/cloudinary", include_in_schema=False)
-async def cloudinary_webhook(request: Request, db: AsyncSession = Depends(get_db)):
-    """Cloudinary calls us when async moderation finishes. A 'rejected' verdict takes the
-    post down (it went live optimistically). Signed with X-Cld-Signature, so we trust it."""
-    raw = (await request.body()).decode()
-    timestamp = request.headers.get("X-Cld-Timestamp", "")
-    signature = request.headers.get("X-Cld-Signature", "")
-    if not verify_notification_signature(raw, timestamp, signature):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bad signature.")
-
-    payload = await request.json()
-    if payload.get("notification_type") != "moderation" or payload.get("moderation_status") != "rejected":
-        return {"ok": True}
-    public_id = payload.get("public_id")
-    if not public_id:
-        return {"ok": True}
-
-    media = await db.scalar(select(ReviewMedia).where(ReviewMedia.public_id == public_id))
-    if media is None:
-        return {"ok": True}
-    review = await db.get(Review, media.review_id)
-    if review is None or review.is_deleted:
-        return {"ok": True}
-
-    artists, series = await _take_down(db, review)
-    await db.commit()
-    # A moderation takedown removes the content as surely as a user deletion does, so the
-    # document has to go with it.
-    search_tasks.enqueue_post_sync(review.id)
-    enqueue_artist_rating_recompute(artists)
-    enqueue_series_rating_recompute(series)
-    logger.info("Took down review %s after moderation rejected %s", media.review_id, public_id)
-    return {"ok": True}

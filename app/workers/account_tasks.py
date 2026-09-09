@@ -15,7 +15,7 @@ from sqlalchemy import delete, select, update
 from app.core.config import settings
 from app.core.database import async_session_factory
 from app.search import indexing
-from app.integrations.cloudinary_uploads import destroy_image, destroy_media, public_id_for
+from app.integrations import s3_media
 from app.models.messaging import Message, MessageType
 from app.models.user import User
 from app.services.profile_colors import COMPANION_FIELDS
@@ -45,8 +45,8 @@ async def _purge_deleted_accounts() -> None:
 
         for user in users:
             # Delete their images (best-effort; logs on failure, doesn't raise).
-            await destroy_image(public_id_for("profile", user.id))
-            await destroy_image(public_id_for("banner", user.id))
+            await s3_media.delete_media(s3_media.avatar_prefix(user.id))
+            await s3_media.delete_media(s3_media.banner_prefix(user.id))
 
             user.email = f"deleted_{user.id}@deleted.invalid"
             user.username = f"deleted_{user.id}"
@@ -76,9 +76,8 @@ async def _purge_deleted_accounts() -> None:
                 .where(Message.sender_id.in_(ids), Message.public_id.is_not(None))
             )).all()
             for public_id, mtype in media:
-                rt = "image" if mtype == MessageType.IMAGE else "video" if mtype == MessageType.VIDEO else None
-                if rt:
-                    await destroy_media(public_id, rt)
+                if mtype in (MessageType.IMAGE, MessageType.VIDEO):
+                    await s3_media.delete_media(public_id)
             await session.execute(
                 update(Message).where(Message.sender_id.in_(ids))
                 .values(is_deleted=True, text=None, media_url=None, public_id=None)

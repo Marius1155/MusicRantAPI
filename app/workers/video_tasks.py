@@ -1,0 +1,128 @@
+"""Finish a posted video once MediaConvert has transcoded it.
+
+The post went live optimistically with the clip still encoding, so this task does the parts
+that need the finished output: poster renditions from the first captured frame, and NSFW
+moderation across the frames. A rejection takes the post down exactly as a report would.
+"""
+from __future__ import annotations
+
+import logging
+
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.core.database import async_session_factory
+from app.integrations import mediaconvert, s3_media
+from app.models.social import ReviewMedia
+from app.services.renditions import ImageRejected, generate
+from app.workers.celery_app import celery_app, run_async
+
+logger = logging.getLogger(__name__)
+
+# Polling rather than EventBridge: one more moving part is not worth it for a job that takes
+# tens of seconds and whose failure mode is a post that keeps its placeholder.
+_POLL_SECONDS = 20
+_MAX_POLLS = 90  # 30 minutes; a 60s clip that has not finished by then is not going to
+
+
+def enqueue_finalize(job_id: str, prefix: str, version: int, user_id: int) -> None:
+    finalize_video.apply_async(args=[job_id, prefix, version, user_id], countdown=_POLL_SECONDS)
+
+
+@celery_app.task(name="app.workers.video_tasks.finalize_video", bind=True)
+def finalize_video(self, job_id: str, prefix: str, version: int, user_id: int) -> None:
+    run_async(_finalize(self, job_id, prefix, version, user_id))
+
+
+async def _finalize(task, job_id: str, prefix: str, version: int, user_id: int) -> None:
+    try:
+        status, error = await mediaconvert.job_state(job_id)
+    except mediaconvert.MediaConvertError as exc:
+        logger.warning("job %s lookup failed: %s", job_id, exc)
+        return
+
+    if status in ("SUBMITTED", "PROGRESSING"):
+        if task.request.retries >= _MAX_POLLS:
+            logger.warning("job %s still %s after %d polls; giving up", job_id, status, _MAX_POLLS)
+            return
+        raise task.retry(countdown=_POLL_SECONDS, max_retries=_MAX_POLLS)
+
+    if status != "COMPLETE":
+        logger.warning("job %s ended %s: %s", job_id, status, error)
+        await s3_media.delete_media(prefix)
+        return
+
+    frames = await s3_media.list_keys(s3_media.frames_prefix(prefix, version))
+    await _make_poster(prefix, version, frames)
+    if await _frames_rejected(frames):
+        logger.info("video %s rejected by frame moderation", prefix)
+        await _take_down(prefix)
+        return
+
+    # The frames were only ever moderation input; the poster is the thing we serve.
+    for key in frames:
+        await s3_media.delete_prefix(settings.S3_MEDIA_BUCKET, key)
+    await s3_media.delete_upload(s3_media.upload_key(user_id, prefix.rsplit("/", 1)[-1]))
+
+
+async def _make_poster(prefix: str, version: int, frames: list[str]) -> None:
+    if not frames:
+        return
+    data = await s3_media.read_media(sorted(frames)[0])
+    if data is None:
+        return
+    try:
+        result = await _generate(data)
+    except ImageRejected as exc:
+        logger.warning("poster frame for %s unusable: %s", prefix, exc)
+        return
+    await s3_media.store_renditions(s3_media.poster_prefix(prefix), version, result)
+
+
+async def _generate(data: bytes):
+    import asyncio
+
+    return await asyncio.to_thread(generate, data, "poster")
+
+
+async def _frames_rejected(frames: list[str]) -> bool:
+    """Image moderation over the captured frames instead of video moderation over the clip."""
+    if not settings.MEDIA_MODERATION:
+        return False
+    for key in sorted(frames):
+        data = await s3_media.read_media(key)
+        if data is None:
+            continue
+        try:
+            if await s3_media.moderate(data) == "rejected":
+                return True
+        except s3_media.MediaError as exc:
+            logger.warning("frame moderation failed for %s: %s", key, exc)
+            return False
+    return False
+
+
+async def _take_down(prefix: str) -> None:
+    """Delete the media and tombstone the post, the same path a moderation report takes."""
+    from app.api.reviews import _take_down as take_down_review
+    from app.models.social import Review
+    from app.workers import search_tasks
+    from app.workers.rating_tasks import (
+        enqueue_artist_rating_recompute, enqueue_series_rating_recompute,
+    )
+
+    await s3_media.delete_media(prefix)
+    async with async_session_factory() as session:
+        media = await session.scalar(select(ReviewMedia).where(ReviewMedia.public_id == prefix))
+        if media is None:
+            return
+        review = await session.get(Review, media.review_id)
+        if review is None or review.is_deleted:
+            return
+        artists, series = await take_down_review(session, review)
+        await session.commit()
+
+    search_tasks.enqueue_post_sync(media.review_id)
+    enqueue_artist_rating_recompute(artists)
+    enqueue_series_rating_recompute(series)
+    logger.info("took down review %s after frame moderation rejected %s", media.review_id, prefix)

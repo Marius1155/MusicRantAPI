@@ -8,7 +8,6 @@ The uploader gets a push notification on the decision.
 from __future__ import annotations
 
 import logging
-import secrets
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
