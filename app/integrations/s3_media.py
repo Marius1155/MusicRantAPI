@@ -54,7 +54,16 @@ def _client():
         _s3 = boto3.client(
             "s3",
             region_name=settings.AWS_REGION,
-            config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
+            config=Config(
+                signature_version="s3v4",
+                # Without this, boto3's "auto" addressing signs presigned URLs against the
+                # legacy global host (bucket.s3.amazonaws.com) even though the client endpoint
+                # is regional. S3 answers those with a 307 to the regional host, and a redirect
+                # is fatal for a presigned PUT: the signature is bound to the host and the
+                # client will not replay the body.
+                s3={"addressing_style": "virtual"},
+                retries={"max_attempts": 3},
+            ),
         )
     return _s3
 

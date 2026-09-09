@@ -166,3 +166,24 @@ def test_moderation_verdicts(monkeypatch, fake_s3):
 
     monkeypatch.setattr(s3_media, "_rek", lambda: FakeRek([{"Name": "Explicit Nudity"}]))
     assert asyncio.run(s3_media.moderate(b"bytes")) == "rejected"
+
+
+def test_presigned_urls_are_signed_against_the_regional_host(monkeypatch):
+    """boto3's default "auto" addressing signs against the legacy global host, and S3 answers
+    those with a 307 the client cannot follow: a presigned PUT is bound to its host and the
+    body is not replayed. Pin virtual addressing so the URL is regional."""
+    captured = {}
+
+    def fake_boto_client(service, **kwargs):
+        captured["service"] = service
+        captured["config"] = kwargs.get("config")
+        captured["region"] = kwargs.get("region_name")
+        return FakeS3()
+
+    monkeypatch.setattr(s3_media, "_s3", None)
+    monkeypatch.setattr(s3_media.boto3, "client", fake_boto_client)
+
+    s3_media._client()
+    assert captured["service"] == "s3"
+    assert captured["config"].s3["addressing_style"] == "virtual"
+    assert captured["config"].signature_version == "s3v4"
