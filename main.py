@@ -1,6 +1,10 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.api.admin import router as admin_router
 from app.api.app_config import router as app_config_router
@@ -29,6 +33,7 @@ from app.api.search import router as search_router
 from app.api.subscriptions import router as subscriptions_router
 from app.api.users import router as users_router
 from app.api.videos import router as videos_router
+
 from app.core.config import settings
 from app.core.redis import redis
 from app.ws import manager as ws_manager, router as ws_router
@@ -42,6 +47,15 @@ async def lifespan(app: FastAPI):
     await redis.aclose()
 
 
+# Nothing configured the root logger, so every logger.info in the app was dropped while
+# uvicorn's own access log came through - which made an app-level warning look like silence.
+logging.basicConfig(
+    level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
+    format="%(levelname)s %(name)s: %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
 # Docs off in prod: the schema is a full map of every route, param and payload shape,
 # which is free recon for anyone probing. None unregisters the route entirely (real 404).
 _docs = settings.ENABLE_DEV_ENDPOINTS
@@ -51,6 +65,15 @@ app = FastAPI(
     redoc_url="/redoc" if _docs else None,
     openapi_url="/openapi.json" if _docs else None,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def log_validation_errors(request: Request, exc: RequestValidationError):
+    """A 422 from schema validation is otherwise invisible: the access log shows the status
+    and nothing about which field was wrong. Usually it means a client build predates the
+    endpoint it is calling."""
+    logger.warning("422 on %s %s: %s", request.method, request.url.path, exc.errors())
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 
 @app.get("/health", include_in_schema=False)

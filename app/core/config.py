@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = ""
     SECRET_KEY: str = ""
     DEBUG: bool = False
+    LOG_LEVEL: str = "INFO"
 
     # AWS
     AWS_REGION: str = ""

@@ -99,7 +99,7 @@ def is_allowed_rendition(role: str, width: int) -> bool:
     return width in rungs_for(role) if role in ROLE_MAX else False
 
 
-def _load(data: bytes) -> Image.Image:
+def _load(data: bytes, max_needed: int = 1 << 30) -> Image.Image:
     """Decode, reject what we will not store, normalize orientation and mode.
 
     The PIL format of the master is kept on `.format` of the returned image where possible;
@@ -121,10 +121,20 @@ def _load(data: bytes) -> Image.Image:
         raise ImageRejected(f"absurd aspect ratio: {image.width}x{image.height}")
 
     source_format = image.format or "JPEG"
+    # Orientations 5-8 swap the axes, and the true size has to describe the image as it will
+    # be seen, not as it is stored - it is what the client uses for placeholder aspect ratios.
+    orientation = image.getexif().get(0x0112, 1)
+    true_size = image.size[::-1] if orientation in (5, 6, 7, 8) else image.size
+    # Decode a 48MP JPEG straight to full size and it is 140 MB of RAM on a 1 GB task. draft()
+    # lets libjpeg downsample while decoding (1/2, 1/4, 1/8), so we only ever materialize
+    # something near the size we are about to resize to. No-op for non-JPEG.
+    if max(true_size) > max_needed:
+        image.draft(None, (max_needed, max_needed))
     image = ImageOps.exif_transpose(image)  # phone photos are otherwise sideways
     if image.mode not in ("RGB", "RGBA"):
         image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
     image.format = source_format
+    image.info["true_size"] = true_size
     return image
 
 
@@ -159,8 +169,11 @@ def _palette_colors(data: bytes) -> dict[str, str]:
 def generate(data: bytes, role: str) -> RenditionSet:
     """Master bytes -> the role's renditions, the master's dimensions, and the 12 colors."""
     rungs = rungs_for(role)
-    image = _load(data)
-    longest = max(image.size)
+    image = _load(data, max_needed=rungs[-1])
+    # Rung selection uses the master's real size, not the drafted one: a 3000px upload still
+    # earns the 2048 rung even though it was decoded at 1500.
+    true_width, true_height = image.info.get("true_size", image.size)
+    longest = max(true_width, true_height)
 
     # Rungs at or below both the master and the role cap, and always at least one: a 90px
     # avatar still needs a file to serve, it just does not need four.
@@ -170,8 +183,8 @@ def generate(data: bytes, role: str) -> RenditionSet:
     smallest = min(renditions, key=lambda r: r.width)
     return RenditionSet(
         renditions=renditions,
-        width=image.width,
-        height=image.height,
+        width=true_width,
+        height=true_height,
         colors=_palette_colors(smallest.data),
         source_format=image.format or "JPEG",
     )
@@ -181,4 +194,4 @@ def render_one(data: bytes, role: str, width: int) -> bytes:
     """Single rendition, for the regenerate-on-miss path. Rung is validated by the caller."""
     if not is_allowed_rendition(role, width):
         raise ImageRejected(f"{width} is not a rung of role {role!r}")
-    return _encode(_resized(_load(data), width))
+    return _encode(_resized(_load(data, max_needed=width), width))
