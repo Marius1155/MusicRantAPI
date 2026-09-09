@@ -11,7 +11,7 @@ from app.models.mixins import AdaptiveColorsMixin, SearchableMixin
 class CoverStatus(str, enum.Enum):
     PENDING = "pending"          # user-uploaded, awaiting admin review
     APPROVED = "approved"        # imported from MusicBrainz, or admin-approved
-    DISAPPROVED = "disapproved"  # admin-rejected; asset deleted from Cloudinary, row kept
+    DISAPPROVED = "disapproved"  # admin-rejected; asset deleted from storage, row kept
 
 music_video_songs = Table(
     "music_video_songs",
@@ -118,7 +118,7 @@ class Cover(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     image: Mapped[str] = mapped_column(String(500), unique=True)
-    # Cloudinary public id, set on user uploads so a disapproval can delete the asset.
+    # Storage key prefix, set on user uploads so a disapproval can delete the asset.
     # Null for MusicBrainz-imported covers (uploaded via a different path).
     public_id: Mapped[str | None] = mapped_column(String(255))
 

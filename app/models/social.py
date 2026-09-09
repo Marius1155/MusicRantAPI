@@ -225,7 +225,7 @@ class ReviewMedia(Base):
     position: Mapped[int] = mapped_column(Integer, default=0)
     kind: Mapped[MediaKind] = mapped_column(SQLEnum(MediaKind, name="mediakind"))
     url: Mapped[str] = mapped_column(String(500))
-    # Cloudinary public id for image/video (null for a Giphy gif); lets the webhook/delete remove it.
+    # Storage key prefix for image/video (null for a Giphy gif); lets a delete remove the asset.
     public_id: Mapped[str | None] = mapped_column(String(255), index=True)
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)

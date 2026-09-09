@@ -2,7 +2,7 @@
 
 We never store YouTube's data: the video id is the only thing kept (allowed forever),
 thumbnails are hot-linked from Google, and colors are extracted transiently from the
-thumbnail with ColourThief (no Cloudinary, no quota). Metadata (title/date/duration) is
+thumbnail with ColourThief (no quota). Metadata (title/date/duration) is
 fetched once for the import preview and passed back by the client on create.
 """
 from __future__ import annotations

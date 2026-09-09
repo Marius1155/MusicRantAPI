@@ -2,7 +2,7 @@
 
 Uses 256-color codes (not 24-bit truecolor) so the blocks actually render on macOS
 Terminal.app too. Each computed background is drawn as a solid block carrying its text
-color and 5 stars in its star color; the raw Cloudinary palette is drawn as blocks too.
+color and 5 stars in its star color.
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def render_artist_photo_report(artist_name: str, result) -> str:
         "",
         f"  Artist photo enrichment: {artist_name}  [{result.status}]",
         f"  Apple artwork URL : {result.apple_artwork_url or '-'}",
-        f"  Cloudinary picture: {result.picture or '-'}",
+        f"  Picture: {result.picture or '-'}",
         "",
         "  Chosen 12 colors (each background with its text 'Aa' and 5 stars on it):",
     ]

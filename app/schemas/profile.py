@@ -100,19 +100,6 @@ class ConfirmImageRequest(BaseModel):
     media_token: str = Field(max_length=200)
 
 
-class UploadSignatureResponse(BaseModel):
-    """Everything the client needs to POST a signed upload straight to Cloudinary."""
-    cloud_name: str
-    api_key: str
-    upload_url: str
-    public_id: str
-    overwrite: bool
-    invalidate: bool
-    timestamp: int
-    signature: str
-    moderation: str | None = None  # signed param; must be forwarded or the signature won't match
-
-
 class ProfileResponse(BaseModel):
     model_config = {"from_attributes": True}
 

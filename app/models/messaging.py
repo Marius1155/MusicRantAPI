@@ -98,7 +98,7 @@ class Message(Base):
     shared_content_type: Mapped[str | None] = mapped_column(String(50))
     shared_object_id: Mapped[int | None] = mapped_column(Integer)
     media_url: Mapped[str | None] = mapped_column(String(500))
-    # Cloudinary public id for an image/video message (null for text/gif), so the asset can
+    # Storage key prefix for an image/video message (null for text/gif), so the asset can
     # be destroyed when the message is deleted / the sender is purged.
     public_id: Mapped[str | None] = mapped_column(String(255))
     poster_url: Mapped[str | None] = mapped_column(String(500))  # video only, set after transcode

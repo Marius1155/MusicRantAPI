@@ -154,7 +154,7 @@ class Settings(BaseSettings):
     ORDERING_MAX_ITEMS: int = 50            # also: project reviews with >50 songs can't have a ranking
     ORDERING_MIN_ITEMS: int = 2
 
-    # Post media (Cloudinary; either 1 gif OR 1 video OR up to 4 photos)
+    # Post media (1 gif OR 1 video OR up to 4 photos)
     POST_MAX_PHOTOS: int = 4
     POST_IMAGE_MAX_DIM: int = 2048          # incoming transform caps the stored master
     POST_VIDEO_MAX_DIM: int = 1280
@@ -288,7 +288,7 @@ class Settings(BaseSettings):
     APP_STORE_URL: str = "https://apps.apple.com/app/musicrant"
     PLAY_STORE_URL: str = "https://play.google.com/store/apps/details?id=app.musicrant"
     OG_SITE_NAME: str = "MusicRANT"
-    OG_SHARE_IMAGE_URL: str = ""               # PLACEHOLDER: paste the 1200x630 Cloudinary URL here
+    OG_SHARE_IMAGE_URL: str = ""               # PLACEHOLDER: paste the 1200x630 share image URL here
 
     # Subscriptions (RevenueCat webhooks set the subscription_* columns)
     REVENUECAT_WEBHOOK_AUTH: str = ""          # shared secret expected in the webhook Authorization header

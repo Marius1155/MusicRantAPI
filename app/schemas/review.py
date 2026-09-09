@@ -41,14 +41,12 @@ class MediaUploadRequest(BaseModel):
 
 
 class SignedUpload(BaseModel):
-    """A presigned S3 PUT for photos; video still carries Cloudinary's signed params until
-    MediaConvert lands (MEDIA_S3_PLAN.md 5)."""
+    """A presigned S3 PUT. Video uses the same shape; the transcode happens after upload."""
     token: str
     kind: str
     upload_url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     expires_in: int = 0
-    cloudinary: dict | None = None
 
 
 class MediaUploadResponse(BaseModel):

@@ -27,8 +27,8 @@ class CreateGroupRequest(BaseModel):
 class SendMessageRequest(BaseModel):
     type: Literal["TEXT", "IMAGE", "VIDEO", "GIF"] = "TEXT"
     text: str | None = None
-    media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from Cloudinary)
-    gif_url: str | None = None            # Giphy URL for a GIF (no Cloudinary)
+    media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
+    gif_url: str | None = None            # Giphy URL for a GIF (hot-linked, nothing stored)
     width: int = 0
     height: int = 0
     replying_to_id: int | None = None

@@ -1,4 +1,4 @@
-"""Build the adaptive UI colors for an album cover from Cloudinary's palette."""
+"""Build the adaptive UI colors for an album cover from its dominant-colour palette."""
 from __future__ import annotations
 
 import colorsys
