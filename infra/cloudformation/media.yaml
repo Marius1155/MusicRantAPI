@@ -176,6 +176,31 @@ Resources:
           # Managed-CachingOptimized: no cookies, no query strings, no headers in the key.
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
 
+  # MediaConvert reads the uploaded master and writes the transcode + captured frames. It
+  # never touches anything else, which is why it is its own role rather than the task role.
+  MediaConvertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: musicrant-mediaconvert
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: mediaconvert.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: media-io
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${UploadsBucket.Arn}/uploads/*"
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub "${MediaBucket.Arn}/*"
+
   # Attaches to the existing ECS task role rather than creating one.
   MediaAccessPolicy:
     Type: AWS::IAM::Policy
@@ -202,6 +227,14 @@ Resources:
             Effect: Allow
             Action: rekognition:DetectModerationLabels
             Resource: "*"
+          - Sid: SubmitTranscodes
+            Effect: Allow
+            Action: [mediaconvert:CreateJob, mediaconvert:GetJob, mediaconvert:DescribeEndpoints]
+            Resource: "*"
+          - Sid: PassTheMediaConvertRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt MediaConvertRole.Arn
 
 Outputs:
   UploadsBucketName:
@@ -215,3 +248,6 @@ Outputs:
     Description: CNAME target for MediaDomainName (DNS-only in Cloudflare).
   DistributionId:
     Value: !Ref MediaDistribution
+  MediaConvertRoleArn:
+    Value: !GetAtt MediaConvertRole.Arn
+    Description: Set as MEDIACONVERT_ROLE_ARN in the app secret.
