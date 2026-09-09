@@ -1,0 +1,217 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  MusicRant media: the uploads quarantine bucket, the served media bucket, and the CloudFront
+  distribution in front of it. See MEDIA_S3_PLAN.md. Deploy after the ACM certificate exists
+  in us-east-1 (CloudFront only accepts certificates from that region, wherever the buckets
+  are).
+
+Parameters:
+  MediaDomainName:
+    Type: String
+    Default: media.musicrant.app
+    Description: Custom domain the distribution serves. Point it at the distribution with a DNS-only (grey cloud) CNAME in Cloudflare.
+  CertificateArn:
+    Type: String
+    Description: ACM certificate ARN for MediaDomainName, issued in us-east-1.
+  ApiOriginDomain:
+    Type: String
+    Default: api.musicrant.app
+    Description: Failover origin for the regenerate-on-miss path (MEDIA_S3_PLAN.md 3.6).
+  MediaFallbackSecret:
+    Type: String
+    NoEcho: true
+    Description: >
+      Shared secret CloudFront sends on the failover request so the API can tell a real
+      CloudFront miss from someone calling /internal/media directly. Generate with
+      `openssl rand -hex 32` and set the same value as MEDIA_FALLBACK_SECRET in the app
+      secret. This is NOT the Cloudflare origin secret (infra/origin-secret.sh): the
+      failover request goes to api.musicrant.app, which is Cloudflare-proxied, so
+      Cloudflare adds X-Origin-Auth itself.
+  EcsTaskRoleName:
+    Type: String
+    Default: musicrant-ecs-task
+    Description: Existing ECS task role that the API runs as; media permissions attach to it.
+  OriginalsToGlacierAfterDays:
+    Type: Number
+    Default: 90
+    Description: Days an original stays in Standard before moving to Deep Archive.
+
+Resources:
+
+  # Client-writable quarantine. Never served, never public. Anything abandoned here expires,
+  # so a failed or malicious upload costs one day of storage and nothing else.
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "musicrant-uploads-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-abandoned-uploads
+            Status: Enabled
+            ExpirationInDays: 1
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+
+  # Server-write-only. The only CloudFront origin.
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "musicrant-media-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # Renditions stay in Standard: they are the only thing ever read. Originals are kept
+          # solely for a future re-encode, which tolerates a 12h restore.
+          - Id: originals-to-deep-archive
+            Status: Enabled
+            Prefix: _orig/
+            Transitions:
+              - StorageClass: DEEP_ARCHIVE
+                TransitionInDays: !Ref OriginalsToGlacierAfterDays
+
+  MediaOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-media-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${MediaBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${MediaDistribution}"
+
+  MediaDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: MusicRant media
+        Aliases:
+          - !Ref MediaDomainName
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          - Id: media-bucket
+            DomainName: !GetAtt MediaBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt MediaOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          # Failover target: a rendition that does not exist yet is generated and persisted
+          # by the API, then served from S3 forever after.
+          # Routed at the Cloudflare-proxied hostname on purpose: the ALB security group
+          # only admits Cloudflare ranges and its default action is 403 without
+          # X-Origin-Auth, so CloudFront cannot reach the ALB directly. Going through
+          # Cloudflare means that header is added for us.
+          - Id: api-fallback
+            DomainName: !Ref ApiOriginDomain
+            OriginPath: /internal/media
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+            OriginCustomHeaders:
+              - HeaderName: x-media-fallback
+                HeaderValue: !Ref MediaFallbackSecret
+        OriginGroups:
+          Quantity: 1
+          Items:
+            - Id: media-with-fallback
+              FailoverCriteria:
+                StatusCodes:
+                  Quantity: 2
+                  Items: [403, 404]
+              Members:
+                Quantity: 2
+                Items:
+                  - OriginId: media-bucket
+                  - OriginId: api-fallback
+        DefaultCacheBehavior:
+          TargetOriginId: media-with-fallback
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed-CachingOptimized: no cookies, no query strings, no headers in the key.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+
+  # Attaches to the existing ECS task role rather than creating one.
+  MediaAccessPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-media-access"
+      Roles:
+        - !Ref EcsTaskRoleName
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadAndClearUploads
+            Effect: Allow
+            Action: [s3:GetObject, s3:DeleteObject, s3:PutObject]
+            Resource: !Sub "${UploadsBucket.Arn}/uploads/*"
+          - Sid: WriteMedia
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+            Resource: !Sub "${MediaBucket.Arn}/*"
+          - Sid: ListForPrefixDeletes
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: [!GetAtt UploadsBucket.Arn, !GetAtt MediaBucket.Arn]
+          - Sid: Moderate
+            Effect: Allow
+            Action: rekognition:DetectModerationLabels
+            Resource: "*"
+
+Outputs:
+  UploadsBucketName:
+    Value: !Ref UploadsBucket
+    Description: Set as S3_UPLOADS_BUCKET.
+  MediaBucketName:
+    Value: !Ref MediaBucket
+    Description: Set as S3_MEDIA_BUCKET.
+  DistributionDomainName:
+    Value: !GetAtt MediaDistribution.DomainName
+    Description: CNAME target for MediaDomainName (DNS-only in Cloudflare).
+  DistributionId:
+    Value: !Ref MediaDistribution

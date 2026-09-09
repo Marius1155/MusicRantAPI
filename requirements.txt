@@ -19,6 +19,7 @@ httpx==0.28.1
 firebase-admin==6.5.0
 colorthief==0.2.1
 Pillow==11.1.0
+pillow-heif==1.7.0
 
 # dev / test
 pytest==8.3.4

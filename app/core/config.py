@@ -26,6 +26,20 @@ class Settings(BaseSettings):
     AWS_SECRET_ACCESS_KEY: str = ""
     S3_IMPORT_BUCKET: str = ""
 
+    # Media on S3 + CloudFront (see MEDIA_S3_PLAN.md)
+    S3_UPLOADS_BUCKET: str = ""            # quarantine: client-writable, 24h lifecycle, never served
+    S3_MEDIA_BUCKET: str = ""              # server-write-only, the CloudFront origin
+    MEDIA_CDN_DOMAIN: str = ""             # e.g. media.musicrant.app; blank = media is unconfigured
+    MEDIA_UPLOAD_URL_TTL_SEC: int = 900    # presigned PUT validity
+    MEDIA_MAX_UPLOAD_BYTES: int = 15 * 1024 * 1024
+    MEDIA_MAX_VIDEO_BYTES: int = 200 * 1024 * 1024
+    # Rekognition moderation: "" = off. Labels at or above the confidence threshold reject.
+    MEDIA_MODERATION: str = ""             # e.g. "rekognition"
+    MEDIA_MODERATION_MIN_CONFIDENCE: float = 80.0
+    # Sent by CloudFront on the regenerate-on-miss request, so /internal/media can tell a real
+    # CDN miss from someone calling the endpoint directly. Blank = the route stays disabled.
+    MEDIA_FALLBACK_SECRET: str = ""
+
     # SQS queue URLs (full https://sqs… URLs)
     SQS_HIGH_PRIORITY_URL: str = ""
     SQS_NORMAL_URL: str = ""

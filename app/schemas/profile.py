@@ -81,6 +81,25 @@ class DeviceResponse(BaseModel):
     last_seen_at: datetime
 
 
+class ImageUploadRequest(BaseModel):
+    """The client declares what it is about to PUT, so we can refuse it before signing."""
+    content_type: str = Field(max_length=100)
+    size: int = Field(gt=0)
+
+
+class ImageUploadTicket(BaseModel):
+    """A presigned S3 PUT. The client sends the raw bytes with these headers, then confirms
+    with the media_token."""
+    upload_url: str
+    headers: dict[str, str]
+    media_token: str
+    expires_in: int
+
+
+class ConfirmImageRequest(BaseModel):
+    media_token: str = Field(max_length=200)
+
+
 class UploadSignatureResponse(BaseModel):
     """Everything the client needs to POST a signed upload straight to Cloudinary."""
     cloud_name: str

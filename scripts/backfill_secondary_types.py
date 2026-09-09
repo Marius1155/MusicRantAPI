@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Backfill projects.secondary_types (migration 0067) from the MusicBrainz mirror.
+Backfill projects.secondary_types (migration 0070) from the MusicBrainz mirror.
 
 Every project already stores its release_group_mbid, so this walks our projects in primary-key
 batches, asks the mirror for the secondary types of that batch's release groups, and writes
@@ -80,7 +80,9 @@ async def _mirror_types(rg_mbids: list[str]) -> dict[str, list[str]]:
         )).all()
     for gid, name in rows:
         out[gid].append(name)
-    return {gid: sorted(names) for gid, names in out.items()}
+    # MB can carry the same secondary type twice on one release group; dedupe so the
+    # stored array is a clean set and re-runs compare equal.
+    return {gid: sorted(set(names)) for gid, names in out.items()}
 
 
 async def _one_batch(last_id: int, batch: int) -> tuple[int, int | None]:

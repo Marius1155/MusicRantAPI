@@ -73,9 +73,10 @@ async def get_artist_detail(db: AsyncSession, artist_id: int) -> ArtistDetailRes
     return ArtistDetailResponse(**core.model_dump(), genres=genres)
 
 
-# MusicBrainz secondary types that mean "not a new studio album". Soundtracks sit here with
-# compilations: both are collections a listener browses separately from the real records.
-COMPILATION_TYPES = ("Compilation", "Soundtrack")
+# MusicBrainz secondary types that belong on the "Compilations & Live Albums" shelf rather
+# than in the studio discography. Soundtracks deliberately stay under albums: a score is a
+# body of new work, not a repackaging of old one.
+COMPILATION_TYPES = ("Compilation", "Live")
 
 
 async def list_artist_projects(

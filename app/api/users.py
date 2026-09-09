@@ -40,14 +40,10 @@ from app.core.security import (
     verify_password,
     verify_verification_code,
 )
+from dataclasses import asdict
+
 from app.core.config import settings
-from app.integrations.cloudinary_uploads import (
-    CloudinaryError,
-    build_upload_signature,
-    destroy_image,
-    fetch_image,
-    public_id_for,
-)
+from app.integrations import s3_media
 from app.models.social import Review
 from app.models.user import PinnedReview, User, SubscriptionTier, SubscriptionStatus
 from app.schemas.common import Colors12
@@ -65,11 +61,14 @@ from app.schemas.profile import (
     ProfileResponse,
     PublicProfileResponse,
     UpdateProfileRequest,
+    ConfirmImageRequest,
+    ImageUploadRequest,
+    ImageUploadTicket,
     UpdateSettingsRequest,
-    UploadSignatureResponse,
     UserSettingsResponse,
     VerifyEmailChangeRequest,
 )
+from app.services import media_uploads
 from app.services.notifications import get_or_create_settings
 from app.services.profile_colors import (
     COMPANION_FIELDS, build_custom_palette, effective_theme_colors,
@@ -234,48 +233,40 @@ async def verify_email_change(
 
 # Profile picture + banner (direct signed uploads to Cloudinary)
 
-async def _upload_url(kind: str, user: User) -> UploadSignatureResponse:
-    try:
-        return UploadSignatureResponse(**build_upload_signature(kind, user.id))
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Image uploads are not available right now.",
-        )
+# profile/banner are the same flow at two different prefixes and roles.
+_ROLES = {"profile": "avatar", "banner": "banner"}
+
+
+def _prefix(kind: str, user_id: int) -> str:
+    return (s3_media.avatar_prefix(user_id) if kind == "profile"
+            else s3_media.banner_prefix(user_id))
+
+
+async def _upload_url(kind: str, user: User, body: ImageUploadRequest) -> ImageUploadTicket:
+    ticket = await media_uploads.presign(user.id, body.content_type, body.size)
+    return ImageUploadTicket(**asdict(ticket))
 
 
 def _color_prefix(kind: str) -> str:
     return "profile_picture_" if kind == "profile" else "banner_picture_"
 
 
-async def _confirm_image(kind: str, user: User, db: AsyncSession) -> User:
-    """Read the just-uploaded asset back, derive the 12 adaptive colors, store it."""
-    from app.utils.colors import COLOR_FIELDS, process_album_colors
+async def _confirm_image(kind: str, user: User, token: str, db: AsyncSession) -> User:
+    """Read the just-uploaded bytes back, generate the renditions, store URL + colors."""
+    from app.utils.colors import COLOR_FIELDS
 
-    try:
-        result = await fetch_image(public_id_for(kind, user.id))
-    except CloudinaryError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not read the uploaded image."
-        )
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No uploaded image found; upload to Cloudinary first.",
-        )
-    url, colors, moderation = result
-    # rejected: block it. pending (async aws_rek): accept for now, webhook TODO. none: off.
-    if moderation == "rejected":
-        await destroy_image(public_id_for(kind, user.id))
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="That image was rejected by content moderation.",
-        )
-    palette = process_album_colors(colors)  # same 12-field treatment as covers
+    field = "profile_picture" if kind == "profile" else "banner_picture"
+    confirmed = await media_uploads.confirm(
+        role=_ROLES[kind],
+        prefix=_prefix(kind, user.id),
+        user_id=user.id,
+        token=token,
+        current_url=getattr(user, field),
+    )
     prefix = _color_prefix(kind)
-    setattr(user, "profile_picture" if kind == "profile" else "banner_picture", url)
-    for field in COLOR_FIELDS:
-        setattr(user, f"{prefix}{field}", palette[field])
+    setattr(user, field, confirmed.url)
+    for name in COLOR_FIELDS:
+        setattr(user, f"{prefix}{name}", confirmed.colors[name])
     if kind == "profile":
         # give a premium user's custom-palette editor a sensible starting point (no-op once customized)
         from app.services.profile_colors import seed_custom_from_picture
@@ -287,7 +278,7 @@ async def _confirm_image(kind: str, user: User, db: AsyncSession) -> User:
 async def _delete_image(kind: str, user: User, db: AsyncSession) -> None:
     from app.utils.colors import COLOR_FIELDS
 
-    await destroy_image(public_id_for(kind, user.id))
+    await s3_media.delete_media(_prefix(kind, user.id))
     prefix = _color_prefix(kind)
     setattr(user, "profile_picture" if kind == "profile" else "banner_picture", None)
     for field in COLOR_FIELDS:
@@ -297,18 +288,21 @@ async def _delete_image(kind: str, user: User, db: AsyncSession) -> None:
 
 @router.post(
     "/me/profile-picture/upload-url",
-    response_model=UploadSignatureResponse,
+    response_model=ImageUploadTicket,
     dependencies=[Depends(rate_limit(20, 300, "uploadurl"))],
 )
-async def profile_picture_upload_url(current_user: User = Depends(get_current_user)):
-    return await _upload_url("profile", current_user)
+async def profile_picture_upload_url(
+    body: ImageUploadRequest, current_user: User = Depends(get_current_user)
+):
+    return await _upload_url("profile", current_user, body)
 
 
 @router.put("/me/profile-picture", response_model=ProfileResponse)
 async def confirm_profile_picture(
+    body: ConfirmImageRequest,
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
-    return await _confirm_image("profile", current_user, db)
+    return await _confirm_image("profile", current_user, body.media_token, db)
 
 
 @router.delete("/me/profile-picture", status_code=status.HTTP_204_NO_CONTENT)
@@ -320,19 +314,22 @@ async def delete_profile_picture(
 
 @router.post(
     "/me/banner/upload-url",
-    response_model=UploadSignatureResponse,
+    response_model=ImageUploadTicket,
     dependencies=[Depends(rate_limit(20, 300, "uploadurl"))],
 )
-async def banner_upload_url(current_user: User = Depends(require_pro)):
+async def banner_upload_url(
+    body: ImageUploadRequest, current_user: User = Depends(require_pro)
+):
     """Banner is a DEAFENING feature."""
-    return await _upload_url("banner", current_user)
+    return await _upload_url("banner", current_user, body)
 
 
 @router.put("/me/banner", response_model=ProfileResponse)
 async def confirm_banner(
+    body: ConfirmImageRequest,
     current_user: User = Depends(require_pro), db: AsyncSession = Depends(get_db)
 ):
-    return await _confirm_image("banner", current_user, db)
+    return await _confirm_image("banner", current_user, body.media_token, db)
 
 
 @router.delete("/me/banner", status_code=status.HTTP_204_NO_CONTENT)
