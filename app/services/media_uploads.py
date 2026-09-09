@@ -13,6 +13,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 
+import httpx
 from fastapi import HTTPException, status
 
 from app.core.config import settings
@@ -135,5 +136,63 @@ async def confirm(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not store the image.") from exc
 
     await s3_media.delete_upload(key)
+    return ConfirmedMedia(url=url, version=version, width=result.width,
+                          height=result.height, colors=result.colors)
+
+class RemoteFetchError(Exception):
+    """Transient failure fetching a remote source image; the caller should retry."""
+
+
+async def ingest_remote(
+    *,
+    role: str,
+    prefix: str,
+    source_url: str,
+    current_url: str | None,
+    timeout: float = 30.0,
+) -> ConfirmedMedia | None:
+    """Fetch a third-party image (Cover Art Archive, Apple Music) and store its renditions.
+
+    Cloudinary used to fetch these itself, so this download is new work on our side. Returns
+    None on a terminal miss (404 / unusable bytes) and raises RemoteFetchError on something
+    worth retrying, matching what the enrichment tasks already expect.
+    """
+    if not s3_media.configured():
+        logger.debug("media storage not configured; skipping %s", prefix)
+        return None
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        try:
+            response = await client.get(source_url)
+        except httpx.RequestError as exc:
+            raise RemoteFetchError(f"network error fetching {source_url}: {exc}") from exc
+
+    if response.status_code == 404:
+        return None
+    if response.status_code == 429 or response.status_code >= 500:
+        raise RemoteFetchError(f"HTTP {response.status_code} fetching {source_url}")
+    if not response.is_success:
+        logger.warning("fetch %s -> HTTP %d", source_url, response.status_code)
+        return None
+
+    data = response.content
+    if len(data) > settings.MEDIA_MAX_UPLOAD_BYTES:
+        logger.warning("remote image %s is %d bytes; skipping", source_url, len(data))
+        return None
+
+    try:
+        result: RenditionSet = await asyncio.to_thread(generate, data, role)
+    except ImageRejected as exc:
+        logger.warning("remote image %s rejected: %s", source_url, exc)
+        return None
+
+    version = s3_media.next_version(current_url)
+    try:
+        url = await s3_media.store_renditions(prefix, version, result)
+        if role not in DERIVED_ROLES:
+            await s3_media.store_original(prefix, version, data, "image/jpeg")
+    except s3_media.MediaError as exc:
+        raise RemoteFetchError(f"could not store {prefix}: {exc}") from exc
+
     return ConfirmedMedia(url=url, version=version, width=result.width,
                           height=result.height, colors=result.colors)

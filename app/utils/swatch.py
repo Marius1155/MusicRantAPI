@@ -66,11 +66,5 @@ def render_artist_photo_report(artist_name: str, result) -> str:
     for name in _BG_NAMES:
         lines.append("    " + _bg_line(name, result.processed_colors))
 
-    if result.cloudinary_colors:
-        lines += ["", "  Raw Cloudinary palette (swatch, hex, weight):"]
-        for entry in result.cloudinary_colors:
-            hex_color = entry[0] if entry else "#000000"
-            weight = entry[1] if len(entry) > 1 else 0.0
-            lines.append("    " + _palette_line(hex_color, weight))
     lines.append("")
     return "\n".join(lines)

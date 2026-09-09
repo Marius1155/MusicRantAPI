@@ -9,9 +9,11 @@ from app.core.database import async_session_factory
 from app.core.sqs import send_enrichment
 from app.imports.musicbrainz.covers import CoverUploadError, upload_release_group_cover
 from app.imports.musicbrainz.importers import upsert_cover
+from sqlalchemy import select
+
+from app.models.media import Cover
 from app.models.music import Project
 from app.services.cache_invalidation import purge_object
-from app.utils.colors import process_album_colors
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
@@ -52,7 +54,15 @@ async def _upload_album_cover_async(project_id: int) -> None:
         rg_mbid = project.release_group_mbid
 
     now = datetime.now(timezone.utc)
-    result = await upload_release_group_cover(rg_mbid) if rg_mbid else None
+    # Pass the existing URL so a refresh writes a new version rather than overwriting one
+    # CloudFront is already caching.
+    async with async_session_factory() as session:
+        current_url = await session.scalar(
+            select(Cover.image).where(
+                Cover.content_type == "projects", Cover.object_id == project_id, Cover.position == 1
+            )
+        )
+    result = await upload_release_group_cover(rg_mbid, current_url) if rg_mbid else None
 
     async with async_session_factory() as session:
         async with session.begin():
@@ -61,9 +71,8 @@ async def _upload_album_cover_async(project_id: int) -> None:
                 return
             project.cover_checked_at = now  # set even on a miss, so we don't re-check every view
             if result:
-                cloudinary_url, raw_colors = result
-                colors = process_album_colors(raw_colors)
-                await upsert_cover(session, project_id, cloudinary_url, colors)
+                url, colors = result
+                await upsert_cover(session, project_id, url, colors)
 
     # The album's cached detail still says it has no artwork; without this the cover the user
     # is waiting for stays invisible for the rest of the edge TTL.

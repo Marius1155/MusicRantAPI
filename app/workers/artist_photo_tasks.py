@@ -6,7 +6,7 @@ from datetime import datetime
 from app.core.config import settings
 from app.core.sqs import send_enrichment
 from app.integrations.apple_music import AppleRateLimited
-from app.integrations.cloudinary_uploads import CloudinaryError
+from app.services.media_uploads import RemoteFetchError
 from app.services.artist_photo import (
     AppleThrottled,
     artist_photo_due,
@@ -38,5 +38,5 @@ def fetch_artist_photo(self, artist_id: int) -> None:
         raise self.retry(countdown=2)
     except AppleRateLimited:
         raise self.retry(countdown=30)
-    except CloudinaryError as exc:
+    except RemoteFetchError as exc:
         raise self.retry(countdown=30, exc=exc)

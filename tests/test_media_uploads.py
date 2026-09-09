@@ -175,3 +175,84 @@ def test_an_oversized_object_is_refused_even_though_it_declared_otherwise(monkey
     assert exc.value.status_code == 422
     assert store.deleted == ["uploads/7/tok"]
     assert store.renditions == {}
+
+
+# --- derived catalog art (Cover Art Archive, Apple Music) ------------------
+
+class FakeResponse:
+    def __init__(self, status_code, content=b""):
+        self.status_code = status_code
+        self.content = content
+
+    @property
+    def is_success(self):
+        return 200 <= self.status_code < 300
+
+
+def _fake_http(monkeypatch, response=None, error=None):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            if error is not None:
+                raise error
+            return response
+
+    monkeypatch.setattr(media_uploads.httpx, "AsyncClient", lambda **kw: FakeClient())
+
+
+def _ingest(**kw):
+    base = dict(role="cover", prefix="covers/rg_x", source_url="https://caa/front-1200",
+                current_url=None)
+    base.update(kw)
+    return asyncio.run(media_uploads.ingest_remote(**base))
+
+
+def test_remote_cover_is_stored_without_keeping_the_original(monkeypatch):
+    store = FakeStore(None).install(monkeypatch)
+    _fake_http(monkeypatch, FakeResponse(200, _jpeg()))
+
+    result = _ingest()
+    assert result.url == "https://media.musicrant.app/covers/rg_x/v1/w1024.webp"
+    assert store.renditions[("covers/rg_x", 1)] == [128, 256, 512, 1024]
+    assert store.originals == []  # Cover Art Archive is the archive
+
+
+def test_a_release_group_with_no_cover_art_is_a_miss_not_an_error(monkeypatch):
+    FakeStore(None).install(monkeypatch)
+    _fake_http(monkeypatch, FakeResponse(404))
+    assert _ingest() is None
+
+
+def test_upstream_throttling_is_retryable(monkeypatch):
+    FakeStore(None).install(monkeypatch)
+    for status_code in (429, 500, 503):
+        _fake_http(monkeypatch, FakeResponse(status_code))
+        with pytest.raises(media_uploads.RemoteFetchError):
+            _ingest()
+
+
+def test_network_failure_is_retryable(monkeypatch):
+    import httpx
+
+    FakeStore(None).install(monkeypatch)
+    _fake_http(monkeypatch, error=httpx.ConnectError("boom"))
+    with pytest.raises(media_uploads.RemoteFetchError):
+        _ingest()
+
+
+def test_unusable_remote_bytes_are_a_miss(monkeypatch):
+    FakeStore(None).install(monkeypatch)
+    _fake_http(monkeypatch, FakeResponse(200, b"not an image"))
+    assert _ingest() is None
+
+
+def test_a_refreshed_cover_writes_a_new_version(monkeypatch):
+    FakeStore(None).install(monkeypatch)
+    _fake_http(monkeypatch, FakeResponse(200, _jpeg()))
+    result = _ingest(current_url="https://media.musicrant.app/covers/rg_x/v2/w1024.webp")
+    assert result.version == 3

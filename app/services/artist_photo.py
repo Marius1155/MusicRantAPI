@@ -1,5 +1,5 @@
 """Lazy artist-photo enrichment: resolve an artist on Apple Music (by their MB Apple link,
-else by a solo song's ISRC), re-host the square artwork on Cloudinary, and store the 12 colors.
+else by a solo song's ISRC), re-host the square artwork on S3, and store the 12 colors.
 
 The orchestration here is shared: the Celery task wraps it, and the local /dev endpoint calls
 it directly (with throttle off) so it runs through the same path without the queue.
@@ -21,10 +21,11 @@ from app.integrations.apple_music import (
     lookup_artist_image_by_id,
     lookup_artist_image_by_isrcs,
 )
-from app.integrations.cloudinary_uploads import upload_remote_image
+from app.integrations import s3_media
+from app.services import media_uploads
 from app.models.artist import Artist
 from app.models.music import Song, SongArtist
-from app.utils.colors import COLOR_FIELDS, process_album_colors
+from app.utils.colors import COLOR_FIELDS
 
 _BUCKET_KEY = "ratelimit:apple"
 
@@ -49,7 +50,6 @@ class ArtistPhotoResult:
     artist_name: str | None = None
     picture: str | None = None
     apple_artwork_url: str | None = None
-    cloudinary_colors: list[list] = field(default_factory=list)  # raw [[hex, weight], ...]
     processed_colors: dict[str, str] = field(default_factory=dict)  # the 12 adaptive colors
 
 
@@ -150,7 +150,6 @@ async def run_artist_photo_enrichment(
     resolved = await resolve_artist_apple_image(snap, solo_isrcs, throttle=throttle)
 
     new_picture: str | None = None
-    cloudinary_colors: list[list] = []
     processed: dict[str, str] = {}
     status = "no_source"
     if resolved is not None:
@@ -159,12 +158,16 @@ async def run_artist_photo_enrichment(
         if artwork_url:
             if artwork_url == snap.apple_artwork_src and snap.picture:
                 status = "unchanged"
-            elif snap.mbid:
-                public_id = f"{settings.ARTIST_PHOTO_FOLDER}/mb_{snap.mbid}"
-                uploaded = await upload_remote_image(artwork_url, public_id)
-                if uploaded:
-                    new_picture, cloudinary_colors = uploaded
-                    processed = process_album_colors(cloudinary_colors)
+            else:
+                ingested = await media_uploads.ingest_remote(
+                    role="artist",
+                    prefix=s3_media.artist_prefix(artist_id),
+                    source_url=artwork_url,
+                    current_url=snap.picture,
+                )
+                if ingested:
+                    new_picture = ingested.url
+                    processed = ingested.colors
                     status = "uploaded"
 
     display_picture: str | None = None
@@ -196,6 +199,5 @@ async def run_artist_photo_enrichment(
         artist_name=(resolved.get("name") if resolved else None),
         picture=display_picture,
         apple_artwork_url=(resolved.get("artwork_url") if resolved else None),
-        cloudinary_colors=cloudinary_colors,
         processed_colors=display_colors,
     )

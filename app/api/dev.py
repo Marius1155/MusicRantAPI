@@ -32,6 +32,5 @@ async def dev_artist_photo(mbid: str, db: AsyncSession = Depends(get_db)):
         "status": result.status,
         "picture": result.picture,
         "apple_artwork_url": result.apple_artwork_url,
-        "cloudinary_colors": result.cloudinary_colors,
         "processed_colors": result.processed_colors,
     }
