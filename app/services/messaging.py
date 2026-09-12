@@ -306,11 +306,30 @@ async def edit_message(db: AsyncSession, message: Message, user: User, text: str
         conv.latest_message_text = message_preview(message)
 
 
+async def asset_is_shared(db: AsyncSession, public_id: str, excluding_message_id: int) -> bool:
+    """Whether any other live message still points at this stored object.
+
+    Forwarding and same-file dedup both make one object serve several messages, so deleting
+    one message must not take the asset out from under the rest.
+    """
+    other = await db.scalar(
+        select(Message.id).where(
+            Message.public_id == public_id,
+            Message.id != excluding_message_id,
+            Message.is_deleted.is_(False),
+        ).limit(1)
+    )
+    return other is not None
+
+
 async def delete_message(db: AsyncSession, message: Message) -> tuple[str, str] | None:
     """Soft-delete (unsend / moderation takedown): scrub content, keep the row. Returns the
-    (public_id, resource_type) of any Cloudinary asset the caller should destroy post-commit."""
+    (public_id, resource_type) of the stored asset the caller should delete, or None when the
+    row had none or another message still references it."""
     resource_type = media_resource_type(message.message_type)
     to_destroy = (message.public_id, resource_type) if message.public_id and resource_type else None
+    if to_destroy and await asset_is_shared(db, message.public_id, message.id):
+        to_destroy = None  # forwarded or deduped elsewhere; the object is not ours to remove
     message.is_deleted = True
     message.text = None
     message.media_url = None

@@ -195,3 +195,9 @@ class MediaAccessResponse(BaseModel):
     cookies: dict[str, str]
     expires_in: int
     domain: str
+
+
+class ForwardRequest(BaseModel):
+    """Send an existing message's media on to other conversations."""
+    conversation_ids: list[int] = Field(min_length=1, max_length=20)
+    text: str | None = Field(default=None, max_length=2000)

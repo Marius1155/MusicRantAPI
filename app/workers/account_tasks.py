@@ -76,7 +76,18 @@ async def _purge_deleted_accounts() -> None:
                 .where(Message.sender_id.in_(ids), Message.public_id.is_not(None))
             )).all()
             for public_id, mtype in media:
-                if mtype in (MessageType.IMAGE, MessageType.VIDEO):
+                if mtype not in (MessageType.IMAGE, MessageType.VIDEO):
+                    continue
+                # Someone may have forwarded this into a conversation of their own; the
+                # object stays until the last message referencing it is gone.
+                still_referenced = await session.scalar(
+                    select(Message.id).where(
+                        Message.public_id == public_id,
+                        Message.sender_id.notin_(ids),
+                        Message.is_deleted.is_(False),
+                    ).limit(1)
+                )
+                if still_referenced is None:
                     await s3_media.delete_media(public_id)
             await session.execute(
                 update(Message).where(Message.sender_id.in_(ids))

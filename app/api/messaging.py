@@ -22,6 +22,7 @@ from app.models.messaging import (
 )
 from app.models.user import User, UserBlock
 from app.schemas.messaging import (
+    ForwardRequest,
     MediaAccessResponse,
     AddMembersRequest, ConversationDetail, ConversationsResponse,
     CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest,
@@ -545,6 +546,70 @@ async def delete_conversation_picture(
 
 
 # Sharing (post/review, profile, or catalog object into one or more conversations)
+
+@router.post("/messages/{message_id}/forward", response_model=ShareResponse,
+             dependencies=[Depends(rate_limit(30, 300, "forward"))])
+async def forward_message(
+    message_id: int, body: ForwardRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Send an existing message's media on to other conversations.
+
+    The new messages point at the same stored object rather than a copy: the sender already
+    had access, the renditions already exist, and DM media is read through a cookie scoped to
+    every DM asset rather than one conversation, so a reference from elsewhere still resolves.
+    """
+    source = await db.get(Message, message_id)
+    if source is None or source.is_deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    # You may only forward out of a conversation you are in.
+    await svc.require_member(db, source.conversation_id, current_user.id)
+    if source.message_type not in (MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Only photos, videos and GIFs can be forwarded.")
+
+    convs = await _forward_targets(db, body.conversation_ids, current_user)
+
+    results = []
+    for conv in convs:
+        message, _ = await svc.send_message(
+            db, conv, current_user,
+            message_type=source.message_type, text=body.text,
+            media_url=source.media_url,
+            # Same object, deliberately: forwarding must not duplicate it in storage.
+            public_id=source.public_id,
+            width=source.width, height=source.height,
+        )
+        message.poster_url = source.poster_url
+        await db.commit()
+        await db.refresh(message)
+        await dispatch_message(db, conv, current_user, message)
+        results.append(ShareResult(conversation_id=conv.id, message_id=message.id))
+    return ShareResponse(results=results)
+
+
+async def _forward_targets(db: AsyncSession, conversation_ids: list[int], user: User) -> list:
+    """Validate every target before sending to any, so a bad one cannot leave a partial
+    fan-out behind."""
+    convs = []
+    for cid in list(dict.fromkeys(conversation_ids)):
+        conv = await db.get(Conversation, cid)
+        if conv is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Conversation {cid} not found.")
+        await svc.require_member(db, conv.id, user.id)
+        if not conv.is_group:
+            other = await db.scalar(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conv.id,
+                    ConversationParticipant.user_id != user.id,
+                )
+            )
+            if other is not None and await is_blocked_either(db, user.id, other):
+                raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                    f"You can't message in conversation {cid}.")
+        convs.append(conv)
+    return convs
+
 
 @router.post("/share", response_model=ShareResponse,
              dependencies=[Depends(rate_limit(30, 300, "share"))])
