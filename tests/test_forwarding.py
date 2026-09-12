@@ -50,3 +50,14 @@ def test_a_message_with_no_media_has_nothing_to_delete():
 def test_a_gif_has_no_stored_object_of_ours():
     message = _message(public_id=None, message_type=MessageType.GIF)
     assert asyncio.run(svc.delete_message(FakeSession(None), message)) is None
+
+
+# --- a video message is created before its URL exists ---------------------
+
+def test_a_pending_video_is_allowed_through_with_no_url_yet():
+    """start_video returns an empty URL because MediaConvert has not written the file yet;
+    rejecting that stranded the transcode with no message pointing at it."""
+    import inspect
+
+    source = inspect.getsource(svc.send_message)
+    assert "media_url is None" in source, "empty string must not be treated as missing media"

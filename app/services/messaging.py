@@ -242,7 +242,9 @@ async def send_message(
     elif message_type == MessageType.SHARE:
         if not shared_content_type or not shared_object_id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "A share needs a shared entity.")
-    elif not media_url:
+    elif media_url is None:
+        # An empty string is legitimate for video: the clip is still transcoding and its URL is
+        # filled in when the job lands. None means the caller resolved nothing at all.
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "A media message needs media.")
     if text and len(text) > settings.MESSAGE_TEXT_MAX:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Message too long.")
