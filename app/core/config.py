@@ -38,7 +38,10 @@ class Settings(BaseSettings):
     MEDIA_MAX_VIDEO_BYTES: int = 200 * 1024 * 1024
     # Rekognition moderation: "" = off. Labels at or above the confidence threshold reject.
     MEDIA_MODERATION: str = ""             # e.g. "rekognition"
-    MEDIA_MODERATION_MIN_CONFIDENCE: float = 80.0
+    # 90, not Rekognition's suggested 80: a featureless skin-tone image scored 84.8% for
+    # "Explicit Nudity" in testing, while real photos and album art scored 0. Genuine explicit
+    # content scores far higher, so the headroom costs little.
+    MEDIA_MODERATION_MIN_CONFIDENCE: float = 90.0
     # Sent by CloudFront on the regenerate-on-miss request, so /internal/media can tell a real
     # CDN miss from someone calling the endpoint directly. Blank = the route stays disabled.
     MEDIA_FALLBACK_SECRET: str = ""

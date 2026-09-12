@@ -61,7 +61,10 @@ async def _finalize(task, job_id: str, prefix: str, version: int, user_id: int) 
     await s3_media.finalize_object(mp4_key, "video/mp4")
 
     frames = await _read_frames(prefix, version)
-    if await _frames_rejected(frames):
+    # DM media is exempt from NSFW scanning, same as DM photos: private, reportable, not
+    # scanned. Moderating it here would also have nothing to take down - the takedown path
+    # tombstones a post, and a message is not one.
+    if not prefix.startswith("dm/") and await _frames_rejected(frames):
         logger.info("video %s rejected by frame moderation", prefix)
         await _take_down(prefix)
         return

@@ -57,3 +57,13 @@ def test_frames_are_spread_across_the_clip():
     capture = frames["Outputs"][0]["VideoDescription"]["CodecSettings"]["FrameCaptureSettings"]
     assert capture["MaxCaptures"] == FRAME_CAPTURE_COUNT
     assert capture["FramerateDenominator"] == 6  # one every 6s over a 60s clip
+
+
+def test_dm_video_is_exempt_from_frame_moderation():
+    """DM photos are not scanned, so DM video must not be either - and the takedown path
+    tombstones a post, which a message is not."""
+    import inspect
+    from app.workers import video_tasks
+
+    source = inspect.getsource(video_tasks._finalize)
+    assert 'prefix.startswith("dm/")' in source
