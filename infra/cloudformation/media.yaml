@@ -31,10 +31,19 @@ Parameters:
     Type: String
     Default: musicrant-ecs-task
     Description: Existing ECS task role that the API runs as; media permissions attach to it.
+  MediaSigningPublicKey:
+    Type: String
+    Default: ""
+    Description: >
+      PEM public key CloudFront verifies DM media cookies against. Blank leaves DM media
+      unsigned (its previous behaviour); set it to turn private DM media on.
   OriginalsToGlacierAfterDays:
     Type: Number
     Default: 90
     Description: Days an original stays in Standard before moving to Deep Archive.
+
+Conditions:
+  SignDmMedia: !Not [!Equals [!Ref MediaSigningPublicKey, ""]]
 
 Resources:
 
@@ -91,6 +100,27 @@ Resources:
             Transitions:
               - StorageClass: DEEP_ARCHIVE
                 TransitionInDays: !Ref OriginalsToGlacierAfterDays
+
+  # DM media is served only to a client holding a valid signed cookie, so a leaked URL is
+  # useless without an account. Cookies rather than signed URLs on purpose: the URL stays
+  # stable, so the client's disk cache still hits and the rendition rewriting still works.
+  MediaSigningKey:
+    Type: AWS::CloudFront::PublicKey
+    Condition: SignDmMedia
+    Properties:
+      PublicKeyConfig:
+        Name: !Sub "${AWS::StackName}-dm-signing"
+        CallerReference: !Sub "${AWS::StackName}-dm-signing-v1"
+        EncodedKey: !Ref MediaSigningPublicKey
+
+  MediaKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Condition: SignDmMedia
+    Properties:
+      KeyGroupConfig:
+        Name: !Sub "${AWS::StackName}-dm-readers"
+        Items:
+          - !Ref MediaSigningKey
 
   MediaOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
@@ -167,6 +197,18 @@ Resources:
                 Items:
                   - OriginId: media-bucket
                   - OriginId: api-fallback
+        CacheBehaviors: !If
+          - SignDmMedia
+          - - PathPattern: dm/*
+              TargetOriginId: media-with-fallback
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD]
+              CachedMethods: [GET, HEAD]
+              Compress: true
+              CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+              TrustedKeyGroups:
+                - !Ref MediaKeyGroup
+          - !Ref AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: media-with-fallback
           ViewerProtocolPolicy: redirect-to-https
@@ -248,6 +290,10 @@ Outputs:
     Description: CNAME target for MediaDomainName (DNS-only in Cloudflare).
   DistributionId:
     Value: !Ref MediaDistribution
+  MediaKeyGroupId:
+    Condition: SignDmMedia
+    Value: !Ref MediaKeyGroup
+    Description: Set as MEDIA_SIGNING_KEY_ID in the app secret.
   MediaConvertRoleArn:
     Value: !GetAtt MediaConvertRole.Arn
     Description: Set as MEDIACONVERT_ROLE_ARN in the app secret.

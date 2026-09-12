@@ -15,13 +15,14 @@ from app.core import realtime
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.integrations import s3_media
+from app.integrations import cf_signing, s3_media
 from app.services import media_uploads
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
 )
 from app.models.user import User, UserBlock
 from app.schemas.messaging import (
+    MediaAccessResponse,
     AddMembersRequest, ConversationDetail, ConversationsResponse,
     CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest,
     MessageHistoryResponse, MessageResponse, ParticipantOut, ReactionRequest,
@@ -64,7 +65,10 @@ async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequ
         return {"message_type": mtype, "media_url": url, "public_id": prefix,
                 "width": 0, "height": 0}
 
-    prefix = s3_media.dm_prefix(conv.id, body.media_token)
+    # Content-addressed when the client told us the hash, so the same file sent to another
+    # chat reuses the object instead of storing it twice.
+    prefix = (s3_media.dm_content_prefix(sender.id, body.sha256) if body.sha256
+              else s3_media.dm_prefix(conv.id, body.media_token))
     confirmed = await media_uploads.confirm(
         role="dm", prefix=prefix, user_id=sender.id, token=body.media_token,
         current_url=None, moderate=False,  # DMs are private: reportable, not scanned
@@ -283,6 +287,23 @@ async def send_message(
     return MessageResponse(**msg_dict)
 
 
+@router.get("/messaging/media-access", response_model=MediaAccessResponse)
+async def media_access(_user: User = Depends(get_current_user)):
+    """Cookies that let this client read DM media off the CDN.
+
+    Scoped to every DM asset rather than one conversation: forwarding reuses the same object
+    across conversations, so a per-conversation policy could not describe the grant. The
+    client re-mints on launch and whenever a media request comes back 403.
+    """
+    if not cf_signing.configured():
+        return MediaAccessResponse(cookies={}, expires_in=0, domain=settings.MEDIA_CDN_DOMAIN)
+    return MediaAccessResponse(
+        cookies=cf_signing.signed_cookies(),
+        expires_in=settings.MEDIA_SIGNING_TTL_SEC,
+        domain=settings.MEDIA_CDN_DOMAIN,
+    )
+
+
 @router.post("/conversations/{conv_id}/messages/upload-url",
              dependencies=[Depends(rate_limit(60, 300, "msgupload"))])
 async def message_upload_url(
@@ -292,10 +313,12 @@ async def message_upload_url(
     """Upload target for a DM photo/video. DMs are private, so no NSFW moderation."""
     await svc.require_member(db, conv_id, current_user.id)
     ticket = await media_uploads.presign(
-        current_user.id, body.content_type, body.size, video=body.kind == "video"
+        current_user.id, body.content_type, body.size,
+        video=body.kind == "video", digest=body.sha256,
     )
     return {"media_token": ticket.media_token, "upload_url": ticket.upload_url,
-            "headers": ticket.headers, "expires_in": ticket.expires_in}
+            "headers": ticket.headers, "expires_in": ticket.expires_in,
+            "deduped": ticket.deduped}
 
 
 # Edit / delete

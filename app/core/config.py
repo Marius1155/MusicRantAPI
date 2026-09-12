@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # Sent by CloudFront on the regenerate-on-miss request, so /internal/media can tell a real
     # CDN miss from someone calling the endpoint directly. Blank = the route stays disabled.
     MEDIA_FALLBACK_SECRET: str = ""
+    # CloudFront signed cookies for DM media. Blank = DM media is served unsigned.
+    MEDIA_SIGNING_KEY_ID: str = ""
+    MEDIA_SIGNING_PRIVATE_KEY: str = ""
+    MEDIA_SIGNING_TTL_SEC: int = 86400     # a day; the client re-mints on launch
     # MediaConvert transcodes posted video; blank = video posting stays on the old path.
     MEDIACONVERT_ROLE_ARN: str = ""
     MEDIACONVERT_ENDPOINT: str = ""          # account-specific; looked up once when blank

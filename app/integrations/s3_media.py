@@ -113,6 +113,47 @@ def dm_prefix(conversation_id: int, token: str) -> str:
     return f"dm/{conversation_id}/{token}"
 
 
+def dm_content_prefix(user_id: int, digest: str) -> str:
+    """Content-addressed, so the same file sent again lands on the same object instead of a
+    duplicate. Scoped to the sender: a shared namespace would let anyone test whether a given
+    file exists on the platform by uploading it and watching for a dedup hit."""
+    return f"dm/u{user_id}/{digest[:40]}"
+
+
+async def stored_dimensions(prefix: str, version: int) -> tuple[int, int]:
+    """Read the ceiling rendition back for its real dimensions; a reused asset still has to
+    report them, since the client sizes the bubble from them."""
+    url = await prefix_exists(prefix, version)
+    if url is None or not url.endswith(".webp"):
+        return 0, 0
+    key = url.split(f"{settings.MEDIA_CDN_DOMAIN}/", 1)[-1]
+    data = await read_media(key)
+    if data is None:
+        return 0, 0
+    from PIL import Image
+    import io
+
+    with Image.open(io.BytesIO(data)) as image:
+        return image.size
+
+
+async def prefix_exists(prefix: str, version: int) -> str | None:
+    """URL of the ceiling rendition already stored under this prefix, if any."""
+    keys = await list_keys(f"{prefix}/v{version}/")
+    widths = []
+    for key in keys:
+        name = key.rsplit("/", 1)[-1]
+        if name.startswith("w") and name.endswith(".webp"):
+            try:
+                widths.append(int(name[1:-5]))
+            except ValueError:
+                continue
+    if widths:
+        return media_url(prefix, version, max(widths))
+    mp4 = next((k for k in sorted(keys) if k.endswith(".mp4")), None)
+    return cdn_url(mp4) if mp4 else None
+
+
 def conversation_prefix(conversation_id: int) -> str:
     return f"conversations/{conversation_id}/picture"
 

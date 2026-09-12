@@ -256,3 +256,61 @@ def test_a_refreshed_cover_writes_a_new_version(monkeypatch):
     _fake_http(monkeypatch, FakeResponse(200, _jpeg()))
     result = _ingest(current_url="https://media.musicrant.app/covers/rg_x/v2/w1024.webp")
     assert result.version == 3
+
+
+# --- same-sender dedup ----------------------------------------------------
+
+def test_presign_skips_the_upload_when_the_sender_already_has_those_bytes(monkeypatch):
+    monkeypatch.setattr(s3_media, "configured", lambda: True)
+
+    async def already_there(prefix, version):
+        return "https://media.musicrant.app/dm/u7/abc/v1/w1024.webp"
+
+    monkeypatch.setattr(s3_media, "prefix_exists", already_there)
+    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abc" * 16))
+    assert ticket.deduped is True
+    assert ticket.upload_url == ""          # nothing to upload
+    assert ticket.media_token.startswith("sha:")
+
+
+def test_presign_still_mints_a_url_for_bytes_it_has_not_seen(monkeypatch):
+    monkeypatch.setattr(s3_media, "configured", lambda: True)
+
+    async def nothing(prefix, version):
+        return None
+
+    async def build(key, content_type, size, video=False):
+        return {"upload_url": "https://s3/put", "key": key,
+                "headers": {"Content-Type": content_type}, "expires_in": 900}
+
+    monkeypatch.setattr(s3_media, "prefix_exists", nothing)
+    monkeypatch.setattr(s3_media, "build_upload_url", build)
+    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abc" * 16))
+    assert ticket.deduped is False
+    assert ticket.upload_url == "https://s3/put"
+
+
+def test_the_dedup_namespace_is_per_sender(monkeypatch):
+    """A shared namespace would let anyone test whether a file exists on the platform by
+    uploading it and watching for a dedup hit."""
+    a = s3_media.dm_content_prefix(7, "d" * 64)
+    b = s3_media.dm_content_prefix(8, "d" * 64)
+    assert a != b and a.startswith("dm/u7/") and b.startswith("dm/u8/")
+
+
+def test_confirming_a_dedup_token_reuses_the_object(monkeypatch):
+    store = FakeStore(None).install(monkeypatch)
+
+    async def already_there(prefix, version):
+        return "https://media.musicrant.app/dm/u7/abc/v1/w1024.webp"
+
+    async def dims(prefix, version):
+        return (1080, 1920)
+
+    monkeypatch.setattr(s3_media, "prefix_exists", already_there)
+    monkeypatch.setattr(s3_media, "stored_dimensions", dims)
+
+    result = _confirm(role="dm", prefix="dm/u7/abc", token="sha:" + "a" * 64)
+    assert result.url.endswith("/w1024.webp")
+    assert (result.width, result.height) == (1080, 1920)
+    assert store.calls == []   # nothing downloaded, nothing generated, nothing written

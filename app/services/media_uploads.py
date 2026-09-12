@@ -33,6 +33,9 @@ class UploadTicket:
     headers: dict[str, str]
     media_token: str
     expires_in: int
+    # Set when the sender has already uploaded these exact bytes: the client skips the PUT
+    # and goes straight to confirm, which reuses the stored object.
+    deduped: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,10 +52,28 @@ def _unavailable() -> HTTPException:
                          "Image uploads are not available right now.")
 
 
-async def presign(user_id: int, content_type: str, size: int, *, video: bool = False) -> UploadTicket:
-    """A one-shot URL the client PUTs raw bytes to. The token identifies it at confirm."""
+async def presign(
+    user_id: int, content_type: str, size: int, *,
+    video: bool = False, digest: str | None = None,
+) -> UploadTicket:
+    """A one-shot URL the client PUTs raw bytes to. The token identifies it at confirm.
+
+    When the client supplies a content hash and this sender already stored those exact bytes,
+    no URL is minted: the upload is skipped and confirm points at the existing object.
+    """
     if not s3_media.configured():
         raise _unavailable()
+
+    if digest:
+        try:
+            existing = await s3_media.prefix_exists(s3_media.dm_content_prefix(user_id, digest), 1)
+        except s3_media.MediaError as exc:
+            logger.warning("dedup lookup failed for %s: %s", digest[:12], exc)
+            existing = None
+        if existing:
+            return UploadTicket(upload_url="", headers={}, media_token=f"sha:{digest}",
+                                expires_in=0, deduped=True)
+
     # Validate before signing so a rejection is cheap, and log it: a 422 the client cannot
     # explain is undiagnosable from the access log alone.
     try:
@@ -78,6 +99,18 @@ async def presign(user_id: int, content_type: str, size: int, *, video: bool = F
     )
 
 
+async def _reuse(user_id: int, token: str) -> ConfirmedMedia | None:
+    """A `sha:` token means the sender already has these bytes stored; point at them."""
+    if not token.startswith("sha:"):
+        return None
+    prefix = s3_media.dm_content_prefix(user_id, token[4:])
+    url = await s3_media.prefix_exists(prefix, 1)
+    if url is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That upload is no longer available.")
+    dimensions = await s3_media.stored_dimensions(prefix, 1)
+    return ConfirmedMedia(url=url, version=1, width=dimensions[0], height=dimensions[1], colors={})
+
+
 async def confirm(
     *,
     role: str,
@@ -93,6 +126,10 @@ async def confirm(
     Order matters and is the whole point: the bytes are validated and re-encoded before
     anything lands in the bucket CloudFront serves, so a rejected upload was never public.
     """
+    reused = await _reuse(user_id, token)
+    if reused is not None:
+        return reused
+
     key = s3_media.upload_key(user_id, token)
     limit = settings.MEDIA_MAX_VIDEO_BYTES if video else settings.MEDIA_MAX_UPLOAD_BYTES
     try:

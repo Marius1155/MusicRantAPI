@@ -28,6 +28,7 @@ class SendMessageRequest(BaseModel):
     type: Literal["TEXT", "IMAGE", "VIDEO", "GIF"] = "TEXT"
     text: str | None = None
     media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
+    sha256: str | None = Field(default=None, max_length=64)  # content hash, for reuse
     gif_url: str | None = None            # Giphy URL for a GIF (hot-linked, nothing stored)
     width: int = 0
     height: int = 0
@@ -45,6 +46,10 @@ class ReactionRequest(BaseModel):
 
 class MediaUploadRequest(BaseModel):
     kind: Literal["image", "video"]
+    content_type: str = Field(default="image/jpeg", max_length=100)
+    size: int = Field(default=1, gt=0)
+    # Lets the server skip the upload entirely when this sender already stored these bytes.
+    sha256: str | None = Field(default=None, max_length=64)
 
 
 class AddMembersRequest(BaseModel):
@@ -183,3 +188,10 @@ class ParticipantOut(BaseModel):
 
 class ConversationDetail(ConversationSummary):
     participants: list[ParticipantOut] = []
+
+
+class MediaAccessResponse(BaseModel):
+    """Signed cookies for DM media, and the host they apply to."""
+    cookies: dict[str, str]
+    expires_in: int
+    domain: str
