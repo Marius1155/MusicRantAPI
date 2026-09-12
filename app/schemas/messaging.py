@@ -201,3 +201,16 @@ class ForwardRequest(BaseModel):
     """Send an existing message's media on to other conversations."""
     conversation_ids: list[int] = Field(min_length=1, max_length=20)
     text: str | None = Field(default=None, max_length=2000)
+
+
+class SharedLink(BaseModel):
+    """One URL found in a message, flattened so a message with several appears once each."""
+    message_id: int
+    sender_id: int | None
+    url: str
+    time: datetime
+
+
+class LinksResponse(BaseModel):
+    items: list[SharedLink]
+    next_cursor: int | None = None

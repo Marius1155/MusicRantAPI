@@ -162,8 +162,9 @@ async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_id
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"User {uid} not found.")
         if await is_blocked_either(db, actor.id, uid):
             raise HTTPException(status.HTTP_403_FORBIDDEN, f"You can't add user {uid}.")
-        if not await follows(db, uid, actor.id):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, f"You can only add people who follow you (user {uid}).")
+        # Someone who follows you is added outright; anyone else is invited, and the group
+        # only appears for them once they accept - the same pending state a DM request uses.
+        invited = not await follows(db, uid, actor.id)
         existing = await db.scalar(
             select(ConversationParticipant).where(
                 ConversationParticipant.conversation_id == conv.id,
@@ -178,9 +179,10 @@ async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_id
         if existing is not None:  # rejoining
             existing.left_at = None
             existing.role = ParticipantRole.MEMBER
-            existing.accepted = True
+            existing.accepted = not invited
         else:
-            db.add(ConversationParticipant(conversation_id=conv.id, user_id=uid, accepted=True))
+            db.add(ConversationParticipant(
+                conversation_id=conv.id, user_id=uid, accepted=not invited))
 
 
 async def remove_member(db: AsyncSession, conv_id: int, user_id: int) -> None:
@@ -400,6 +402,11 @@ async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: Use
     parts = await active_participants(db, conv.id)
     sender_name = sender.display_name or sender.username
     for p in parts:
+        # A pending DM request is meant to reach the recipient - that is what they accept or
+        # decline. A pending group invite is not: the invitee should not see the group's
+        # traffic until they join.
+        if conv.is_group and not p.accepted and p.user_id != sender.id:
+            continue
         try:
             await realtime.publish(p.user_id, event)  # echo to the sender's other devices too
         except Exception:

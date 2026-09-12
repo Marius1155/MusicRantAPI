@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import cf_signing, s3_media
+from app.utils.links import extract_urls
 from app.services import media_uploads
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
@@ -23,6 +24,8 @@ from app.models.messaging import (
 from app.models.user import User, UserBlock
 from app.schemas.messaging import (
     ForwardRequest,
+    LinksResponse,
+    SharedLink,
     MediaAccessResponse,
     AddMembersRequest, ConversationDetail, ConversationsResponse,
     CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest,
@@ -270,6 +273,77 @@ async def message_history(
     items = await ser.serialize_messages(db, rows)
     return MessageHistoryResponse(
         items=[MessageResponse(**m) for m in items],
+        next_cursor=rows[-1].id if has_more and rows else None,
+    )
+
+
+@router.get("/conversations/{conv_id}/media", response_model=MessageHistoryResponse)
+async def conversation_media(
+    conv_id: int,
+    cursor: int | None = Query(None, ge=1),
+    limit: int = Query(settings.MESSAGES_PAGE_SIZE, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Every photo, video and GIF in the conversation, newest first.
+
+    Same shape and cursor as the message history, so the client reuses its paging. A deleted
+    message keeps its row but loses its media, so those are filtered out rather than shown as
+    gaps in the grid.
+    """
+    await svc.require_member(db, conv_id, current_user.id)
+    stmt = (
+        select(Message).where(
+            Message.conversation_id == conv_id,
+            Message.message_type.in_([MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF]),
+            Message.is_deleted.is_(False),
+            Message.media_url.is_not(None),
+        ).order_by(Message.id.desc()).limit(limit + 1)
+    )
+    if cursor is not None:
+        stmt = stmt.where(Message.id < cursor)
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = await ser.serialize_messages(db, rows)
+    return MessageHistoryResponse(
+        items=[MessageResponse(**m) for m in items],
+        next_cursor=rows[-1].id if has_more and rows else None,
+    )
+
+
+@router.get("/conversations/{conv_id}/links", response_model=LinksResponse)
+async def conversation_links(
+    conv_id: int,
+    cursor: int | None = Query(None, ge=1),
+    limit: int = Query(settings.MESSAGES_PAGE_SIZE, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Links shared in the conversation, newest first.
+
+    Matching is done in SQL so paging stays honest: filtering after the fetch would return
+    short pages whenever a batch happened to contain no links.
+    """
+    await svc.require_member(db, conv_id, current_user.id)
+    stmt = (
+        select(Message).where(
+            Message.conversation_id == conv_id,
+            Message.is_deleted.is_(False),
+            Message.text.is_not(None),
+            Message.text.op("~*")(r"https?://"),
+        ).order_by(Message.id.desc()).limit(limit + 1)
+    )
+    if cursor is not None:
+        stmt = stmt.where(Message.id < cursor)
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return LinksResponse(
+        items=[
+            SharedLink(message_id=m.id, sender_id=m.sender_id, url=url, time=m.time)
+            for m in rows for url in extract_urls(m.text or "")
+        ],
         next_cursor=rows[-1].id if has_more and rows else None,
     )
 
