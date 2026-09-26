@@ -67,3 +67,10 @@ def test_app_site_association_lists_every_link_path():
     assert detail["appIDs"] == ["8BA3H8C69Q.app.musicrant"]
     assert {c["/"] for c in detail["components"]} == {f"/{p}/*" for p in LINK_PATHS}
     assert "/posts/*" in detail["paths"] and "/event-series/*" in detail["paths"]
+
+
+def test_shared_entity_builds_with_every_payload_type():
+    # Pydantic resolves field types lazily, so an unimported annotation only fails on first use.
+    from app.schemas.messaging import SharedEntity
+    SharedEntity.model_rebuild(force=True)
+    assert SharedEntity(content_type="covers", object_id=1).cover is None

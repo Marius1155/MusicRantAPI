@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.schemas.common import (
-    ArtistSummary, Colors12, EventSeriesSummary, EventSummary, MusicVideoSummary,
+    ArtistSummary, Colors12, CoverRef, EventSeriesSummary, EventSummary, MusicVideoSummary,
     PerformanceSummary, ProjectSummary, SongSummary,
 )
 
