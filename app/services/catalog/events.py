@@ -15,6 +15,7 @@ from app.models.media import (
 from app.models.music import Song
 from app.schemas.common import (
     ArtistSummary,
+    CategoryRatingOut,
     EventSummary,
     EventSeriesRef,
     EventSeriesSummary,
@@ -23,6 +24,7 @@ from app.schemas.common import (
     SongSummary,
 )
 from app.schemas.detail import EventCore, EventDetailResponse, EventSeriesDetailResponse
+from app.services.ratings import object_category_ratings
 from app.services.catalog.paging import paged
 from app.services.catalog.builders import (
     artist_summaries,
@@ -46,7 +48,8 @@ async def get_event_detail(db: AsyncSession, event_id: int) -> EventDetailRespon
         if s is not None:
             series = EventSeriesRef.model_validate(s)
     core = EventCore.model_validate(event)
-    return EventDetailResponse(**core.model_dump(), series=series)
+    categories = [CategoryRatingOut(**c) for c in await object_category_ratings(db, "events", event_id)]
+    return EventDetailResponse(**core.model_dump(), series=series, categories=categories)
 
 
 async def get_event_series_detail(db: AsyncSession, series_id: int) -> EventSeriesDetailResponse | None:

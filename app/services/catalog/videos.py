@@ -16,6 +16,7 @@ from app.models.media import (
 from app.models.music import Project, ProjectSong, Song, SongArtist
 from app.schemas.common import (
     ArtistRef,
+    CategoryRatingOut,
     EventRef,
     MusicVideoSummary,
     Paginated,
@@ -29,6 +30,7 @@ from app.schemas.detail import (
     PerformanceDetailResponse,
 )
 from app.services import enrichment
+from app.services.ratings import object_category_ratings
 from app.services.catalog.paging import paged
 from app.services.catalog.builders import (
     music_video_summaries,
@@ -47,13 +49,20 @@ async def _songs_of(db: AsyncSession, junction, junction_id_col, owner_id: int) 
     )).scalars().all()
 
 
+async def _categories(db: AsyncSession, content_type: str, object_id: int) -> list[CategoryRatingOut]:
+    return [CategoryRatingOut(**c) for c in await object_category_ratings(db, content_type, object_id)]
+
+
 async def get_music_video_detail(db: AsyncSession, mv_id: int) -> MusicVideoDetailResponse | None:
     mv = await db.get(MusicVideo, mv_id)
     if mv is None:
         return None
     songs = await _songs_of(db, music_video_songs, music_video_songs.c.music_video_id, mv_id)
     core = MusicVideoCore.model_validate(mv)
-    return MusicVideoDetailResponse(**core.model_dump(), songs=await song_summaries(db, songs))
+    return MusicVideoDetailResponse(
+        **core.model_dump(), songs=await song_summaries(db, songs),
+        categories=await _categories(db, "music_videos", mv_id),
+    )
 
 
 async def get_performance_detail(db: AsyncSession, pv_id: int) -> PerformanceDetailResponse | None:
@@ -78,6 +87,7 @@ async def get_performance_detail(db: AsyncSession, pv_id: int) -> PerformanceDet
     return PerformanceDetailResponse(
         **core.model_dump(), performers=performers, event=event,
         songs=await song_summaries(db, songs),
+        categories=await _categories(db, "performance_videos", pv_id),
     )
 
 

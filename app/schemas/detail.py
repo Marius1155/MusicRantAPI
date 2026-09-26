@@ -123,6 +123,7 @@ class MusicVideoCore(ReviewDistribution, Colors12):
 
 class MusicVideoDetailResponse(MusicVideoCore):
     songs: list[SongSummary] = []
+    categories: list[CategoryRatingOut] = []
 
 
 # Performance
@@ -147,6 +148,7 @@ class PerformanceDetailResponse(PerformanceCore):
     performers: list[ArtistRef] = []
     event: EventRef | None = None
     songs: list[SongSummary] = []
+    categories: list[CategoryRatingOut] = []
 
 
 # Event
@@ -168,6 +170,7 @@ class EventCore(ReviewDistribution, Colors12):
 
 class EventDetailResponse(EventCore):
     series: EventSeriesRef | None = None
+    categories: list[CategoryRatingOut] = []
 
 
 # Event series (not reviewable: star_average only, no distribution)
