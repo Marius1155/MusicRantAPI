@@ -119,6 +119,7 @@ class SharedEntity(BaseModel):
     performance: PerformanceSummary | None = None
     event: EventSummary | None = None
     event_series: EventSeriesSummary | None = None
+    cover: CoverRef | None = None
 
 
 class MessageResponse(BaseModel):

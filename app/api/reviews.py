@@ -2,7 +2,8 @@
 
 A post/reply carries text + (an ordering XOR media); a review carries stars + optional
 title/text/sub-ratings + (for project reviews) a song ranking. Re-reviewing an object
-supersedes the old one (is_latest); editing is allowed for 24h, then delete-only. Object
+supersedes the old one (is_latest); editing is allowed for 5 min (1h for LOUD/DEAFENING),
+then delete-only. Object
 and user rating aggregates update in the request tx; artist/series roll-ups go async.
 """
 from __future__ import annotations
@@ -61,7 +62,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["reviews"])
 
-EDIT_WINDOW = timedelta(hours=24)
+EDIT_WINDOWS = {
+    SubscriptionTier.FREE: timedelta(minutes=5),
+    SubscriptionTier.BASIC: timedelta(hours=1),
+    SubscriptionTier.PRO: timedelta(hours=1),
+}
 
 
 def _text_limit(user: User, is_review: bool) -> int:
@@ -186,6 +191,12 @@ async def build_review_response(
 
     author = _post_author(await db.get(User, review.user_id))
     liked, reposted, bookmarked = await _viewer_flags(db, review, viewer)
+    # The author continued it themselves, so the client offers "Show this thread".
+    author_replied = with_parent and review.comments_count > 0 and bool(await db.scalar(
+        select(exists().where(
+            Review.parent_id == review.id, Review.user_id == review.user_id, Review.is_deleted.is_(False),
+        ))
+    ))
 
     return ReviewResponse(
         id=review.id,
@@ -223,6 +234,7 @@ async def build_review_response(
         liked=liked,
         reposted=reposted,
         bookmarked=bookmarked,
+        author_replied=author_replied,
     )
 
 
@@ -525,16 +537,17 @@ async def song_ranking_scaffold(
     )
 
 
-# Edit (24h window)
+# Edit (5 min, or 1h for paid tiers)
 
 def _ensure_owner_and_window(review: Review, user: User) -> None:
     if review.user_id != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Not your content.")
     if review.is_deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Deleted.")
-    age = datetime.now(timezone.utc) - review.date_created
-    if age > EDIT_WINDOW:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "The 24-hour edit window has passed; you can delete it.")
+    window = EDIT_WINDOWS[user.subscription_tier]
+    if datetime.now(timezone.utc) - review.date_created > window:
+        label = "1-hour" if window >= timedelta(hours=1) else "5-minute"
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"The {label} edit window has passed; you can delete it.")
 
 
 @router.patch("/posts/{review_id}", response_model=ReviewResponse)

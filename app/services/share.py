@@ -13,10 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
 from app.models.event import Event, EventSeries
-from app.models.media import MusicVideo, PerformanceVideo
+from app.models.media import Cover, MusicVideo, PerformanceVideo
 from app.models.music import Project, Song
 from app.models.social import Review
 from app.models.user import User
+from app.schemas.common import CoverRef
 from app.services.catalog.builders import (
     artist_summaries,
     event_series_summaries,
@@ -36,6 +37,7 @@ _CATALOG = {
     "performance_videos": (PerformanceVideo, "performance"),
     "events": (Event, "event"),
     "event_series": (EventSeries, "event_series"),
+    "covers": (Cover, "cover"),
 }
 SHAREABLE_TYPES = set(_CATALOG) | {"reviews", "users"}
 
@@ -83,6 +85,8 @@ async def _catalog_summaries(db: AsyncSession, content_type: str, rows: list):
         return event_summaries(rows)
     if content_type == "event_series":
         return event_series_summaries(rows)
+    if content_type == "covers":
+        return [CoverRef.model_validate(r) for r in rows]
     return []
 
 

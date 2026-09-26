@@ -17,12 +17,29 @@ from app.models.social import Review
 router = APIRouter(tags=["links"], include_in_schema=False)
 
 
-@router.get("/.well-known/apple-app-site-association")
-async def apple_app_site_association():
+# Every shareable link path; the app parses the same set (core/links/ShareLinks.kt).
+LINK_PATHS = (
+    "posts", "projects", "songs", "music-videos", "performances", "covers",
+    "events", "event-series", "artists",
+)
+
+
+def apple_app_site_association_doc() -> dict:
     details = []
     if settings.IOS_APP_ID:
-        details.append({"appID": settings.IOS_APP_ID, "paths": ["/posts/*"]})
-    return JSONResponse({"applinks": {"apps": [], "details": details}})
+        details.append({
+            # iOS 13+ reads appIDs/components; older versions read appID/paths.
+            "appIDs": [settings.IOS_APP_ID],
+            "components": [{"/": f"/{p}/*"} for p in LINK_PATHS],
+            "appID": settings.IOS_APP_ID,
+            "paths": [f"/{p}/*" for p in LINK_PATHS],
+        })
+    return {"applinks": {"apps": [], "details": details}}
+
+
+@router.get("/.well-known/apple-app-site-association")
+async def apple_app_site_association():
+    return JSONResponse(apple_app_site_association_doc())
 
 
 @router.get("/.well-known/assetlinks.json")

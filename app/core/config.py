@@ -288,10 +288,11 @@ class Settings(BaseSettings):
     API_BASE_URL: str = "https://api.musicrant.app"
     CLOUDFLARE_ZONE_ID: str = ""
     CLOUDFLARE_API_TOKEN: str = ""
-    IOS_APP_ID: str = ""                        # "TEAMID.com.musicrant.app" (for apple-app-site-association)
+    IOS_APP_ID: str = "8BA3H8C69Q.app.musicrant"                        # "TEAMID.com.musicrant.app" (for apple-app-site-association)
     IOS_APP_STORE_ID: str = ""                  # numeric App Store id (App Store URL)
-    ANDROID_PACKAGE_NAME: str = ""              # "app.musicrant" (assetlinks.json)
-    ANDROID_CERT_FINGERPRINTS: str = ""         # comma-separated SHA-256 signing fingerprints
+    ANDROID_PACKAGE_NAME: str = "app.musicrant"              # "app.musicrant" (assetlinks.json)
+    # Local debug keystore for now; append the Play App Signing key when the app is on Play.
+    ANDROID_CERT_FINGERPRINTS: str = "79:70:03:5C:79:41:22:37:54:D5:38:2A:6F:2D:64:55:34:B5:33:DF:8F:EE:09:80:AD:CC:77:00:01:61:8B:F7"         # comma-separated SHA-256 signing fingerprints
     APP_STORE_URL: str = "https://apps.apple.com/app/musicrant"
     PLAY_STORE_URL: str = "https://play.google.com/store/apps/details?id=app.musicrant"
     OG_SITE_NAME: str = "MusicRANT"

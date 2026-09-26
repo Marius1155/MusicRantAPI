@@ -272,3 +272,33 @@ def test_unlinked_types_propagate_nothing():
     db = _Capture()
     asyncio.run(popularity.sync_link_rows(db, "covers", 1))
     assert db.stmts == []
+
+
+# --- edit window -----------------------------------------------------------
+
+def _editable(tier, minutes_old):
+    from datetime import datetime, timedelta, timezone
+    from fastapi import HTTPException
+    from app.api.reviews import _ensure_owner_and_window
+    from app.models.user import SubscriptionTier
+    user = SimpleNamespace(id=1, subscription_tier=getattr(SubscriptionTier, tier))
+    review = SimpleNamespace(
+        user_id=1, is_deleted=False,
+        date_created=datetime.now(timezone.utc) - timedelta(minutes=minutes_old),
+    )
+    try:
+        _ensure_owner_and_window(review, user)
+        return True
+    except HTTPException:
+        return False
+
+
+def test_free_users_get_five_minutes():
+    assert _editable("FREE", 4)
+    assert not _editable("FREE", 6)
+
+
+def test_paid_tiers_get_an_hour():
+    for tier in ("BASIC", "PRO"):
+        assert _editable(tier, 50)
+        assert not _editable(tier, 61)

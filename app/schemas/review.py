@@ -264,6 +264,7 @@ class ReviewResponse(BaseModel):
     liked: bool = False
     reposted: bool = False
     bookmarked: bool = False
+    author_replied: bool = False  # the author replied under it (a self-thread)
 
 
 class ThreadResponse(BaseModel):
