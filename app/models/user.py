@@ -2,6 +2,7 @@ import enum
 from datetime import datetime
 
 from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -355,6 +356,8 @@ class UserSettings(Base):
     )
     # marketing/product emails (security emails are always sent, not gated here)
     email_marketing: Mapped[bool] = mapped_column(Boolean, default=True)
+    # the DM quick-reaction bar, in order (first = double-tap); null = the default set
+    quick_reactions: Mapped[list[str] | None] = mapped_column(ARRAY(String(16)), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

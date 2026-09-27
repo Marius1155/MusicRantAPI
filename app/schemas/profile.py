@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from datetime import datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
@@ -229,6 +230,10 @@ class PublicProfileResponse(BaseModel):
     pinned: list[ReviewResponse] = []
 
 
+DEFAULT_QUICK_REACTIONS = ["❤️", "😂", "👍", "😮", "😢", "🔥"]
+QUICK_REACTIONS_MAX = 8
+
+
 class UserSettingsResponse(BaseModel):
     model_config = {"from_attributes": True}
     push_enabled: bool
@@ -240,6 +245,12 @@ class UserSettingsResponse(BaseModel):
     notif_messages: bool
     email_marketing: bool
     mention_policy: MentionPolicy
+    quick_reactions: list[str] = DEFAULT_QUICK_REACTIONS
+
+    @field_validator("quick_reactions", mode="before")
+    @classmethod
+    def _default_reactions(cls, v):
+        return v or list(DEFAULT_QUICK_REACTIONS)
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -252,6 +263,25 @@ class UpdateSettingsRequest(BaseModel):
     notif_messages: bool | None = None
     email_marketing: bool | None = None
     mention_policy: MentionPolicy | None = None
+    quick_reactions: list[str] | None = Field(default=None, min_length=1, max_length=QUICK_REACTIONS_MAX)
+
+    @field_validator("quick_reactions")
+    @classmethod
+    def _valid_reactions(cls, v):
+        if v is None:
+            return v
+        out: list[str] = []
+        for e in v:
+            e = e.strip()
+            # An emoji (possibly a multi-codepoint sequence like a flag, keycap or ZWJ family):
+            # a pictographic symbol (or a keycap's enclosing mark), and no letters or spaces.
+            cats = [unicodedata.category(c) for c in e]
+            if (not e or len(e) > 16 or not ({"So", "Me"} & set(cats))
+                    or any(c.startswith("L") or c.startswith("Z") for c in cats)):
+                raise ValueError("each quick reaction must be a single emoji")
+            if e not in out:
+                out.append(e)
+        return out
 
 
 class PinReorderRequest(BaseModel):
