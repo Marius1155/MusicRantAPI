@@ -11,6 +11,7 @@ value is the current focus (e.g. `conversation:42` / `inbox`) for client-side ro
 from __future__ import annotations
 
 import json
+from datetime import date, datetime
 
 from app.core.config import settings
 from app.core.redis import redis
@@ -24,6 +25,7 @@ EV_TYPING = "typing"
 EV_READ = "read"
 EV_CONVERSATION = "conversation"        # inbox row upsert / bump
 EV_CONVERSATION_UPDATE = "conversation_update"  # name/picture/members changed
+EV_NOTIFICATION = "notification"  # like/reply/repost/follow/mention, for the in-app banner
 
 
 def user_channel(user_id: int) -> str:
@@ -44,9 +46,17 @@ def _presence_key(user_id: int) -> str:
     return f"presence:{user_id}"
 
 
+def _json_default(value):
+    # ISO-8601 with a "T", matching the REST responses. str() gives "2026-09-27 19:11:42+00:00",
+    # which strict ISO parsers (the app's) reject.
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return str(value)
+
+
 async def publish(user_id: int, event: dict) -> None:
     """Send an event to a user's channel (delivered to all their live sockets, any instance)."""
-    await redis.publish(user_channel(user_id), json.dumps(event, default=str))
+    await redis.publish(user_channel(user_id), json.dumps(event, default=_json_default))
 
 
 async def publish_many(user_ids, event: dict) -> None:

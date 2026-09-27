@@ -110,21 +110,16 @@ async def find_or_create_dm(db: AsyncSession, me: User, other_id: int) -> tuple[
     return conv, True
 
 
-async def create_group(db: AsyncSession, creator: User, name: str, member_ids: list[int]) -> Conversation:
+async def create_group(db: AsyncSession, creator: User, name: str, member_ids: list[int]) -> tuple[Conversation, list[int], list[int]]:
+    """A new group with [creator] as admin. Members who follow the creator join outright; the
+    rest are invited (the group sits in their requests until they accept). Returns the group,
+    the added and the invited user ids."""
     member_ids = [m for m in dict.fromkeys(member_ids) if m != creator.id]
     if not member_ids:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "A group needs at least one other member.")
     if len(member_ids) + 1 > settings.MAX_GROUP_PARTICIPANTS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             f"A group can have at most {settings.MAX_GROUP_PARTICIPANTS} members.")
-    for mid in member_ids:
-        member = await db.get(User, mid)
-        if member is None or not member.is_active:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, f"User {mid} not found.")
-        if await is_blocked_either(db, creator.id, mid):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, f"You can't add user {mid}.")
-        if not await follows(db, mid, creator.id):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, f"You can only add people who follow you (user {mid}).")
 
     conv = Conversation(is_group=True, name=name.strip() or None, created_by_id=creator.id,
                         last_activity_at=_now())
@@ -132,10 +127,9 @@ async def create_group(db: AsyncSession, creator: User, name: str, member_ids: l
     await db.flush()
     db.add(ConversationParticipant(
         conversation_id=conv.id, user_id=creator.id, role=ParticipantRole.ADMIN, accepted=True))
-    for mid in member_ids:
-        db.add(ConversationParticipant(conversation_id=conv.id, user_id=mid, accepted=True))
+    added, invited = await add_members(db, conv, creator, member_ids)
     await db.flush()
-    return conv
+    return conv, added, invited
 
 
 # Requests
@@ -152,7 +146,10 @@ async def decline_request(db: AsyncSession, conv_id: int, user: User) -> None:
 
 # Group membership (admin)
 
-async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_ids: list[int]) -> None:
+async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_ids: list[int]) -> tuple[list[int], list[int]]:
+    """Adds followers of [actor] outright and invites everyone else. Returns (added, invited)."""
+    added: list[int] = []
+    invitees: list[int] = []
     active = len(await active_participants(db, conv.id))
     for uid in dict.fromkeys(user_ids):
         if uid == actor.id:
@@ -183,16 +180,55 @@ async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_id
         else:
             db.add(ConversationParticipant(
                 conversation_id=conv.id, user_id=uid, accepted=not invited))
+        (invitees if invited else added).append(uid)
+    return added, invitees
 
 
-async def remove_member(db: AsyncSession, conv_id: int, user_id: int) -> None:
+async def remove_member(db: AsyncSession, conv_id: int, user_id: int) -> int | None:
+    """Returns who took over as admin, if this left the group without one."""
     p = await require_member(db, conv_id, user_id)
     p.left_at = _now()
+    p.role = ParticipantRole.MEMBER
+    await db.flush()
+    return await ensure_an_admin(db, conv_id)
 
 
 async def promote_admin(db: AsyncSession, conv_id: int, user_id: int) -> None:
     p = await require_member(db, conv_id, user_id)
     p.role = ParticipantRole.ADMIN
+
+
+async def demote_admin(db: AsyncSession, conv_id: int, user_id: int) -> None:
+    p = await require_member(db, conv_id, user_id)
+    others = await db.scalar(
+        select(func.count()).select_from(ConversationParticipant).where(
+            ConversationParticipant.conversation_id == conv_id,
+            ConversationParticipant.left_at.is_(None),
+            ConversationParticipant.role == ParticipantRole.ADMIN,
+            ConversationParticipant.user_id != user_id,
+        )
+    )
+    if not others:
+        raise HTTPException(status.HTTP_409_CONFLICT, "A group needs at least one admin.")
+    p.role = ParticipantRole.MEMBER
+
+
+async def ensure_an_admin(db: AsyncSession, conv_id: int) -> int | None:
+    """If the last admin left (or was removed), the longest-standing joined member takes over,
+    so a group is never left with nobody able to manage it."""
+    members = (await db.execute(
+        select(ConversationParticipant).where(
+            ConversationParticipant.conversation_id == conv_id,
+            ConversationParticipant.left_at.is_(None),
+        ).order_by(ConversationParticipant.joined_at, ConversationParticipant.user_id)
+    )).scalars().all()
+    if any(m.role == ParticipantRole.ADMIN for m in members):
+        return None
+    heir = next((m for m in members if m.accepted), None)
+    if heir is None:
+        return None
+    heir.role = ParticipantRole.ADMIN
+    return heir.user_id
 
 
 # Sending
@@ -204,7 +240,68 @@ _SHARE_NOUNS = {
 }
 
 
+def _names(names: list[str]) -> str:
+    if not names:
+        return "someone"
+    if len(names) == 1:
+        return names[0]
+    if len(names) <= 3:
+        return ", ".join(names[:-1]) + " and " + names[-1]
+    return f"{names[0]}, {names[1]} and {len(names) - 2} others"
+
+
+def system_text(event: dict) -> str:
+    """The line a group event reads as, e.g. "Ana added Bob and Cara"."""
+    actor = event.get("actor_name") or "Someone"
+    targets = _names(event.get("target_names") or [])
+    return {
+        "created": f"{actor} created the group" + (f" \"{event['name']}\"" if event.get("name") else ""),
+        "added": f"{actor} added {targets}",
+        "invited": f"{actor} invited {targets}",
+        "joined": f"{actor} joined",
+        "left": f"{actor} left",
+        "removed": f"{actor} removed {targets}",
+        "promoted": f"{actor} made {targets} an admin",
+        "demoted": f"{actor} removed {targets} as admin",
+        "became_admin": f"{actor} is now an admin",
+        "renamed": f"{actor} renamed the group to \"{event.get('name', '')}\"",
+        "photo_changed": f"{actor} changed the group photo",
+        "photo_removed": f"{actor} removed the group photo",
+    }.get(event.get("action", ""), f"{actor} updated the group")
+
+
+async def add_system_message(
+    db: AsyncSession, conv: Conversation, actor: User, action: str,
+    target_ids: list[int] | tuple = (), name: str | None = None,
+) -> Message:
+    """A group event line. It shows in the chat and the inbox preview, but it doesn't count as
+    unread and isn't pushed: it's context, not something to be pinged about."""
+    targets = [u for u in [await db.get(User, t) for t in target_ids] if u is not None]
+    event = {
+        "action": action,
+        "actor_id": actor.id,
+        "actor_name": actor.display_name or actor.username,
+        "target_ids": [u.id for u in targets],
+        "target_names": [u.display_name or u.username for u in targets],
+    }
+    if name:
+        event["name"] = name
+    message = Message(conversation_id=conv.id, sender_id=actor.id,
+                      message_type=MessageType.SYSTEM, system_event=event)
+    db.add(message)
+    await db.flush()
+    now = _now()
+    conv.latest_message_id = message.id
+    conv.latest_message_text = system_text(event)[:140]
+    conv.latest_message_time = now
+    conv.latest_message_sender_id = actor.id
+    conv.last_activity_at = now
+    return message
+
+
 def message_preview(message: Message) -> str:
+    if message.message_type == MessageType.SYSTEM:
+        return system_text(message.system_event or {})[:140]
     if message.message_type == MessageType.TEXT:
         return (message.text or "")[:140]
     if message.message_type == MessageType.SHARE:
@@ -227,6 +324,7 @@ async def send_message(
     public_id: str | None = None, width: int = 0, height: int = 0,
     shared_content_type: str | None = None, shared_object_id: int | None = None,
     replying_to_id: int | None = None, client_msg_id: str | None = None,
+    forwarded: bool = False,
 ) -> tuple[Message, bool]:
     """Persist a message, bump the conversation, and adjust unread counts. Returns
     (message, created); created is False for an idempotent retry."""
@@ -265,7 +363,7 @@ async def send_message(
         conversation_id=conv.id, sender_id=sender.id, message_type=message_type,
         text=text, media_url=media_url, public_id=public_id, width=width, height=height,
         shared_content_type=shared_content_type, shared_object_id=shared_object_id,
-        replying_to_id=replying_to_id, client_msg_id=client_msg_id,
+        replying_to_id=replying_to_id, client_msg_id=client_msg_id, forwarded=forwarded,
     )
     db.add(message)
     await db.flush()
@@ -392,8 +490,11 @@ async def mark_delivered(db: AsyncSession, conv_id: int, user: User, up_to_id: i
 # Realtime delivery + push (call after commit)
 
 async def _push_allowed(db: AsyncSession, user_id: int) -> bool:
-    prefs = await db.get(UserSettings, user_id)
-    return prefs is None or (prefs.notif_messages and prefs.push_enabled)
+    # Only the two columns it needs, so it doesn't depend on the rest of the settings row.
+    row = (await db.execute(
+        select(UserSettings.notif_messages, UserSettings.push_enabled).where(UserSettings.user_id == user_id)
+    )).first()
+    return row is None or (row.notif_messages and row.push_enabled)
 
 
 async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: User,
@@ -415,10 +516,19 @@ async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: Use
             continue
         if push_preview is None or p.muted:
             continue
-        if await realtime.get_presence(p.user_id) is not None:
-            continue  # connected -> already delivered live
-        if not await _push_allowed(db, p.user_id):
-            continue
-        title = conv.name or sender_name
-        body = f"{sender_name}: {push_preview}" if conv.is_group else push_preview
-        enqueue_push(p.user_id, title, body, {"type": "message", "conversation_id": str(conv.id)})
+        # The message is already committed when this runs, so a failure from here on must not
+        # reach the sender as an error: that made clients retry messages that had been sent.
+        try:
+            if await realtime.get_presence(p.user_id) is not None:
+                continue  # connected -> already delivered live
+            # A savepoint, so a failed read rolls back only itself and the session (and the
+            # caller's loaded objects) stay usable for the next participant.
+            async with db.begin_nested():
+                allowed = await _push_allowed(db, p.user_id)
+            if not allowed:
+                continue
+            title = conv.name or sender_name
+            body = f"{sender_name}: {push_preview}" if conv.is_group else push_preview
+            enqueue_push(p.user_id, title, body, {"type": "message", "conversation_id": str(conv.id)})
+        except Exception:
+            logger.warning("message push failed for user %s", p.user_id, exc_info=True)

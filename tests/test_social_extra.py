@@ -72,3 +72,29 @@ def test_bookmark_request_defaults_none():
     assert BookmarkRequest().category_ids is None
     assert BookmarkRequest(category_ids=[]).category_ids == []
     assert BookmarkRequest(category_ids=[1, 2]).category_ids == [1, 2]
+
+
+def test_set_password_refuses_to_replace_an_existing_password(monkeypatch):
+    """Replacing a password has to go through change-password (which checks the old one)."""
+    import asyncio
+    from types import SimpleNamespace
+    import pytest
+    from fastapi import HTTPException
+    from app.api.auth import set_password
+    from app.schemas.auth import SetPasswordRequest
+
+    class DB:
+        async def commit(self):
+            pass
+
+    user = SimpleNamespace(hashed_password="existing-hash")
+    req = SetPasswordRequest(password="NewPassw0rd!", password_confirm="NewPassw0rd!")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(set_password(req, user, DB()))
+    assert e.value.status_code == 409 and user.hashed_password == "existing-hash"
+
+    import app.api.auth as auth_api
+    monkeypatch.setattr(auth_api, "hash_password", lambda p: "hashed")
+    social = SimpleNamespace(hashed_password=None)
+    asyncio.run(set_password(req, social, DB()))
+    assert social.hashed_password == "hashed"

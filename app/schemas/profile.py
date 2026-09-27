@@ -111,6 +111,7 @@ class ProfileResponse(BaseModel):
     pronouns: str
     profile_picture: str | None
     banner_picture: str | None
+    has_password: bool = True
 
     # DEAFENING custom palette (12) + the 8 auto-recommended companions kept for suggestion.
     custom_primary_color_light: str

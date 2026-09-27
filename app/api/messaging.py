@@ -3,6 +3,7 @@ group management. Real-time sends also come over the WebSocket (app/ws.py), whic
 `process_send` / `dispatch_message` here so both paths persist + fan out identically."""
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -17,13 +18,14 @@ from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import cf_signing, s3_media
 from app.utils.links import extract_urls
+from app.workers.notification_tasks import enqueue_push
 from app.services import media_uploads
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageType, ParticipantRole,
 )
 from app.models.user import User, UserBlock
 from app.schemas.messaging import (
-    ForwardRequest,
+    ForwardManyRequest, ForwardRequest,
     LinksResponse,
     SharedLink,
     MediaAccessResponse,
@@ -38,6 +40,8 @@ from app.services import messaging as svc
 from app.services import messaging_serialize as ser
 from app.services import share as share_svc
 from app.services.relationships import is_blocked_either
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["messaging"])
 
@@ -81,12 +85,29 @@ async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequ
             "width": confirmed.width, "height": confirmed.height}
 
 
-async def dispatch_message(db: AsyncSession, conv: Conversation, sender: User, message: Message) -> dict:
+async def dispatch_message(db: AsyncSession, conv: Conversation, sender: User, message: Message,
+                           *, push: bool = True) -> dict:
     """Serialize a freshly-committed message and fan it out (WS + push). Returns the dict."""
     msg_dict = await ser.serialize_message(db, message)
     event = {"type": realtime.EV_MESSAGE, "conversation_id": conv.id, "message": msg_dict}
-    await svc.deliver(db, conv, event, sender, push_preview=svc.message_preview(message))
+    await svc.deliver(db, conv, event, sender, push_preview=svc.message_preview(message) if push else None)
     return msg_dict
+
+
+async def _post_system(db: AsyncSession, conv: Conversation, actor: User, action: str,
+                       target_ids=(), name: str | None = None) -> None:
+    """Put a group event line in the chat and send it to the members live (never pushed)."""
+    if not conv.is_group:
+        return
+    try:
+        message = await svc.add_system_message(db, conv, actor, action, list(target_ids), name)
+        await db.commit()
+        await db.refresh(message)
+        await dispatch_message(db, conv, actor, message, push=False)
+    except Exception:
+        # The change itself is already committed; a missing event line mustn't undo it.
+        logger.warning("group event line %s failed for conversation %s", action, conv.id, exc_info=True)
+        await db.rollback()
 
 
 async def process_send(db: AsyncSession, conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
@@ -182,9 +203,30 @@ async def start_dm(
 async def create_group(
     body: CreateGroupRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    conv = await svc.create_group(db, current_user, body.name, body.member_ids)
+    conv, added, invited = await svc.create_group(db, current_user, body.name, body.member_ids)
     await db.commit()
+    await _post_system(db, conv, current_user, "created", name=conv.name)
+    if added:
+        await _post_system(db, conv, current_user, "added", added)
+    if invited:
+        await _post_system(db, conv, current_user, "invited", invited)
+    await _announce_membership(db, conv, current_user, invited)
     return await _conversation_detail(db, conv, current_user.id)
+
+
+async def _announce_membership(db: AsyncSession, conv: Conversation, actor: User, invited: list[int]) -> None:
+    """Tell every member the group changed, and tell invitees (who get none of the group's
+    traffic until they accept) that they've been asked in."""
+    event = {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id}
+    await svc.deliver(db, conv, event, actor)
+    actor_name = actor.display_name or actor.username
+    for uid in invited:
+        try:
+            await realtime.publish(uid, event)
+            enqueue_push(uid, conv.name or "Group invite", f"{actor_name} invited you to a group",
+                         {"type": "message", "conversation_id": str(conv.id)})
+        except Exception:
+            logger.warning("group invite notify failed for user %s", uid, exc_info=True)
 
 
 # Detail
@@ -225,6 +267,9 @@ async def get_conversation(
 async def accept_request(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     await svc.accept_request(db, conv_id, current_user)
     await db.commit()
+    conv = await db.get(Conversation, conv_id)
+    if conv is not None and conv.is_group:
+        await _post_system(db, conv, current_user, "joined")
 
 
 @router.post("/conversations/{conv_id}/decline", status_code=status.HTTP_204_NO_CONTENT)
@@ -504,10 +549,13 @@ async def add_members(
     if conv is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
     await _require_admin(db, conv, current_user.id)
-    await svc.add_members(db, conv, current_user, body.user_ids)
+    added, invited = await svc.add_members(db, conv, current_user, body.user_ids)
     await db.commit()
-    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
-                      current_user)
+    if added:
+        await _post_system(db, conv, current_user, "added", added)
+    if invited:
+        await _post_system(db, conv, current_user, "invited", invited)
+    await _announce_membership(db, conv, current_user, invited)
     return await _conversation_detail(db, conv, current_user.id)
 
 
@@ -521,8 +569,16 @@ async def remove_member(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
     if user_id != current_user.id:  # removing someone else requires admin; leaving doesn't
         await _require_admin(db, conv, current_user.id)
-    await svc.remove_member(db, conv_id, user_id)
+    heir = await svc.remove_member(db, conv_id, user_id)
     await db.commit()
+    if user_id == current_user.id:
+        await _post_system(db, conv, current_user, "left")
+    else:
+        await _post_system(db, conv, current_user, "removed", [user_id])
+    if heir is not None:
+        heir_user = await db.get(User, heir)
+        if heir_user is not None:
+            await _post_system(db, conv, heir_user, "became_admin")
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
 
@@ -538,6 +594,26 @@ async def promote_admin(
     await _require_admin(db, conv, current_user.id)
     await svc.promote_admin(db, conv_id, user_id)
     await db.commit()
+    await _post_system(db, conv, current_user, "promoted", [user_id])
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
+
+
+@router.delete("/conversations/{conv_id}/members/{user_id}/admin", status_code=status.HTTP_204_NO_CONTENT)
+async def demote_admin(
+    conv_id: int, user_id: int,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Back to member (any admin may, including stepping down themselves), never the last one."""
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    await _require_admin(db, conv, current_user.id)
+    await svc.demote_admin(db, conv_id, user_id)
+    await db.commit()
+    await _post_system(db, conv, current_user, "demoted", [user_id])
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
+                      current_user)
 
 
 @router.patch("/conversations/{conv_id}", response_model=ConversationDetail)
@@ -549,9 +625,12 @@ async def update_group(
     if conv is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
     await _require_admin(db, conv, current_user.id)
+    renamed = body.name is not None and (body.name.strip() or None) != conv.name
     if body.name is not None:
         conv.name = body.name.strip() or None
     await db.commit()
+    if renamed:
+        await _post_system(db, conv, current_user, "renamed", name=conv.name)
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
     return await _conversation_detail(db, conv, current_user.id)
@@ -597,6 +676,7 @@ async def set_conversation_picture(
     for field in COLOR_FIELDS:
         setattr(conv, field, confirmed.colors[field])
     await db.commit()
+    await _post_system(db, conv, current_user, "photo_changed")
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
     return await _conversation_detail(db, conv, current_user.id)
@@ -614,6 +694,7 @@ async def delete_conversation_picture(
     for field in COLOR_FIELDS:
         setattr(conv, field, "")
     await db.commit()
+    await _post_system(db, conv, current_user, "photo_removed")
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
     return await _conversation_detail(db, conv, current_user.id)
@@ -621,45 +702,82 @@ async def delete_conversation_picture(
 
 # Sharing (post/review, profile, or catalog object into one or more conversations)
 
+FORWARDABLE_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF, MessageType.SHARE)
+
+
+async def _forward_one(db: AsyncSession, conv: Conversation, user: User, source: Message) -> Message:
+    """A copy of [source] in [conv], sent by [user].
+
+    Media points at the same stored object rather than a copy: the sender already had access,
+    the renditions already exist, and DM media is read through a cookie scoped to every DM asset
+    rather than one conversation, so a reference from elsewhere still resolves. A share carries
+    the entity on without the original sender's caption.
+    """
+    message, _ = await svc.send_message(
+        db, conv, user,
+        message_type=source.message_type,
+        text=source.text if source.message_type == MessageType.TEXT else None,
+        media_url=source.media_url,
+        public_id=source.public_id,
+        width=source.width, height=source.height,
+        shared_content_type=source.shared_content_type,
+        shared_object_id=source.shared_object_id,
+        forwarded=True,
+    )
+    message.poster_url = source.poster_url
+    await db.commit()
+    await db.refresh(message)
+    await dispatch_message(db, conv, user, message)
+    return message
+
+
+async def _forward(db: AsyncSession, user: User, message_ids: list[int], conversation_ids: list[int],
+                   note: str | None) -> ShareResponse:
+    sources = []
+    for mid in dict.fromkeys(message_ids):
+        source = await db.get(Message, mid)
+        if source is None or source.is_deleted:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+        # You may only forward out of a conversation you are in.
+        await svc.require_member(db, source.conversation_id, user.id)
+        if source.message_type not in FORWARDABLE_TYPES:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That message can't be forwarded.")
+        sources.append(source)
+    sources.sort(key=lambda m: m.id)  # keep the order they were originally sent in
+
+    convs = await _forward_targets(db, conversation_ids, user)
+    results = []
+    for conv in convs:
+        for source in sources:
+            message = await _forward_one(db, conv, user, source)
+            results.append(ShareResult(conversation_id=conv.id, message_id=message.id))
+        if note and note.strip():
+            message, _ = await svc.send_message(db, conv, user, message_type=MessageType.TEXT, text=note.strip())
+            await db.commit()
+            await db.refresh(message)
+            await dispatch_message(db, conv, user, message)
+    return ShareResponse(results=results)
+
+
+@router.post("/messages/forward", response_model=ShareResponse,
+             dependencies=[Depends(rate_limit(30, 300, "forward"))])
+async def forward_messages(
+    body: ForwardManyRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Forward one or more messages (any kind) to one or more conversations, in their original
+    order, each target getting its own copies; an optional note follows them as a text."""
+    return await _forward(db, current_user, body.message_ids, body.conversation_ids, body.text)
+
+
 @router.post("/messages/{message_id}/forward", response_model=ShareResponse,
              dependencies=[Depends(rate_limit(30, 300, "forward"))])
 async def forward_message(
     message_id: int, body: ForwardRequest,
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    """Send an existing message's media on to other conversations.
-
-    The new messages point at the same stored object rather than a copy: the sender already
-    had access, the renditions already exist, and DM media is read through a cookie scoped to
-    every DM asset rather than one conversation, so a reference from elsewhere still resolves.
-    """
-    source = await db.get(Message, message_id)
-    if source is None or source.is_deleted:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
-    # You may only forward out of a conversation you are in.
-    await svc.require_member(db, source.conversation_id, current_user.id)
-    if source.message_type not in (MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            "Only photos, videos and GIFs can be forwarded.")
-
-    convs = await _forward_targets(db, body.conversation_ids, current_user)
-
-    results = []
-    for conv in convs:
-        message, _ = await svc.send_message(
-            db, conv, current_user,
-            message_type=source.message_type, text=body.text,
-            media_url=source.media_url,
-            # Same object, deliberately: forwarding must not duplicate it in storage.
-            public_id=source.public_id,
-            width=source.width, height=source.height,
-        )
-        message.poster_url = source.poster_url
-        await db.commit()
-        await db.refresh(message)
-        await dispatch_message(db, conv, current_user, message)
-        results.append(ShareResult(conversation_id=conv.id, message_id=message.id))
-    return ShareResponse(results=results)
+    """Single-message form of POST /messages/forward (kept for older app builds)."""
+    return await _forward(db, current_user, [message_id], body.conversation_ids, body.text)
 
 
 async def _forward_targets(db: AsyncSession, conversation_ids: list[int], user: User) -> list:

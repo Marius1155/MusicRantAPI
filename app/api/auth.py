@@ -800,6 +800,14 @@ async def set_password(
     db: AsyncSession = Depends(get_db),
 ):
     """Add an email+password login, e.g. for a Google/Apple account."""
+    # Only for accounts without one: replacing an existing password must go through
+    # /change-password, which checks the current one. Otherwise a stolen session could
+    # take the account over by setting its own password.
+    if current_user.hashed_password is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This account already has a password. Use change password instead.",
+        )
     current_user.hashed_password = hash_password(data.password)
     await db.commit()
 

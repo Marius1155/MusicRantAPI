@@ -67,6 +67,16 @@ app = FastAPI(
 )
 
 
+@app.middleware("http")
+async def default_no_store(request: Request, call_next):
+    """Anything that didn't choose its own caching (every per-user endpoint) is marked
+    no-store. Without a header, iOS' NSURLSession cache was free to keep and replay profile,
+    feed and post responses, so a new post or picture could fail to show up."""
+    response = await call_next(request)
+    response.headers.setdefault("Cache-Control", "private, no-store")
+    return response
+
+
 @app.exception_handler(RequestValidationError)
 async def log_validation_errors(request: Request, exc: RequestValidationError):
     """A 422 from schema validation is otherwise invisible: the access log shows the status

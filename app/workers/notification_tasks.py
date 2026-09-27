@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import time
 
+from app.core import realtime
 from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.tasks import run_bg
@@ -102,20 +103,49 @@ async def _maybe_push(recipient_id, ntype, target_id, count, actor_name, target_
         return
     await mark_pushed(key, settings.NOTIF_PUSH_STATE_TTL_SEC)
 
-    single = count <= 1
-    title = _TITLES[ntype][0 if single else 1]
-    if ntype == NotificationType.FOLLOW:
-        body = (f"{actor_name} followed you" if single
-                else f"{actor_name} and {count - 1} others followed you")
-    elif ntype == NotificationType.MENTION:
-        body = (f"{actor_name} mentioned you in a {target_kind}" if single
-                else f"{actor_name} and {count - 1} others mentioned you")
-    else:
-        verb = _VERBS[ntype]
-        body = (f"{actor_name} {verb} your {target_kind}" if single
-                else f"{actor_name} and {count - 1} others {verb} your {target_kind}")
-    enqueue_push(recipient_id, title, body,
+    title = _TITLES[ntype][0 if count <= 1 else 1]
+    enqueue_push(recipient_id, title, _body(ntype, count, actor_name, target_kind),
                  {"type": ntype.value.lower(), "target_review_id": target_id})
+
+
+def _body(ntype, count, actor_name, target_kind) -> str:
+    single = count <= 1
+    if ntype == NotificationType.FOLLOW:
+        return (f"{actor_name} followed you" if single
+                else f"{actor_name} and {count - 1} others followed you")
+    if ntype == NotificationType.MENTION:
+        return (f"{actor_name} mentioned you in a {target_kind}" if single
+                else f"{actor_name} and {count - 1} others mentioned you")
+    verb = _VERBS[ntype]
+    return (f"{actor_name} {verb} your {target_kind}" if single
+            else f"{actor_name} and {count - 1} others {verb} your {target_kind}")
+
+
+async def _notify_out(push_ok, actor_id, recipient_id, ntype, target_id, count, actor_name, target_kind,
+                      cooldown, bypass) -> None:
+    """Deliver a recorded notification: live to an open app (the in-app banner), otherwise as a
+    push. Someone in the app gets the banner instead of a push, as with messages."""
+    in_app = False
+    try:
+        in_app = await realtime.get_presence(recipient_id) is not None
+        if in_app:
+            async with async_session_factory() as session:
+                actor = await session.get(User, actor_id)
+            await realtime.publish(recipient_id, {
+                "type": realtime.EV_NOTIFICATION,
+                "kind": ntype.value.lower(),
+                "target_review_id": target_id,
+                # This one event, not the coalesced count: the banner is about what just happened.
+                "text": _body(ntype, 1, actor_name, target_kind),
+                "actor": None if actor is None else {
+                    "id": actor.id, "username": actor.username,
+                    "display_name": actor.display_name, "profile_picture": actor.profile_picture,
+                },
+            })
+    except Exception:
+        logger.warning("live notification failed for user %s", recipient_id, exc_info=True)
+    if push_ok and not in_app:
+        await _maybe_push(recipient_id, ntype, target_id, count, actor_name, target_kind, cooldown, bypass)
 
 
 @celery_app.task(name="app.workers.notification_tasks.notify_like")
@@ -145,8 +175,7 @@ async def _notify_like(actor_id: int, review_id: int) -> None:
                        else "repost" if target.repost_of_id else "post")
         push_ok = prefs.push_enabled
         await session.commit()
-    if push_ok:
-        await _maybe_push(recipient_id, NotificationType.LIKE, review_id, count, actor_name,
+    await _notify_out(push_ok, actor_id, recipient_id, NotificationType.LIKE, review_id, count, actor_name,
                           target_kind, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
 
 
@@ -181,8 +210,7 @@ async def _notify_reply(reply_id: int) -> None:
         bypass = await follows(session, recipient_id, actor_id)
         push_ok = prefs.push_enabled
         await session.commit()
-    if push_ok:
-        await _maybe_push(recipient_id, NotificationType.REPLY, parent.id, count, actor_name,
+    await _notify_out(push_ok, actor_id, recipient_id, NotificationType.REPLY, parent.id, count, actor_name,
                           target_kind, settings.NOTIF_REPLY_PUSH_COOLDOWN_SEC, bypass=bypass)
 
 
@@ -207,8 +235,7 @@ async def _notify_follow(actor_id: int, recipient_id: int) -> None:
         actor_name = await _actor_name(session, actor_id)
         push_ok = prefs.push_enabled
         await session.commit()
-    if push_ok:
-        await _maybe_push(recipient_id, NotificationType.FOLLOW, None, count, actor_name,
+    await _notify_out(push_ok, actor_id, recipient_id, NotificationType.FOLLOW, None, count, actor_name,
                           None, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
 
 
@@ -238,8 +265,7 @@ async def _notify_repost(actor_id: int, original_id: int) -> None:
         target_kind = "review" if original.content_type else "post"
         push_ok = prefs.push_enabled
         await session.commit()
-    if push_ok:
-        await _maybe_push(recipient_id, NotificationType.REPOST, original_id, count, actor_name,
+    await _notify_out(push_ok, actor_id, recipient_id, NotificationType.REPOST, original_id, count, actor_name,
                           target_kind, settings.NOTIF_PUSH_COOLDOWN_SEC, bypass=False)
 
 
@@ -268,6 +294,5 @@ async def _notify_mention(actor_id: int, review_id: int, recipient_id: int) -> N
         target_kind = "review" if target.content_type else "post"
         push_ok = prefs.push_enabled
         await session.commit()
-    if push_ok:
-        await _maybe_push(recipient_id, NotificationType.MENTION, review_id, count, actor_name,
+    await _notify_out(push_ok, actor_id, recipient_id, NotificationType.MENTION, review_id, count, actor_name,
                           target_kind, settings.NOTIF_REPLY_PUSH_COOLDOWN_SEC, bypass=False)

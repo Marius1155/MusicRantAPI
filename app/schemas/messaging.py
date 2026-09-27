@@ -140,6 +140,9 @@ class MessageResponse(BaseModel):
     shared: SharedEntity | None = None
     client_msg_id: str | None
     reactions: list[ReactionOut] = []
+    forwarded: bool = False
+    # SYSTEM messages: {"action", "actor_id", "actor_name", "target_ids", "target_names", "name"?}
+    system: dict | None = None
 
 
 class MessageHistoryResponse(BaseModel):
@@ -200,6 +203,13 @@ class MediaAccessResponse(BaseModel):
 
 class ForwardRequest(BaseModel):
     """Send an existing message's media on to other conversations."""
+    conversation_ids: list[int] = Field(min_length=1, max_length=20)
+    text: str | None = Field(default=None, max_length=2000)
+
+
+class ForwardManyRequest(BaseModel):
+    """Forward several messages (any type) to several conversations; text is an optional note."""
+    message_ids: list[int] = Field(min_length=1, max_length=50)
     conversation_ids: list[int] = Field(min_length=1, max_length=20)
     text: str | None = Field(default=None, max_length=2000)
 

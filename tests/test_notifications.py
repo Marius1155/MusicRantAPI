@@ -75,3 +75,52 @@ def test_bump_dedupes_actor_and_unreads():
     assert row.recent_actor_ids == [2, 9, 3]  # 2 moved to front, still capped at 3
     assert row.count == 4
     assert row.is_read is False  # re-surfaced
+
+
+# --- in-app banner vs push --------------------------------------------------
+
+def _run_out(monkeypatch, present: bool):
+    import asyncio
+    from types import SimpleNamespace
+    from app.models.social import NotificationType
+    from app.workers import notification_tasks as nt
+    published, pushed = [], []
+
+    async def presence(_uid):
+        return "app" if present else None
+
+    async def publish(uid, event):
+        published.append((uid, event))
+
+    async def maybe_push(*args):
+        pushed.append(args)
+
+    class _S:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def get(self, _m, key):
+            return SimpleNamespace(id=key, username="ana", display_name="Ana", profile_picture=None)
+
+    monkeypatch.setattr(nt.realtime, "get_presence", presence)
+    monkeypatch.setattr(nt.realtime, "publish", publish)
+    monkeypatch.setattr(nt, "_maybe_push", maybe_push)
+    monkeypatch.setattr(nt, "async_session_factory", lambda: _S())
+    asyncio.run(nt._notify_out(True, 5, 9, NotificationType.LIKE, 42, 3, "Ana", "post", 60, False))
+    return published, pushed
+
+
+def test_someone_in_the_app_gets_the_banner_not_a_push(monkeypatch):
+    published, pushed = _run_out(monkeypatch, present=True)
+    assert pushed == []
+    uid, event = published[0]
+    assert uid == 9 and event["type"] == "notification" and event["kind"] == "like"
+    # The banner describes this one like, not the coalesced "and 2 others".
+    assert event["text"] == "Ana liked your post"
+    assert event["target_review_id"] == 42 and event["actor"]["id"] == 5
+
+
+def test_someone_away_gets_a_push(monkeypatch):
+    published, pushed = _run_out(monkeypatch, present=False)
+    assert published == [] and len(pushed) == 1

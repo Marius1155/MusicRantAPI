@@ -83,6 +83,11 @@ class User(SearchableMixin, Base):
     display_name: Mapped[str | None] = mapped_column(String(50))
     # nullable: social-only accounts have no password until they set one
     hashed_password: Mapped[str | None] = mapped_column(String(255))
+
+    @property
+    def has_password(self) -> bool:
+        """False for Google/Apple-only accounts (they can add one via /auth/set-password)."""
+        return self.hashed_password is not None
     # stable per-provider subject IDs; the join key for returning social sign-ins
     google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
     apple_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)

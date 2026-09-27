@@ -257,7 +257,7 @@ class Settings(BaseSettings):
     MESSAGE_VIDEO_MAX_SECONDS: int = 60
     MESSAGES_PAGE_SIZE: int = 30
     CONVERSATIONS_PAGE_SIZE: int = 20
-    MAX_GROUP_PARTICIPANTS: int = 100
+    MAX_GROUP_PARTICIPANTS: int = 250  # Instagram/Messenger's cap; iMessage 32, WhatsApp 1024
     PRESENCE_TTL_SEC: int = 30                    # focus/presence heartbeat expiry in Redis
     WS_HEARTBEAT_SEC: int = 25                    # server ping interval to keep the socket alive
     # user-to-user affinity: additive, time-decayed. On each interaction

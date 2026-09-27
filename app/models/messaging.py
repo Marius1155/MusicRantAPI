@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean, DateTime, Enum as SQLEnum, ForeignKey, Index, Integer, String, Text, func, text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -16,6 +17,7 @@ class MessageType(str, enum.Enum):
     VIDEO = "VIDEO"
     GIF = "GIF"
     SHARE = "SHARE"  # a shared post/review, user, or catalog object (polymorphic ref)
+    SYSTEM = "SYSTEM"  # a group event line ("Ana added Bob"); the event is in system_event
 
 
 class ParticipantRole(str, enum.Enum):
@@ -110,6 +112,11 @@ class Message(Base):
     replying_to_id: Mapped[int | None] = mapped_column(ForeignKey("messages.id", ondelete="SET NULL"))
     # client-generated id for idempotent at-least-once sends + optimistic UI
     client_msg_id: Mapped[str | None] = mapped_column(String(64))
+    # Sent on from another conversation (shown as "Forwarded").
+    forwarded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # SYSTEM messages only: {"action", "actor_id", "actor_name", "target_ids", "target_names", "name"?}.
+    # Names are captured when it happened, so the line reads the same later.
+    system_event: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class MessageReaction(Base):

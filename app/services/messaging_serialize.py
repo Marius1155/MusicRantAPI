@@ -39,6 +39,8 @@ def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shar
         "replying_to_id": m.replying_to_id, "reply_preview": _reply_preview(reply),
         "shared": shared,
         "client_msg_id": m.client_msg_id, "reactions": reactions,
+        "forwarded": m.forwarded,
+        "system": m.system_event if m.message_type == MessageType.SYSTEM else None,
     }
 
 
