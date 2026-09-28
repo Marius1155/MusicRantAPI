@@ -28,7 +28,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
+          # Reuse downloaded wheels between runs: fewer trips to PyPI, faster installs.
+          cache: pip
+      # PyPI read timeouts have failed this step on their own (python-dateutil, 5 retries at
+      # 15s): wait longer, retry more, and give the whole install three tries.
+      - run: |
+          for attempt in 1 2 3; do
+            pip install --timeout 60 --retries 10 -r requirements.txt && exit 0
+            echo "pip install failed (attempt $attempt), retrying in 20s"
+            sleep 20
+          done
+          exit 1
 
       # Undefined names, statically. Two of them (verify_captcha, then client_ip) got through
       # this job and 500'd every signup in prod: the suite calls those helpers directly, so
