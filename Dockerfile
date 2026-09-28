@@ -22,4 +22,6 @@ EXPOSE 8000
 # Default role = API + WebSockets. Workers and beat override this in their task definitions:
 #   celery -A app.workers.celery_app worker -Q high_priority,normal,import --concurrency 4
 #   celery -A app.workers.celery_app beat
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# The API applies pending migrations first (scripts/migrate_on_start.py) so code and schema
+# ship together; if that fails the task exits and ECS keeps the previous one serving.
+CMD ["sh", "-c", "python scripts/migrate_on_start.py && exec uvicorn main:app --host 0.0.0.0 --port 8000"]

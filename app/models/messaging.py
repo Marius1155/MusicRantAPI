@@ -117,6 +117,20 @@ class Message(Base):
     # SYSTEM messages only: {"action", "actor_id", "actor_name", "target_ids", "target_names", "name"?}.
     # Names are captured when it happened, so the line reads the same later.
     system_event: Mapped[dict | None] = mapped_column(JSONB)
+    # Camera photo/video that each recipient may open this many times (1 or 2); null = kept in
+    # the chat as usual. Its URL is never serialized: it's handed out per view by POST /view.
+    view_limit: Mapped[int | None] = mapped_column(Integer)
+
+
+class MessageView(Base):
+    """How many times a recipient has opened a view-limited message."""
+
+    __tablename__ = "message_views"
+
+    message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    last_viewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class MessageReaction(Base):

@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.messaging import (
-    Conversation, ConversationParticipant, Message, MessageReaction, MessageType,
+    Conversation, ConversationParticipant, Message, MessageReaction, MessageType, MessageView,
 )
 from app.models.user import User
 from app.services.profile_colors import effective_theme_colors
@@ -26,14 +26,21 @@ def _reply_preview(reply: Message | None) -> dict | None:
     }
 
 
-def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shared: dict | None) -> dict:
+def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shared: dict | None,
+                  views: dict[int, int] | None = None) -> dict:
     deleted = m.is_deleted
+    # A view-limited photo/video never carries its URL in a list or event: each recipient
+    # gets it from POST /messages/{id}/view, which counts the view.
+    hidden = deleted or m.view_limit is not None
     return {
         "id": m.id, "conversation_id": m.conversation_id, "sender_id": m.sender_id,
         "type": m.message_type.value,
         "text": None if deleted else m.text,
-        "media_url": None if deleted else m.media_url,
-        "poster_url": None if deleted else m.poster_url,
+        "media_url": None if hidden else m.media_url,
+        "poster_url": None if hidden else m.poster_url,
+        "view_limit": m.view_limit,
+        # recipient user id -> times opened, so the sender sees "Opened" and a recipient what's left
+        "views": {str(uid): n for uid, n in (views or {}).items()},
         "width": m.width, "height": m.height,
         "time": m.time, "edited_at": m.edited_at, "is_deleted": deleted,
         "replying_to_id": m.replying_to_id, "reply_preview": _reply_preview(reply),
@@ -76,8 +83,16 @@ async def serialize_messages(db: AsyncSession, messages: list[Message]) -> list[
             select(Message).where(Message.id.in_(reply_ids))
         )).scalars()}
     shared = await _shared_by_message(db, messages)
+    limited = [m.id for m in messages if m.view_limit is not None]
+    views: dict[int, dict[int, int]] = defaultdict(dict)
+    if limited:
+        for v in (await db.execute(
+            select(MessageView).where(MessageView.message_id.in_(limited))
+        )).scalars():
+            views[v.message_id][v.user_id] = v.views
     return [
-        _message_dict(m, reactions.get(m.id, []), replies.get(m.replying_to_id), shared.get(m.id))
+        _message_dict(m, reactions.get(m.id, []), replies.get(m.replying_to_id), shared.get(m.id),
+                      views.get(m.id))
         for m in messages
     ]
 

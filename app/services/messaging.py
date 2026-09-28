@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import realtime
 from app.core.config import settings
 from app.models.messaging import (
-    Conversation, ConversationParticipant, Message, MessageReaction, MessageType, ParticipantRole,
+    Conversation, ConversationParticipant, Message, MessageReaction, MessageType, MessageView,
+    ParticipantRole,
 )
 from app.models.user import User, UserSettings
 from app.services.relationships import follows, is_blocked_either
@@ -299,7 +300,28 @@ async def add_system_message(
     return message
 
 
+async def use_view(db: AsyncSession, message: Message, user_id: int) -> int:
+    """Count one opening of a view-limited message by [user_id]; returns the views left after
+    it. Refuses once they're used up. The row is locked so two quick taps can't both pass."""
+    row = await db.scalar(
+        select(MessageView).where(MessageView.message_id == message.id, MessageView.user_id == user_id)
+        .with_for_update()
+    )
+    used = row.views if row is not None else 0
+    if used >= (message.view_limit or 0):
+        raise HTTPException(status.HTTP_410_GONE, "You've already viewed this.")
+    if row is None:
+        db.add(MessageView(message_id=message.id, user_id=user_id, views=1))
+    else:
+        row.views = used + 1
+        row.last_viewed_at = _now()
+    return (message.view_limit or 0) - (used + 1)
+
+
 def message_preview(message: Message) -> str:
+    if message.view_limit is not None:
+        kind = "🎥 Video" if message.message_type == MessageType.VIDEO else "📷 Photo"
+        return f"{kind} · view {'once' if message.view_limit == 1 else 'twice'}"
     if message.message_type == MessageType.SYSTEM:
         return system_text(message.system_event or {})[:140]
     if message.message_type == MessageType.TEXT:

@@ -18,6 +18,7 @@ def _msg(**kw):
         media_url=None, poster_url=None, width=0, height=0, time=NOW, edited_at=None, is_deleted=False,
         replying_to_id=None, client_msg_id=None,
         shared_content_type=None, shared_object_id=None, forwarded=False, system_event=None,
+        view_limit=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -74,6 +75,39 @@ def test_serialize_passes_through_shared_preview():
     share = {"content_type": "songs", "object_id": 4, "available": True}
     d = _message_dict(_msg(message_type=MessageType.SHARE, text=None), [], None, share)
     assert d["shared"] == share and d["type"] == "SHARE"
+
+
+def test_view_limited_media_never_carries_its_url():
+    m = _msg(message_type=MessageType.IMAGE, text=None, media_url="dm/u3/x.jpg", poster_url="p", view_limit=1)
+    d = _message_dict(m, [], None, None, {9: 1})
+    assert d["media_url"] is None and d["poster_url"] is None
+    assert d["view_limit"] == 1 and d["views"] == {"9": 1}
+    assert message_preview(m) == "📷 Photo · view once"
+
+
+def test_views_are_counted_and_refused_once_used_up():
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+    from app.services.messaging import use_view
+
+    class S:
+        def __init__(self, row):
+            self.row, self.added = row, []
+        async def scalar(self, _stmt):
+            return self.row
+        def add(self, obj):
+            self.added.append(obj)
+
+    twice = _msg(message_type=MessageType.IMAGE, view_limit=2)
+    first = S(None)
+    assert asyncio.run(use_view(first, twice, 9)) == 1
+    assert first.added[0].views == 1
+    row = SimpleNamespace(views=1, last_viewed_at=None)
+    assert asyncio.run(use_view(S(row), twice, 9)) == 0 and row.views == 2
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(use_view(S(SimpleNamespace(views=2)), twice, 9))
+    assert e.value.status_code == 410
 
 
 def test_reply_preview_scrubs_deleted_parent():

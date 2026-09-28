@@ -25,7 +25,7 @@ from app.models.messaging import (
 )
 from app.models.user import User, UserBlock
 from app.schemas.messaging import (
-    ForwardManyRequest, ForwardRequest,
+    ForwardManyRequest, ForwardRequest, ViewMediaResponse,
     LinksResponse,
     SharedLink,
     MediaAccessResponse,
@@ -115,11 +115,15 @@ async def process_send(db: AsyncSession, conv: Conversation, sender: User, body:
         parent = await db.get(Message, body.replying_to_id)
         if parent is None or parent.conversation_id != conv.id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Replied-to message not in this conversation.")
+    if body.view_limit is not None and body.type not in ("IMAGE", "VIDEO"):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Only photos and videos can be view-once.")
     fields = await _resolve_media(conv, sender, body)
     message, created = await svc.send_message(
         db, conv, sender, replying_to_id=body.replying_to_id,
         client_msg_id=body.client_msg_id, **fields,
     )
+    if created and body.view_limit is not None:
+        message.view_limit = body.view_limit
     await db.commit()
     if not created:
         return await ser.serialize_message(db, message)
@@ -343,6 +347,7 @@ async def conversation_media(
             Message.message_type.in_([MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF]),
             Message.is_deleted.is_(False),
             Message.media_url.is_not(None),
+            Message.view_limit.is_(None),  # view-once media never lands in the gallery
         ).order_by(Message.id.desc()).limit(limit + 1)
     )
     if cursor is not None:
@@ -354,6 +359,33 @@ async def conversation_media(
     return MessageHistoryResponse(
         items=[MessageResponse(**m) for m in items],
         next_cursor=rows[-1].id if has_more and rows else None,
+    )
+
+
+@router.post("/messages/{message_id}/view", response_model=ViewMediaResponse)
+async def view_limited_media(
+    message_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Open a view-once/twice photo or video: counts the view and hands out the URL, until the
+    recipient's views are used up. The sender can't reopen what they sent (like Instagram)."""
+    message = await db.get(Message, message_id)
+    if message is None or message.is_deleted or message.view_limit is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
+    await svc.require_member(db, message.conversation_id, current_user.id)
+    if message.sender_id == current_user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't reopen media you sent to be viewed once.")
+    views_left = await svc.use_view(db, message, current_user.id)
+    await db.commit()
+    # Everyone's copy of the message updates (the sender's shows "Opened").
+    conv = await db.get(Conversation, message.conversation_id)
+    if conv is not None:
+        await db.refresh(message)
+        msg_dict = await ser.serialize_message(db, message)
+        await svc.deliver(db, conv, {"type": realtime.EV_MESSAGE_EDITED, "conversation_id": conv.id,
+                                     "message": msg_dict}, current_user)
+    return ViewMediaResponse(
+        media_url=message.media_url, poster_url=message.poster_url, type=message.message_type.value,
+        width=message.width, height=message.height, views_left=views_left,
     )
 
 
@@ -740,7 +772,7 @@ async def _forward(db: AsyncSession, user: User, message_ids: list[int], convers
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
         # You may only forward out of a conversation you are in.
         await svc.require_member(db, source.conversation_id, user.id)
-        if source.message_type not in FORWARDABLE_TYPES:
+        if source.message_type not in FORWARDABLE_TYPES or source.view_limit is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That message can't be forwarded.")
         sources.append(source)
     sources.sort(key=lambda m: m.id)  # keep the order they were originally sent in

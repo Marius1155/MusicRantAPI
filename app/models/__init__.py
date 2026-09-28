@@ -1,6 +1,7 @@
 from app.models.artist import Artist  # noqa
 from app.models.event import Event, EventSeries  # noqa
 from app.models.feed import ArtistAffinity, UserAffinity  # noqa
+from app.models.gifs import GifList, GifListItem, SavedGif  # noqa
 from app.models.genre import ArtistGenresOrdered, MusicGenre, ProjectGenresOrdered, SongGenresOrdered  # noqa
 from app.models.media import Cover, MusicVideo, PerformanceVideo  # noqa
 from app.models.messaging import (  # noqa

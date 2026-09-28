@@ -34,6 +34,8 @@ class SendMessageRequest(BaseModel):
     height: int = 0
     replying_to_id: int | None = None
     client_msg_id: str | None = Field(default=None, max_length=64)
+    # IMAGE/VIDEO only: each recipient may open it this many times (1 or 2); None = keep in chat.
+    view_limit: Literal[1, 2] | None = None
 
 
 class EditMessageRequest(BaseModel):
@@ -143,6 +145,20 @@ class MessageResponse(BaseModel):
     forwarded: bool = False
     # SYSTEM messages: {"action", "actor_id", "actor_name", "target_ids", "target_names", "name"?}
     system: dict | None = None
+    # View-once/twice media: the limit, and recipient user id (as a string key) -> times opened.
+    # media_url/poster_url are always null for these; POST /messages/{id}/view hands them out.
+    view_limit: int | None = None
+    views: dict[str, int] = {}
+
+
+class ViewMediaResponse(BaseModel):
+    """One opening of a view-limited photo/video."""
+    media_url: str | None
+    poster_url: str | None = None
+    type: str
+    width: int = 0
+    height: int = 0
+    views_left: int
 
 
 class MessageHistoryResponse(BaseModel):
