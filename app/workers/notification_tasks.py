@@ -296,3 +296,52 @@ async def _notify_mention(actor_id: int, review_id: int, recipient_id: int) -> N
         await session.commit()
     await _notify_out(push_ok, actor_id, recipient_id, NotificationType.MENTION, review_id, count, actor_name,
                           target_kind, settings.NOTIF_REPLY_PUSH_COOLDOWN_SEC, bypass=False)
+
+
+# Post taken down by moderation: a system notice, not a social one, so it ignores the
+# notification toggles and the push throttle - the author should always learn about it.
+
+POST_REMOVED_TITLE = "Post removed"
+POST_REMOVED_BODY = "Your post was removed because its video breaks our content rules."
+
+
+def enqueue_post_removed_notification(review_id: int) -> None:
+    run_bg(notify_post_removed.apply_async, args=[review_id], queue="high_priority")
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_post_removed")
+def notify_post_removed(review_id: int) -> None:
+    run_async(_notify_post_removed(review_id))
+
+
+async def _notify_post_removed(review_id: int) -> None:
+    from app.models.social import Notification
+
+    async with async_session_factory() as session:
+        review = await session.get(Review, review_id)
+        if review is None:
+            return
+        recipient_id = review.user_id
+        # No actor: the app shows it as coming from MusicRANT itself.
+        session.add(Notification(recipient_id=recipient_id, type=NotificationType.POST_REMOVED,
+                                 target_review_id=review_id, count=1, recent_actor_ids=[], is_read=False))
+        prefs = await get_or_create_settings(session, recipient_id)
+        push_ok = prefs.push_enabled
+        await session.commit()
+
+    in_app = False
+    try:
+        in_app = await realtime.get_presence(recipient_id) is not None
+        if in_app:
+            await realtime.publish(recipient_id, {
+                "type": realtime.EV_NOTIFICATION,
+                "kind": NotificationType.POST_REMOVED.value.lower(),
+                "target_review_id": review_id,
+                "text": POST_REMOVED_BODY,
+                "actor": None,
+            })
+    except Exception:
+        logger.warning("live post-removed notice failed for user %s", recipient_id, exc_info=True)
+    if push_ok and not in_app:
+        enqueue_push(recipient_id, POST_REMOVED_TITLE, POST_REMOVED_BODY,
+                     {"type": "post_removed", "target_review_id": review_id})

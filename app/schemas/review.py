@@ -100,13 +100,14 @@ class CreatePostRequest(BaseModel):
     parent_id: int | None = None  # set => reply
     ordering: list[OrderingItem] | None = None
     photos: list[str] | None = Field(default=None, max_length=4)  # upload tokens
-    video: str | None = None  # upload token
+    video: str | None = None  # upload token (transcoded after the post exists; legacy)
+    video_job: int | None = None  # a finished job from POST /videos: the post goes up playable
     gif: GifRef | None = None
     mentions: list[MentionRef] | None = Field(default=None, max_length=50)
 
     @model_validator(mode="after")
     def _check(self):
-        media_kinds = [bool(self.photos), bool(self.video), bool(self.gif)]
+        media_kinds = [bool(self.photos), bool(self.video or self.video_job), bool(self.gif)]
         if sum(media_kinds) > 1:
             raise ValueError("a post may have only one of: photos, video, gif")
         has_media = any(media_kinds)

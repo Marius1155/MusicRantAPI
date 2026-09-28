@@ -6,6 +6,7 @@ moderation across the frames. A rejection takes the post down exactly as a repor
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 
@@ -16,19 +17,30 @@ from app.core.config import settings
 from app.core.database import async_session_factory
 from app.integrations import mediaconvert, s3_media
 from app.models.social import ReviewMedia
+from app.models.videos import VideoJobStatus
+from app.services import video_jobs
 from app.services.renditions import ImageRejected, generate
 from app.workers.celery_app import celery_app, run_async
 
 logger = logging.getLogger(__name__)
 
 # Polling rather than EventBridge: one more moving part is not worth it for a job that takes
-# tens of seconds and whose failure mode is a post that keeps its placeholder.
-_POLL_SECONDS = 20
-_MAX_POLLS = 90  # 30 minutes; a 60s clip that has not finished by then is not going to
+# tens of seconds. The app is waiting on this to send/publish, so poll often at first (a status
+# lookup is free), then back off for the rare slow job.
+_FAST_POLL_SECONDS = 3
+_FAST_POLLS = 60          # the first 3 minutes
+_SLOW_POLL_SECONDS = 20
+_MAX_POLLS = _FAST_POLLS + 80  # ~30 minutes in all; a 60s clip not done by then isn't going to be
+# Frames checked with Rekognition at once.
+_MODERATION_CONCURRENCY = 5
+
+
+def _next_poll(retries: int) -> int:
+    return _FAST_POLL_SECONDS if retries < _FAST_POLLS else _SLOW_POLL_SECONDS
 
 
 def enqueue_finalize(job_id: str, prefix: str, version: int, user_id: int) -> None:
-    finalize_video.apply_async(args=[job_id, prefix, version, user_id], countdown=_POLL_SECONDS)
+    finalize_video.apply_async(args=[job_id, prefix, version, user_id], countdown=_FAST_POLL_SECONDS)
 
 
 @celery_app.task(name="app.workers.video_tasks.finalize_video", bind=True)
@@ -41,36 +53,44 @@ async def _finalize(task, job_id: str, prefix: str, version: int, user_id: int) 
         status, error = await mediaconvert.job_state(job_id)
     except mediaconvert.MediaConvertError as exc:
         logger.warning("job %s lookup failed: %s", job_id, exc)
+        await video_jobs.mark(prefix, VideoJobStatus.FAILED)
         return
 
     if status in ("SUBMITTED", "PROGRESSING"):
         if task.request.retries >= _MAX_POLLS:
             logger.warning("job %s still %s after %d polls; giving up", job_id, status, _MAX_POLLS)
+            await video_jobs.mark(prefix, VideoJobStatus.FAILED)
             return
-        raise task.retry(countdown=_POLL_SECONDS, max_retries=_MAX_POLLS)
+        raise task.retry(countdown=_next_poll(task.request.retries), max_retries=_MAX_POLLS)
 
     if status != "COMPLETE":
         logger.warning("job %s ended %s: %s", job_id, status, error)
         await s3_media.delete_media(prefix)
+        await video_jobs.mark(prefix, VideoJobStatus.FAILED)
         return
 
     mp4_key = await _locate_mp4(prefix, version)
     if mp4_key is None:
         logger.warning("job %s completed but wrote no mp4 under %s", job_id, prefix)
+        await video_jobs.mark(prefix, VideoJobStatus.FAILED)
         return
     await s3_media.finalize_object(mp4_key, "video/mp4")
 
     frames = await _read_frames(prefix, version)
-    # DM media is exempt from NSFW scanning, same as DM photos: private, reportable, not
-    # scanned. Moderating it here would also have nothing to take down - the takedown path
-    # tombstones a post, and a message is not one.
-    if not prefix.startswith("dm/") and await _frames_rejected(frames):
-        logger.info("video %s rejected by frame moderation", prefix)
-        await _take_down(prefix)
-        return
-
     await _make_poster(prefix, version, frames)
     await _record_video(prefix, s3_media.cdn_url(mp4_key))
+    # Playable now: the app publishes as soon as it sees `ready` (the poster is already there).
+    await video_jobs.mark(prefix, VideoJobStatus.READY, url=s3_media.cdn_url(mp4_key))
+
+    # Moderation runs after publishing, like Instagram's: a post goes up as soon as it plays,
+    # and one whose frames fail comes down automatically and its author is told. DM media is
+    # exempt, same as DM photos: private, reportable, not scanned.
+    if not prefix.startswith("dm/") and await _frames_rejected(frames):
+        logger.info("video %s rejected by frame moderation", prefix)
+        # Mark first, so a post not created yet is refused instead of racing the takedown.
+        await video_jobs.mark(prefix, VideoJobStatus.REJECTED)
+        await _take_down(prefix)
+        return
 
     # The frames were only ever moderation input; the poster is what we serve.
     await s3_media.delete_prefix(settings.S3_MEDIA_BUCKET, s3_media.frames_prefix(prefix, version))
@@ -122,6 +142,7 @@ async def _make_poster(prefix: str, version: int, frames: list[tuple[str, bytes]
         return
     url = await s3_media.store_renditions(s3_media.poster_prefix(prefix), version, result)
     await _record_poster(prefix, url, result.width, result.height)
+    await video_jobs.set_fields(prefix, poster_url=url, width=result.width, height=result.height)
 
 
 async def _record_poster(prefix: str, url: str, width: int, height: int) -> None:
@@ -167,24 +188,29 @@ def _best_frame(frames: list[tuple[str, bytes]]) -> bytes | None:
 
 
 async def _frames_rejected(frames: list[tuple[str, bytes]]) -> bool:
-    """Image moderation over the captured frames instead of video moderation over the clip."""
-    if not settings.MEDIA_MODERATION:
+    """Image moderation over the captured frames instead of video moderation over the clip,
+    a few frames at a time rather than one after another."""
+    if not settings.MEDIA_MODERATION or not frames:
         return False
-    for key, data in frames:
-        try:
-            if await s3_media.moderate(data) == "rejected":
-                return True
-        except s3_media.MediaError as exc:
-            logger.warning("frame moderation failed for %s: %s", key, exc)
-            return False
-    return False
+    gate = asyncio.Semaphore(_MODERATION_CONCURRENCY)
+
+    async def check(key: str, data: bytes) -> bool:
+        async with gate:
+            try:
+                return await s3_media.moderate(data) == "rejected"
+            except s3_media.MediaError as exc:
+                # Same as before: an unanswered frame doesn't reject the clip.
+                logger.warning("frame moderation failed for %s: %s", key, exc)
+                return False
+
+    return any(await asyncio.gather(*(check(k, d) for k, d in frames)))
 
 
 async def _take_down(prefix: str) -> None:
     """Delete the media and tombstone the post, the same path a moderation report takes."""
     from app.api.reviews import _take_down as take_down_review
     from app.models.social import Review
-    from app.workers import search_tasks
+    from app.workers import notification_tasks, search_tasks
     from app.workers.rating_tasks import (
         enqueue_artist_rating_recompute, enqueue_series_rating_recompute,
     )
@@ -203,4 +229,5 @@ async def _take_down(prefix: str) -> None:
     search_tasks.enqueue_post_sync(media.review_id)
     enqueue_artist_rating_recompute(artists)
     enqueue_series_rating_recompute(series)
+    notification_tasks.enqueue_post_removed_notification(media.review_id)
     logger.info("took down review %s after frame moderation rejected %s", media.review_id, prefix)

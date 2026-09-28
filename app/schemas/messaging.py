@@ -28,6 +28,7 @@ class SendMessageRequest(BaseModel):
     type: Literal["TEXT", "IMAGE", "VIDEO", "GIF"] = "TEXT"
     text: str | None = None
     media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
+    video_job: int | None = None          # VIDEO: a finished job from POST /videos (preferred)
     sha256: str | None = Field(default=None, max_length=64)  # content hash, for reuse
     gif_url: str | None = None            # Giphy URL for a GIF (hot-linked, nothing stored)
     width: int = 0

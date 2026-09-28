@@ -22,7 +22,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import s3_media
-from app.services import media_uploads
+from app.services import media_uploads, video_jobs
 from app.models.event import Event
 from app.models.mixins import build_search_text
 from app.models.music import ProjectSong, Song
@@ -262,7 +262,7 @@ async def post_media_upload_url(
     return MediaUploadResponse(items=items)
 
 
-async def _resolve_media(user: User, body: CreatePostRequest) -> list[dict]:
+async def _resolve_media(db: AsyncSession, user: User, body: CreatePostRequest) -> list[dict]:
     """Turn the uploaded tokens into stored renditions. Anything already written is removed
     if a later item fails, so a rejected post leaves nothing behind."""
     media: list[dict] = []
@@ -273,6 +273,11 @@ async def _resolve_media(user: User, body: CreatePostRequest) -> list[dict]:
             # Giphy is hot-linked, nothing of ours to store.
             media.append({"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
                           "width": body.gif.width, "height": body.gif.height})
+        elif body.video_job is not None:
+            # Transcoded and frame-moderated already (POST /videos), so it goes up playable.
+            job = await video_jobs.take_ready(db, body.video_job, user.id, "post")
+            media.append({"kind": MediaKind.VIDEO, "url": job.url, "public_id": job.prefix,
+                          "width": job.width, "height": job.height, "poster_url": job.poster_url})
         elif body.video is not None:
             # Transcode is queued, not awaited: the clip appears when MediaConvert finishes and
             # the captured frames are moderated then (MEDIA_S3_PLAN.md 5). Dimensions arrive
@@ -352,7 +357,7 @@ async def create_post(
                                     f"{item.content_type}#{item.object_id} not found.")
 
     # Cloudinary reads happen before any DB writes.
-    media = await _resolve_media(current_user, body)
+    media = await _resolve_media(db, current_user, body)
 
     review = Review(
         user_id=current_user.id,
@@ -371,7 +376,8 @@ async def create_post(
         )
     for pos, m in enumerate(media):
         db.add(ReviewMedia(review_id=review.id, position=m.get("position", pos), kind=m["kind"],
-                           url=m["url"], public_id=m["public_id"], width=m["width"], height=m["height"]))
+                           url=m["url"], public_id=m["public_id"], width=m["width"], height=m["height"],
+                           poster_url=m.get("poster_url")))
     if parent is not None:
         await bump_review_counter(db, parent.id, Review.comments_count, 1)
         # A reply is the strongest engagement signal toward the parent's author.

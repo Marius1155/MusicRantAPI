@@ -39,6 +39,7 @@ from app.schemas.profile import ConfirmImageRequest, ImageUploadRequest, ImageUp
 from app.services import messaging as svc
 from app.services import messaging_serialize as ser
 from app.services import share as share_svc
+from app.services import video_jobs
 from app.services.relationships import is_blocked_either
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ router = APIRouter(tags=["messaging"])
 
 # Shared send pipeline (used by REST + WS)
 
-async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
+async def _resolve_media(db: AsyncSession, conv: Conversation, sender: User, body: SendMessageRequest) -> dict:
     """Turn a send request into the message's stored fields, reading the media back from
     storage rather than trusting the client. DMs are not NSFW-scanned, only reportable."""
     mtype = MessageType(body.type)
@@ -59,6 +60,11 @@ async def _resolve_media(conv: Conversation, sender: User, body: SendMessageRequ
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "A GIF message needs gif_url.")
         return {"message_type": mtype, "media_url": body.gif_url,
                 "width": body.width, "height": body.height}
+    if mtype == MessageType.VIDEO and body.video_job is not None:
+        # Already transcoded (POST /videos): goes out playable, with its poster and size.
+        job = await video_jobs.take_ready(db, body.video_job, sender.id, "dm", conv.id)
+        return {"message_type": mtype, "media_url": job.url, "public_id": job.prefix,
+                "width": job.width, "height": job.height, "poster_url": job.poster_url}
     # IMAGE / VIDEO: read the upload back for the real url + dimensions, never trusting the client
     if not body.media_token:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Media messages need a media_token.")
@@ -117,11 +123,21 @@ async def process_send(db: AsyncSession, conv: Conversation, sender: User, body:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Replied-to message not in this conversation.")
     if body.view_limit is not None and body.type not in ("IMAGE", "VIDEO"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Only photos and videos can be view-once.")
-    fields = await _resolve_media(conv, sender, body)
+    if body.client_msg_id and body.video_job is not None:
+        # A retry of a send that already went through: its job is consumed now, so answer
+        # with the message rather than refusing the job a second time.
+        dup = await db.scalar(select(Message).where(
+            Message.sender_id == sender.id, Message.client_msg_id == body.client_msg_id))
+        if dup is not None:
+            return await ser.serialize_message(db, dup)
+    fields = await _resolve_media(db, conv, sender, body)
+    poster_url = fields.pop("poster_url", None)
     message, created = await svc.send_message(
         db, conv, sender, replying_to_id=body.replying_to_id,
         client_msg_id=body.client_msg_id, **fields,
     )
+    if created and poster_url:
+        message.poster_url = poster_url
     if created and body.view_limit is not None:
         message.view_limit = body.view_limit
     await db.commit()

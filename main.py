@@ -16,6 +16,7 @@ from app.api.song_merges import router as song_merges_router
 from app.api.events import router as events_router
 from app.api.bookmarks import router as bookmarks_router
 from app.api.gifs import router as gifs_router
+from app.api.video_jobs import router as video_jobs_router
 from app.api.feed import router as feed_router
 from app.api.media import router as media_router
 from app.api.featured import router as featured_router
@@ -109,6 +110,7 @@ app.include_router(notifications_router)
 app.include_router(relationships_router)
 app.include_router(bookmarks_router)
 app.include_router(gifs_router)
+app.include_router(video_jobs_router)
 app.include_router(reports_router)
 app.include_router(admin_router)
 app.include_router(links_router)

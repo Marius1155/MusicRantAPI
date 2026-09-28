@@ -71,6 +71,8 @@ class NotificationType(str, enum.Enum):
     REPOST = "REPOST"
     FOLLOW = "FOLLOW"
     MENTION = "MENTION"
+    # System notice to an author: their post was taken down (its video failed NSFW moderation).
+    POST_REMOVED = "POST_REMOVED"
 
 
 class ReportStatus(str, enum.Enum):
