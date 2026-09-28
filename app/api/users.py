@@ -69,6 +69,7 @@ from app.schemas.profile import (
     VerifyEmailChangeRequest,
 )
 from app.services import media_uploads
+from app.services.profile_design import validate_design
 from app.services.notifications import get_or_create_settings
 from app.services.profile_colors import (
     COMPANION_FIELDS, build_custom_palette, effective_theme_colors,
@@ -340,6 +341,64 @@ async def delete_banner(
     await _delete_image("banner", current_user, db)
 
 
+# DEAFENING profile design (layout, background, borders, effects), and the images it uses
+
+class ProfileDesignRequest(BaseModel):
+    design: dict
+
+
+class ProfileDesignResponse(BaseModel):
+    design: dict | None = None
+
+
+class DesignImageResponse(BaseModel):
+    url: str
+
+
+@router.put("/me/profile-design", response_model=ProfileDesignResponse,
+            dependencies=[Depends(rate_limit(60, 300, "profiledesign"))])
+async def save_profile_design(
+    body: ProfileDesignRequest,
+    current_user: User = Depends(require_pro), db: AsyncSession = Depends(get_db),
+):
+    current_user.profile_design = validate_design(body.design)
+    await db.commit()
+    return ProfileDesignResponse(design=current_user.profile_design)
+
+
+@router.delete("/me/profile-design", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_profile_design(
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    # not require_pro: anyone may go back to the standard profile
+    current_user.profile_design = None
+    await db.commit()
+
+
+@router.post("/me/design-images/upload-url", response_model=ImageUploadTicket,
+             dependencies=[Depends(rate_limit(30, 300, "designupload"))])
+async def design_image_upload_url(
+    body: ImageUploadRequest, current_user: User = Depends(require_pro),
+):
+    return await _upload_url("design", current_user, body)
+
+
+@router.put("/me/design-images", response_model=DesignImageResponse)
+async def confirm_design_image(
+    body: ConfirmImageRequest,
+    current_user: User = Depends(require_pro),
+):
+    """Moderated and stored like a banner (profiles are public); the URL goes in the design."""
+    confirmed = await media_uploads.confirm(
+        role="banner",
+        prefix=s3_media.design_image_prefix(current_user.id, body.media_token),
+        user_id=current_user.id,
+        token=body.media_token,
+        current_url=None,
+    )
+    return DesignImageResponse(url=confirmed.url)
+
+
 # Account deletion (GDPR)
 
 @router.delete(
@@ -580,6 +639,7 @@ async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> 
         follows_you=other and await follows(db, user.id, viewer.id),
         is_muted=other and await is_muting(db, viewer.id, user.id),
         pinned=await _pinned_responses(db, user.id, viewer),
+        design=user.profile_design if user.subscription_tier == SubscriptionTier.PRO else None,
     )
 
 

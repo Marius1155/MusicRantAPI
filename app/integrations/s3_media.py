@@ -101,6 +101,11 @@ def banner_prefix(user_id: int) -> str:
     return f"users/{user_id}/banner"
 
 
+def design_image_prefix(user_id: int, token: str) -> str:
+    """An image used by a DEAFENING profile design (a background, a pattern fill...)."""
+    return f"users/{user_id}/design/{token}"
+
+
 def artist_prefix(artist_id: int) -> str:
     return f"artists/{artist_id}"
 
@@ -180,6 +185,8 @@ def role_for_prefix(prefix: str) -> str | None:
             return "avatar"
         if prefix.endswith("/banner"):
             return "banner"
+        if "/design/" in prefix:
+            return "banner"  # full-width backgrounds need the banner's large rungs
         return None
     if prefix.startswith("posts/"):
         return "post"

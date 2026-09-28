@@ -2,7 +2,7 @@ import enum
 from datetime import datetime
 
 from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -136,6 +136,10 @@ class User(SearchableMixin, Base):
 
     # Profile fields (no separate Profile table needed - we own this table)
     banner_picture: Mapped[str | None] = mapped_column(String(500))
+    # DEAFENING profile design (layout, background, borders, effects...): an opaque JSON
+    # document the app renders; see app/services/profile_design.py for what the server checks.
+    # Kept when a subscription lapses (only served while PRO), so it comes back on renewal.
+    profile_design: Mapped[dict | None] = mapped_column(JSONB)
     profile_picture: Mapped[str | None] = mapped_column(String(500))
     bio: Mapped[str] = mapped_column(Text, default="")
     pronouns: Mapped[str] = mapped_column(String(100), default="")

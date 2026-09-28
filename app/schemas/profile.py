@@ -229,6 +229,8 @@ class PublicProfileResponse(BaseModel):
     follows_you: bool = False
     is_muted: bool = False
     pinned: list[ReviewResponse] = []
+    # DEAFENING profile design (null for everyone else, and for a lapsed subscriber).
+    design: dict | None = None
 
 
 DEFAULT_QUICK_REACTIONS = ["❤️", "😂", "👍", "😮", "😢", "🔥"]
