@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, exists, select
+from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +28,7 @@ from app.models.mixins import build_search_text
 from app.models.music import ProjectSong, Song
 from app.models.social import (
     Bookmark, MediaKind, RankedItem, RankedList, Review, ReviewArtist, ReviewMedia, ReviewMention,
-    SubReview, review_likes,
+    SubReview, SubReviewTopic, review_likes,
 )
 from app.models.user import SubscriptionTier, User, user_follows
 from app.schemas.common import Colors12
@@ -985,13 +985,20 @@ async def object_reviews(
     sort: str = Query("popular", pattern="^(popular|recent|oldest|highest|lowest)$"),
     stars: int | None = Query(None, ge=1, le=5, description="bucket: 1 -> 0.5&1.0, 2 -> 1.5&2.0, ..."),
     following_only: bool = Query(False),
+    min_stars: float | None = Query(None, ge=0.5, le=5),
+    max_stars: float | None = Query(None, ge=0.5, le=5),
+    topic: list[SubReviewTopic] = Query([], max_length=10, description="has a sub-rating on every one of these"),
+    topic_min_stars: float | None = Query(None, ge=0.5, le=5, description="each chosen topic rated at least this"),
+    topic_max_stars: float | None = Query(None, ge=0.5, le=5, description="each chosen topic rated at most this"),
+    written_only: bool = Query(False, description="only reviews with a title or text"),
     cursor: int = Query(0, ge=0, description="offset from a previous next_cursor"),
     limit: int = Query(20, ge=1, le=50),
     viewer: User | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ):
     """Reviews of a reviewable object. `popular` blends popularity with follow/affinity/premium
-    boosts; recent/oldest/highest/lowest are plain orders. Filter by star bucket or follows."""
+    boosts; recent/oldest/highest/lowest are plain orders. Filters: star bucket or range, follows,
+    written-only, and topics (the review rated all of them, each within the topic star range)."""
     if content_type not in ratings.REVIEWABLE_TYPES:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not a reviewable type.")
 
@@ -1001,6 +1008,19 @@ async def object_reviews(
     ]
     if stars is not None:
         conds.append(Review.stars.in_([stars - 0.5, float(stars)]))
+    if min_stars is not None:
+        conds.append(Review.stars >= min_stars)
+    if max_stars is not None:
+        conds.append(Review.stars <= max_stars)
+    if written_only:
+        conds.append(or_(func.length(func.trim(Review.text)) > 0, func.length(func.trim(Review.title)) > 0))
+    for t in dict.fromkeys(topic):
+        sub = [SubReview.review_id == Review.id, SubReview.topic == t]
+        if topic_min_stars is not None:
+            sub.append(SubReview.stars >= topic_min_stars)
+        if topic_max_stars is not None:
+            sub.append(SubReview.stars <= topic_max_stars)
+        conds.append(exists().where(*sub))
     if following_only:
         if viewer is None:
             return ObjectReviewsResponse(items=[], next_cursor=None)

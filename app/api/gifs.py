@@ -69,6 +69,7 @@ def _out(gif: SavedGif, list_ids: list[int]) -> SavedGifResponse:
 async def saved_gifs(
     list_id: int | None = Query(None, description="only this list; omit for everything saved"),
     cursor: int | None = Query(None, ge=1, description="last id of the previous page"),
+    giphy_id: str | None = Query(None, max_length=64, description="just this GIF, if saved (0 or 1 items)"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -77,6 +78,8 @@ async def saved_gifs(
     if list_id is not None:
         await _own_list(db, list_id, current_user.id)
         stmt = stmt.join(GifListItem, GifListItem.saved_gif_id == SavedGif.id).where(GifListItem.list_id == list_id)
+    if giphy_id is not None:
+        stmt = stmt.where(SavedGif.giphy_id == giphy_id)
     if cursor is not None:
         stmt = stmt.where(SavedGif.id < cursor)
     rows = (await db.execute(stmt.order_by(SavedGif.id.desc()).limit(PAGE + 1))).scalars().all()

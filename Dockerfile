@@ -24,4 +24,4 @@ EXPOSE 8000
 #   celery -A app.workers.celery_app beat
 # The API applies pending migrations first (scripts/migrate_on_start.py) so code and schema
 # ship together; if that fails the task exits and ECS keeps the previous one serving.
-CMD ["sh", "-c", "python scripts/migrate_on_start.py && exec uvicorn main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -m scripts.migrate_on_start && exec uvicorn main:app --host 0.0.0.0 --port 8000"]
