@@ -62,9 +62,15 @@ async def mark_read(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Mark specific notifications read, or all when ids is omitted."""
-    stmt = update(Notification).where(Notification.recipient_id == current_user.id)
+    """Mark specific notifications read, or all when ids is omitted.
+
+    updated_at is when the latest actor arrived (what the app shows as "5h ago" and sorts by),
+    so it's written back unchanged: the column's onupdate would otherwise stamp every row with
+    the moment it was read. Only unread rows are touched."""
+    stmt = update(Notification).where(
+        Notification.recipient_id == current_user.id, Notification.is_read.is_(False),
+    )
     if body.ids:
         stmt = stmt.where(Notification.id.in_(body.ids))
-    await db.execute(stmt.values(is_read=True))
+    await db.execute(stmt.values(is_read=True, updated_at=Notification.updated_at))
     await db.commit()
