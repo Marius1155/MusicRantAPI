@@ -35,7 +35,7 @@ from app.schemas.common import Colors12
 from app.schemas.review import (
     CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest, LikedBy,
     MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
-    OrderingItemResponse, PostAuthor, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
+    OrderingItemResponse, PostAuthor, PostMediaIn, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
     SignedUpload, SongRankingEntry, SongRankingResponse, SubReviewResponse,
 )
 from app.workers import search_tasks
@@ -220,7 +220,7 @@ async def build_review_response(
         bookmarks_count=review.bookmarks_count,
         date_created=review.date_created,
         date_updated=review.date_updated,
-        media=[MediaResponse(kind=m.kind, url=m.url, width=m.width, height=m.height,
+        media=[MediaResponse(id=m.id, kind=m.kind, url=m.url, width=m.width, height=m.height,
                              poster_url=m.poster_url) for m in media_rows],
         ordering=ordering,
         subreviews=[
@@ -262,9 +262,45 @@ async def post_media_upload_url(
     return MediaUploadResponse(items=items)
 
 
+async def _resolve_items(
+    db: AsyncSession, user: User, items: list[PostMediaIn], existing: dict[int, ReviewMedia] | None = None,
+) -> list[dict]:
+    """Mixed photos/videos in order. New photos are stored (and removed again if a later item
+    fails); videos come from finished jobs; `keep` points at one of [existing]."""
+    media: list[dict] = []
+    stored: list[str] = []
+    try:
+        for position, item in enumerate(items):
+            if item.keep is not None:
+                row = (existing or {}).get(item.keep)
+                if row is None:
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, "That media isn't on this post.")
+                media.append({"keep": row, "position": position})
+            elif item.video_job is not None:
+                job = await video_jobs.take_ready(db, item.video_job, user.id, "post")
+                media.append({"kind": MediaKind.VIDEO, "url": job.url, "public_id": job.prefix,
+                              "width": job.width, "height": job.height, "poster_url": job.poster_url,
+                              "position": position})
+            else:
+                prefix = s3_media.post_prefix(user.id, item.photo)
+                result = await media_uploads.confirm(
+                    role="post", prefix=prefix, user_id=user.id, token=item.photo, current_url=None,
+                )
+                stored.append(prefix)
+                media.append({"kind": MediaKind.IMAGE, "url": result.url, "public_id": prefix,
+                              "width": result.width, "height": result.height, "position": position})
+    except HTTPException:
+        for prefix in stored:
+            await s3_media.delete_media(prefix)
+        raise
+    return media
+
+
 async def _resolve_media(db: AsyncSession, user: User, body: CreatePostRequest) -> list[dict]:
     """Turn the uploaded tokens into stored renditions. Anything already written is removed
     if a later item fails, so a rejected post leaves nothing behind."""
+    if body.media:
+        return await _resolve_items(db, user, body.media)
     media: list[dict] = []
     stored: list[str] = []  # prefixes to unwind on failure
 
@@ -568,6 +604,40 @@ async def edit_post(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Post not found.")
     _ensure_owner_and_window(review, current_user)
     _enforce_text_limit(body.text, current_user, is_review=False)
+
+    removed_prefixes: list[str] = []
+    if body.media is not None or body.gif is not None:
+        has_new_media = bool(body.media) or body.gif is not None
+        if has_new_media and review.ranked_list_id is not None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                "A post may have either an ordering or media, not both.")
+        if not body.text.strip() and not has_new_media and review.ranked_list_id is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A post needs text, an ordering, or media.")
+        rows = (await db.execute(select(ReviewMedia).where(ReviewMedia.review_id == review.id))).scalars().all()
+        existing = {m.id: m for m in rows}
+        if body.gif is not None:
+            new_media = [{"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
+                          "width": body.gif.width, "height": body.gif.height, "position": 0}]
+        else:
+            new_media = await _resolve_items(db, current_user, body.media or [], existing)
+        kept = {m["keep"].id for m in new_media if "keep" in m}
+        for row in rows:
+            if row.id not in kept:
+                if row.public_id:
+                    removed_prefixes.append(row.public_id)
+                await db.delete(row)
+        for m in new_media:
+            if "keep" in m:
+                m["keep"].position = m["position"]
+            else:
+                db.add(ReviewMedia(review_id=review.id, position=m["position"], kind=m["kind"], url=m["url"],
+                                   public_id=m["public_id"], width=m["width"], height=m["height"],
+                                   poster_url=m.get("poster_url")))
+    elif not body.text.strip():
+        has_media = await db.scalar(select(ReviewMedia.id).where(ReviewMedia.review_id == review.id).limit(1))
+        if has_media is None and review.ranked_list_id is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A post needs text, an ordering, or media.")
+
     review.text = body.text
     review.search_text = build_search_text(body.text, current_user.username, current_user.display_name)
     mention_notify = []
@@ -575,6 +645,9 @@ async def edit_post(
         mention_notify = await sync_review_mentions(db, review, current_user, body.mentions)
     await db.commit()
     await db.refresh(review)
+    # Only once the edit is saved: the removed pieces' files go too.
+    for prefix in removed_prefixes:
+        await s3_media.delete_media(prefix)
     search_tasks.enqueue_post_sync(review.id)
     for uid in mention_notify:
         enqueue_mention_notification(current_user.id, review.id, uid)

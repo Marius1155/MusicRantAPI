@@ -95,6 +95,20 @@ class OrderingItem(BaseModel):
         return v
 
 
+class PostMediaIn(BaseModel):
+    """One piece of a post's media, in display order: a new photo (upload token), a finished
+    video job (POST /videos), or - edits only - a piece the post already has, by its id."""
+    photo: str | None = None
+    video_job: int | None = None
+    keep: int | None = None
+
+    @model_validator(mode="after")
+    def _one(self):
+        if sum(x is not None for x in (self.photo, self.video_job, self.keep)) != 1:
+            raise ValueError("each media item is exactly one of: photo, video_job, keep")
+        return self
+
+
 class CreatePostRequest(BaseModel):
     text: str = Field(default="", max_length=_POST_TEXT_CEIL)
     parent_id: int | None = None  # set => reply
@@ -103,13 +117,17 @@ class CreatePostRequest(BaseModel):
     video: str | None = None  # upload token (transcoded after the post exists; legacy)
     video_job: int | None = None  # a finished job from POST /videos: the post goes up playable
     gif: GifRef | None = None
+    # Photos and videos together, in order (up to 4). Supersedes photos/video_job.
+    media: list[PostMediaIn] | None = Field(default=None, max_length=4)
     mentions: list[MentionRef] | None = Field(default=None, max_length=50)
 
     @model_validator(mode="after")
     def _check(self):
-        media_kinds = [bool(self.photos), bool(self.video or self.video_job), bool(self.gif)]
+        if self.media and any(m.keep is not None for m in self.media):
+            raise ValueError("keep is only for edits")
+        media_kinds = [bool(self.photos), bool(self.video or self.video_job), bool(self.gif), bool(self.media)]
         if sum(media_kinds) > 1:
-            raise ValueError("a post may have only one of: photos, video, gif")
+            raise ValueError("a post may have only one of: media, photos, video, gif")
         has_media = any(media_kinds)
         if has_media and self.ordering:
             raise ValueError("a post may have either an ordering or media, not both")
@@ -161,6 +179,19 @@ class CreateReviewRequest(BaseModel):
 class EditPostRequest(BaseModel):
     text: str = Field(max_length=_POST_TEXT_CEIL)
     mentions: list[MentionRef] | None = Field(default=None, max_length=50)  # full replacement when provided
+    # Either replaces all of the post's media when provided (the text-only edit sends neither):
+    # `media` in its new order ([] removes it all), or a single `gif`.
+    media: list[PostMediaIn] | None = Field(default=None, max_length=4)
+    gif: GifRef | None = None
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.gif is not None and self.media:
+            raise ValueError("a post may have a gif or media, not both")
+        keeps = [m.keep for m in self.media or [] if m.keep is not None]
+        if len(keeps) != len(set(keeps)):
+            raise ValueError("duplicate media item")
+        return self
 
 
 class EditReviewRequest(BaseModel):
@@ -179,6 +210,8 @@ class EditReviewRequest(BaseModel):
 # Responses
 
 class MediaResponse(BaseModel):
+    # Lets an edit keep (and reorder) the pieces it doesn't replace.
+    id: int | None = None
     kind: MediaKind
     url: str
     width: int
