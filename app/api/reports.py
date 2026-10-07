@@ -22,6 +22,7 @@ from app.schemas.admin import AdminReportListResponse, AdminReportResponse
 from app.schemas.report import ReportCreateRequest, ReportResponse
 from app.services import moderation, ratings
 from app.services import messaging as messaging_svc
+from app.workers import search_tasks
 from app.workers.rating_tasks import enqueue_artist_rating_recompute, enqueue_series_rating_recompute
 
 router = APIRouter(tags=["reports"])
