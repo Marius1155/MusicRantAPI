@@ -54,7 +54,7 @@ def _user(uid, **kw):
 
 
 def _review(rid, **kw):
-    base = dict(id=rid, search_text="text", popularity_score=0.0, is_deleted=False)
+    base = dict(id=rid, search_text="text", popularity_score=0.0, is_deleted=False, is_latest=True)
     return SimpleNamespace(**{**base, **kw})
 
 

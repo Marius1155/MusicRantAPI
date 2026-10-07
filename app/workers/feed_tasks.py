@@ -145,6 +145,7 @@ async def _refresh_global_hot_posts() -> None:
                     Review.date_created >= window,
                     Review.repost_of_id.is_(None),
                     Review.is_deleted.is_(False),
+                    Review.is_latest.is_(True),
                 )
                 .order_by(Review.popularity_score.desc())
                 .limit(size * _GLOBAL_OVERFETCH)
@@ -218,7 +219,7 @@ async def _fanout_post(review_id: int) -> None:
     followers. Celebrity authors are skipped (their content is pulled on read)."""
     async with async_session_factory() as db:
         review = await db.get(Review, review_id)
-        if review is None or review.is_deleted:
+        if review is None or review.is_deleted or not review.is_latest:
             return
         author = await db.get(User, review.user_id)
         if author is None or author.followers_count >= settings.FEED_CELEBRITY_FOLLOWERS:

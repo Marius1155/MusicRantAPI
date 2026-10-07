@@ -127,9 +127,9 @@ def test_diversify_respects_size():
 # Stage-3: dedup by effective original (reposts)
 
 def _review(id, user, *, repost_of=None, deleted=False, content_type=None,
-            parent_id=None, popularity=1.0, created=NOW):
+            parent_id=None, popularity=1.0, created=NOW, latest=True):
     return SimpleNamespace(
-        id=id, user_id=user, repost_of_id=repost_of, is_deleted=deleted,
+        id=id, user_id=user, repost_of_id=repost_of, is_deleted=deleted, is_latest=latest,
         content_type=content_type, parent_id=parent_id, popularity_score=popularity,
         date_created=created,
     )
@@ -179,6 +179,8 @@ def test_hard_filters_block_mute_seen_self_deleted():
     assert not feed.passes_hard_filters(deleted, set(), set(), set(), me)
     mine = Candidate(_review(12, user=me), _review(12, user=me), feed.GLOBAL)
     assert not feed.passes_hard_filters(mine, set(), set(), set(), me)
+    old = _review(13, user=5, content_type="projects", latest=False)
+    assert not feed.passes_hard_filters(Candidate(old, old, feed.GLOBAL), set(), set(), set(), me)
 
 
 def test_hard_filters_block_via_original_author_of_a_repost():

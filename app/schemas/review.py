@@ -281,6 +281,8 @@ class ReviewResponse(BaseModel):
     repost_of_id: int | None
     is_latest: bool
     is_deleted: bool
+    # A review's live versions by this author for this object, itself included (1 = never re-reviewed).
+    versions_count: int = 1
     likes_count: int
     comments_count: int
     reposts_count: int
@@ -342,3 +344,16 @@ class ReviewVersionsResponse(BaseModel):
     """Older, superseded versions of a user's review of an object (newest-first)."""
     items: list[ReviewResponse]
     next_cursor: int | None = None
+
+
+class ReviewHistoryResponse(BaseModel):
+    """Every live version of one author's review of one object, newest first."""
+    items: list[ReviewResponse]
+
+
+class MyReviewResponse(BaseModel):
+    """The viewer's current review of an object, and whether they may write another."""
+    review: ReviewResponse | None = None
+    versions_count: int = 0
+    can_review: bool = True  # no current review, or DEAFENING (re-review)
+    can_rereview: bool = False

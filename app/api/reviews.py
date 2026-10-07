@@ -2,7 +2,7 @@
 
 A post/reply carries text + (an ordering XOR media); a review carries stars + optional
 title/text/sub-ratings + (for project reviews) a song ranking. Re-reviewing an object
-supersedes the old one (is_latest); editing is allowed for 5 min (1h for LOUD/DEAFENING),
+(DEAFENING only; other tiers must delete first) supersedes the old one (is_latest); editing is allowed for 5 min (1h for LOUD/DEAFENING),
 then delete-only. Object
 and user rating aggregates update in the request tx; artist/series roll-ups go async.
 """
@@ -35,7 +35,8 @@ from app.schemas.common import Colors12
 from app.schemas.review import (
     CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest, LikedBy,
     MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
-    OrderingItemResponse, PostAuthor, PostMediaIn, RepliesResponse, ReplyItem, ReviewResponse, ReviewVersionsResponse,
+    MyReviewResponse, OrderingItemResponse, PostAuthor, PostMediaIn, RepliesResponse, ReplyItem,
+    ReviewHistoryResponse, ReviewResponse, ReviewVersionsResponse,
     SignedUpload, SongRankingEntry, SongRankingResponse, SubReviewResponse,
 )
 from app.workers import search_tasks
@@ -134,6 +135,20 @@ async def _viewer_flags(
     return liked, reposted, bookmarked
 
 
+def _version_conds(review: Review) -> list:
+    """Live reviews by the same author of the same object (served by ix_reviews_user_object)."""
+    return [
+        Review.user_id == review.user_id,
+        Review.content_type == review.content_type,
+        Review.object_id == review.object_id,
+        Review.is_deleted.is_(False),
+    ]
+
+
+def can_rereview(user: User) -> bool:
+    return user.subscription_tier == SubscriptionTier.PRO
+
+
 async def build_review_response(
     db: AsyncSession, review: Review, viewer: User | None = None,
     with_repost: bool = True, with_parent: bool = True,
@@ -191,6 +206,11 @@ async def build_review_response(
 
     author = _post_author(await db.get(User, review.user_id))
     liked, reposted, bookmarked = await _viewer_flags(db, review, viewer)
+    versions_count = 1
+    if review.content_type is not None and not review.is_deleted:
+        versions_count = await db.scalar(
+            select(func.count()).select_from(Review).where(*_version_conds(review))
+        ) or 1
     # The author continued it themselves, so the client offers "Show this thread".
     author_replied = with_parent and review.comments_count > 0 and bool(await db.scalar(
         select(exists().where(
@@ -214,6 +234,7 @@ async def build_review_response(
         repost_of_id=review.repost_of_id,
         is_latest=review.is_latest,
         is_deleted=review.is_deleted,
+        versions_count=versions_count,
         likes_count=review.likes_count,
         comments_count=review.comments_count,
         reposts_count=review.reposts_count,
@@ -496,6 +517,9 @@ async def create_review(
         )
     )
     if previous is not None:
+        if not can_rereview(current_user):
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "You've already reviewed this. Delete that review to write a new one.")
         prev_pairs = await ratings.subreview_pairs(db, previous.id)
         await ratings.retract_contributions(
             db, body.content_type, body.object_id, current_user, float(previous.stars), prev_pairs
@@ -544,6 +568,8 @@ async def create_review(
     await db.commit()
     await db.refresh(review)
     search_tasks.enqueue_post_sync(review.id)
+    if previous is not None:
+        search_tasks.enqueue_post_sync(previous.id)  # superseded: drops out of search
 
     enqueue_artist_rating_recompute(artist_ids)
     enqueue_series_rating_recompute(series_ids)
@@ -800,6 +826,20 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
     return affected_artists, affected_series
 
 
+async def resync_latest_version(db: AsyncSession, review: Review) -> None:
+    """After a review is taken down, its promoted predecessor (if any) goes back into search."""
+    if review.content_type is None:
+        return
+    latest_id = await db.scalar(
+        select(Review.id).where(
+            Review.user_id == review.user_id, Review.content_type == review.content_type,
+            Review.object_id == review.object_id, Review.is_latest.is_(True), Review.is_deleted.is_(False),
+        )
+    )
+    if latest_id is not None:
+        search_tasks.enqueue_post_sync(latest_id)
+
+
 @router.delete("/reviews/{review_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_review(
     review_id: int,
@@ -817,6 +857,7 @@ async def delete_review(
     # Deletion, so this one genuinely matters: an un-removed document keeps deleted content
     # searchable. sync_post resolves it to a removal, since is_indexable_post is now false.
     search_tasks.enqueue_post_sync(review.id)
+    await resync_latest_version(db, review)
     enqueue_artist_rating_recompute(artists)
     enqueue_series_rating_recompute(series)
 
@@ -1047,6 +1088,51 @@ async def review_versions(
     items = [await build_review_response(db, r, viewer) for r in rows[:limit]]
     next_cursor = cursor + limit if len(rows) > limit else None
     return ReviewVersionsResponse(items=items, next_cursor=next_cursor)
+
+
+@router.get("/reviews/{review_id}/history", response_model=ReviewHistoryResponse)
+async def review_history(
+    review_id: int,
+    viewer: User | None = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
+    """Every live version of this review (older and newer), newest first. Powers swiping
+    between a user's takes on one object."""
+    review = await db.get(Review, review_id)
+    if review is None or review.content_type is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Review not found.")
+    rows = (await db.execute(
+        select(Review).where(*_version_conds(review))
+        .order_by(Review.id.desc()).limit(settings.REVIEW_HISTORY_MAX)
+    )).scalars().all()
+    if review not in rows and not review.is_deleted:
+        rows.append(review)
+    return ReviewHistoryResponse(items=[await build_review_response(db, r, viewer) for r in rows])
+
+
+@router.get("/objects/{content_type}/{object_id}/my-review", response_model=MyReviewResponse)
+async def my_review(
+    content_type: str,
+    object_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The viewer's current review of an object (null if none) and what they may do next."""
+    if content_type not in ratings.REVIEWABLE_TYPES:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not a reviewable type.")
+    latest = await db.scalar(
+        select(Review).where(
+            Review.user_id == current_user.id, Review.content_type == content_type,
+            Review.object_id == object_id, Review.is_latest.is_(True), Review.is_deleted.is_(False),
+        )
+    )
+    if latest is None:
+        return MyReviewResponse(can_review=True, can_rereview=can_rereview(current_user))
+    resp = await build_review_response(db, latest, current_user)
+    return MyReviewResponse(
+        review=resp, versions_count=resp.versions_count,
+        can_review=can_rereview(current_user), can_rereview=can_rereview(current_user),
+    )
 
 
 _OBJECT_REVIEW_ORDER = {

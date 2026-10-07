@@ -249,6 +249,7 @@ class Settings(BaseSettings):
     REVIEW_BOOST_FOLLOW: float = 1.6
     REVIEW_BOOST_TOP_AFFINITY: float = 1.5      # extra factor, stacks on the follow boost
     REVIEW_RANK_CANDIDATES: int = 300           # popularity-window size re-ranked in-app per page
+    REVIEW_HISTORY_MAX: int = 50                # versions returned by /reviews/{id}/history
     PINNED_REVIEWS_CAP: int = 5                  # max posts/reviews a user can pin to their profile
     # Messaging
     MESSAGE_TEXT_MAX: int = 5000

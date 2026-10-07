@@ -111,6 +111,7 @@ async def _rebuild_primary(db: AsyncSession, user_id: int) -> list[int]:
         .where(
             Review.user_id.in_(followed),
             Review.is_deleted.is_(False),
+            Review.is_latest.is_(True),
             Review.date_created >= window,
             User.followers_count < settings.FEED_CELEBRITY_FOLLOWERS,
         )
@@ -139,6 +140,7 @@ async def _celebrity_posts(db: AsyncSession, user_id: int) -> list[int]:
             Review.user_id.in_(followed),
             User.followers_count >= settings.FEED_CELEBRITY_FOLLOWERS,
             Review.is_deleted.is_(False),
+            Review.is_latest.is_(True),
             Review.date_created >= window,
         )
         .order_by(Review.date_created.desc())
@@ -163,6 +165,7 @@ async def _affinity_authored(db: AsyncSession, user_id: int) -> list[int]:
         .where(
             Review.user_id.in_(top),
             Review.is_deleted.is_(False),
+            Review.is_latest.is_(True),
             Review.date_created >= window,
         )
         .order_by(Review.date_created.desc())
@@ -195,6 +198,7 @@ async def _rebuild_network_likes(db: AsyncSession, user_id: int) -> list[int]:
         .where(
             Review.id.in_(liked),
             Review.is_deleted.is_(False),
+            Review.is_latest.is_(True),
             Review.date_created >= window,
         )
         .order_by(Review.popularity_score.desc())
@@ -328,12 +332,13 @@ def passes_hard_filters(
     c: Candidate, blocked: set[int], muted: set[int], seen_ids: set[str], user_id: int
 ) -> bool:
     """Drop blocked/muted (either the reposter or the original author), already-seen,
-    own content, and deleted rows."""
+    own content, and deleted or superseded rows."""
     return (
         c.author_id not in blocked and c.original.user_id not in blocked
         and c.author_id not in muted and c.original.user_id not in muted
         and c.author_id != user_id and c.original.user_id != user_id
         and not c.row.is_deleted and not c.original.is_deleted
+        and c.row.is_latest and c.original.is_latest
     )
 
 
@@ -567,6 +572,7 @@ async def following_feed(
             Review.user_id.in_(followed),
             Review.user_id.not_in(muted),
             Review.is_deleted.is_(False),
+            Review.is_latest.is_(True),
         )
         .order_by(Review.id.desc())
         .limit(limit)

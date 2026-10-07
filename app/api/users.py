@@ -685,7 +685,8 @@ async def user_posts(
     await _visible_profile_user(db, await db.get(User, user_id), viewer)
     stmt = (
         select(Review)
-        .where(Review.user_id == user_id, Review.parent_id.is_(None), Review.is_deleted.is_(False))
+        .where(Review.user_id == user_id, Review.parent_id.is_(None), Review.is_deleted.is_(False),
+               Review.is_latest.is_(True))
         .order_by(Review.id.desc()).limit(limit)
     )
     if cursor is not None:

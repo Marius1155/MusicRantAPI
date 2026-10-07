@@ -20,7 +20,7 @@ def _user(**kw):
 
 
 def _review(**kw):
-    base = dict(id=5, search_text="some post text", popularity_score=1.5, is_deleted=False)
+    base = dict(id=5, search_text="some post text", popularity_score=1.5, is_deleted=False, is_latest=True)
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -152,6 +152,10 @@ def test_an_ordinary_post_is_indexable():
 
 def test_a_deleted_post_is_not_indexed():
     assert not meili.is_indexable_post(_review(is_deleted=True))
+
+
+def test_a_superseded_review_is_not_indexed():
+    assert not meili.is_indexable_post(_review(is_latest=False))
 
 
 def test_a_tombstone_is_not_indexed():

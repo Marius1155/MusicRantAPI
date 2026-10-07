@@ -302,3 +302,13 @@ def test_paid_tiers_get_an_hour():
     for tier in ("BASIC", "PRO"):
         assert _editable(tier, 50)
         assert not _editable(tier, 61)
+
+
+# --- re-review gate --------------------------------------------------------
+
+def test_only_deafening_can_rereview():
+    from app.api.reviews import can_rereview
+    from app.models.user import SubscriptionTier
+    assert can_rereview(SimpleNamespace(subscription_tier=SubscriptionTier.PRO))
+    assert not can_rereview(SimpleNamespace(subscription_tier=SubscriptionTier.BASIC))
+    assert not can_rereview(SimpleNamespace(subscription_tier=SubscriptionTier.FREE))

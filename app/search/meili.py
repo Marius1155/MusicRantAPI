@@ -195,12 +195,12 @@ def is_indexable_user(user) -> bool:
 
 
 def is_indexable_post(review) -> bool:
-    """Mirrors fts.search_posts: not deleted, and has text to match.
+    """Mirrors fts.search_posts: not deleted, not a superseded review, and has text to match.
 
     Tombstones (deleted but kept because they have replies) and reposts both carry an
     empty search_text, so the emptiness check covers them without naming them.
     """
-    return not review.is_deleted and bool(review.search_text)
+    return not review.is_deleted and review.is_latest and bool(review.search_text)
 
 
 # Client

@@ -10,7 +10,7 @@ from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user, require_staff
-from app.api.reviews import _take_down
+from app.api.reviews import _take_down, resync_latest_version
 from app.core import realtime
 from app.core.database import get_db
 from app.integrations import s3_media
@@ -205,6 +205,9 @@ async def resolve_report(
             to_destroy = await messaging_svc.delete_message(db, message)
             taken_down_msg = (message.conversation_id, message.id, to_destroy)
     await db.commit()
+    if report.content_type == "reviews" and review is not None:
+        search_tasks.enqueue_post_sync(review.id)
+        await resync_latest_version(db, review)
     enqueue_artist_rating_recompute(artists)
     enqueue_series_rating_recompute(series)
     if taken_down_msg is not None:

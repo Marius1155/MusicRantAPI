@@ -322,7 +322,8 @@ async def search_event_series(session: AsyncSession, q: str, **kw) -> list:
     return await _single_type(session, EventSeries, "event_series", q, **kw)
 
 
-_LIVE_POST = [Review.is_deleted.is_(False)]
+# superseded reviews (a newer version exists) stay out of search; posts are always latest
+_LIVE_POST = [Review.is_deleted.is_(False), Review.is_latest.is_(True)]
 # Unverified accounts are excluded: they are provisional (pruned after
 # UNVERIFIED_ACCOUNT_GRACE_HOURS) and a signup flood would otherwise fill search with junk
 # profiles. Kept identical to meili.is_indexable_user so both backends agree.

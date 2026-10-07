@@ -152,7 +152,7 @@ async def _hot_posts(db: AsyncSession, limit: int):
     if not ids:
         return []
     rows = (await db.execute(
-        select(Review).where(Review.id.in_(ids), Review.is_deleted.is_(False))
+        select(Review).where(Review.id.in_(ids), Review.is_deleted.is_(False), Review.is_latest.is_(True))
     )).scalars().all()
     by_id = {r.id: r for r in rows}
     ordered = [by_id[i] for i in ids if i in by_id]
