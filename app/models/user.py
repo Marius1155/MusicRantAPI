@@ -342,6 +342,25 @@ class PinnedReview(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ProfileFavorite(Base):
+    """One of a user's favourites shown on their profile: up to FAVORITES_PER_TYPE per
+    content type, ranked by `position` (0 = their number one)."""
+
+    __tablename__ = "profile_favorites"
+    __table_args__ = (
+        UniqueConstraint("user_id", "content_type", "object_id", name="uq_profile_favorite"),
+        Index("ix_profile_favorites_user_type_position", "user_id", "content_type", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    # Polymorphic target, same vocabulary as reviews/orderings ("projects", "artists", ...)
+    content_type: Mapped[str] = mapped_column(String(50))
+    object_id: Mapped[int] = mapped_column(Integer)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class UserSettings(Base):
     """Per-user preferences (1:1 with User). Row is created lazily with defaults on first
     read/write. Notification toggles gate both the in-app feed and push."""

@@ -66,11 +66,15 @@ class ConversationParticipant(Base):
     # false = a pending message request (recipient hasn't accepted yet)
     accepted: Mapped[bool] = mapped_column(Boolean, default=True)
     muted: Mapped[bool] = mapped_column(Boolean, default=False)
+    # null with muted = muted until turned back on
+    muted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
     # receipt high-water marks: read/delivered up to this message id (cheap group receipts)
     last_read_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
     last_delivered_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
     unread_count: Mapped[int] = mapped_column(Integer, default=0)
+    # delete-for-you: messages up to this id are hidden from this user (0 = an empty chat)
+    cleared_up_to_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
     joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

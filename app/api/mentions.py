@@ -21,7 +21,7 @@ from app.services.affinity import decayed_score_sql
 from app.schemas.review import MentionSuggestion, MentionSuggestionsResponse
 from app.search.fts import search_users
 from app.search.meili import MeiliError
-from app.services.relationships import is_blocked_either
+from app.services.relationships import hidden_user_ids
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +66,10 @@ async def mention_suggestions(
             order = {uid: i for i, uid in enumerate(ids)}
             users = sorted(rows, key=lambda u: order.get(u.id, len(ids)))
 
+    hidden = await hidden_user_ids(db, current_user.id)
     out = []
     for u in users:
-        if u.id == current_user.id:
-            continue
-        if await is_blocked_either(db, current_user.id, u.id):
+        if u.id == current_user.id or u.id in hidden:
             continue
         out.append(MentionSuggestion.model_validate(u))
     return MentionSuggestionsResponse(items=out)

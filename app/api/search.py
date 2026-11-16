@@ -12,22 +12,30 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.reviews import build_review_response
-from app.core.cache import cache_public
+from app.api.auth import get_current_user_optional
+from app.core.cache import cache_private, cache_public
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.schemas.common import ArtistSummary, EventSeriesSummary, EventSummary, SongSummary
+from app.models.user import User
+from app.schemas.common import (
+    ArtistSummary, EventSeriesSummary, EventSummary, MusicVideoSummary, PerformanceSummary,
+    ProjectSummary, SongSummary,
+)
 from app.schemas.review import ReviewResponse
 from app.schemas.search import MusicSearchItem, SearchPage, UserSearchResult
 from app.search import fts
 from app.search.meili import MeiliError
 from app.services import search as search_svc
 from app.services.catalog import builders
+from app.services.relationships import hidden_user_ids
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/search", tags=["search"])
 
 _cache = [Depends(cache_public()), Depends(rate_limit(30, 60, "search"))]
+# people and posts leave out whoever the viewer blocked/muted (or was blocked by), so per-user
+_per_user = [Depends(cache_private), Depends(rate_limit(30, 60, "search"))]
 
 
 def _page(items: list, limit: int, offset: int, has_more: bool) -> SearchPage:
@@ -73,11 +81,12 @@ async def search_music(
     return _page(items, limit, offset, has_more)
 
 
-@router.get("/reviews", response_model=SearchPage[ReviewResponse], dependencies=_cache)
+@router.get("/reviews", response_model=SearchPage[ReviewResponse], dependencies=_per_user)
 async def search_reviews(
     q: str = Depends(_q),
     limit: int = Depends(_limit),
     offset: int = Depends(_offset),
+    viewer: User | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ):
     """Posts and reviews by their text, author name, sub-rating topics/notes, and (for a
@@ -87,15 +96,17 @@ async def search_reviews(
     except MeiliError as exc:
         raise _unavailable(exc)
     has_more = len(rows) > limit
-    items = [await build_review_response(db, r) for r in rows[:limit]]
+    hidden = await hidden_user_ids(db, viewer.id if viewer else None)
+    items = [await build_review_response(db, r, viewer) for r in rows[:limit] if r.user_id not in hidden]
     return _page(items, limit, offset, has_more)
 
 
-@router.get("/users", response_model=SearchPage[UserSearchResult], dependencies=_cache)
+@router.get("/users", response_model=SearchPage[UserSearchResult], dependencies=_per_user)
 async def search_users(
     q: str = Depends(_q),
     limit: int = Depends(_limit),
     offset: int = Depends(_offset),
+    viewer: User | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ):
     """Users by username and display name."""
@@ -104,7 +115,8 @@ async def search_users(
     except MeiliError as exc:
         raise _unavailable(exc)
     has_more = len(rows) > limit
-    items = [UserSearchResult.model_validate(u) for u in rows[:limit]]
+    hidden = await hidden_user_ids(db, viewer.id if viewer else None)
+    items = [UserSearchResult.model_validate(u) for u in rows[:limit] if u.id not in hidden]
     return _page(items, limit, offset, has_more)
 
 
@@ -125,6 +137,55 @@ async def search_songs(
     has_more = len(rows) > limit
     items = await builders.song_summaries(db, rows[:limit])
     return _page(items, limit, offset, has_more)
+
+
+@router.get("/projects", response_model=SearchPage[ProjectSummary], dependencies=_cache)
+async def search_projects(
+    q: str = Depends(_q),
+    limit: int = Depends(_limit),
+    offset: int = Depends(_offset),
+    db: AsyncSession = Depends(get_db),
+):
+    """Albums, EPs and singles by title + artist names (picking profile favourites)."""
+    try:
+        rows = await fts.search_albums(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
+    has_more = len(rows) > limit
+    items = await builders.project_summaries(db, rows[:limit], enrich=False)
+    return _page(items, limit, offset, has_more)
+
+
+@router.get("/music-videos", response_model=SearchPage[MusicVideoSummary], dependencies=_cache)
+async def search_music_videos(
+    q: str = Depends(_q),
+    limit: int = Depends(_limit),
+    offset: int = Depends(_offset),
+    db: AsyncSession = Depends(get_db),
+):
+    """Music videos by title (picking profile favourites)."""
+    try:
+        rows = await fts.search_music_videos(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
+    has_more = len(rows) > limit
+    return _page(builders.music_video_summaries(rows[:limit]), limit, offset, has_more)
+
+
+@router.get("/performances", response_model=SearchPage[PerformanceSummary], dependencies=_cache)
+async def search_performances(
+    q: str = Depends(_q),
+    limit: int = Depends(_limit),
+    offset: int = Depends(_offset),
+    db: AsyncSession = Depends(get_db),
+):
+    """Performances by title (picking profile favourites)."""
+    try:
+        rows = await fts.search_performances(db, q, limit=limit + 1, offset=offset)
+    except MeiliError as exc:
+        raise _unavailable(exc)
+    has_more = len(rows) > limit
+    return _page(builders.performance_summaries(rows[:limit]), limit, offset, has_more)
 
 
 @router.get("/artists", response_model=SearchPage[ArtistSummary], dependencies=_cache)

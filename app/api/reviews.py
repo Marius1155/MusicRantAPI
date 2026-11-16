@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +48,7 @@ from app.services.affinity import bump_user_affinity
 from app.services.mentions import sync_review_mentions
 from app.services.counters import bump_review_counter
 from app.services.popularity import hot_score
-from app.services.relationships import is_blocked_either
+from app.services.relationships import hidden_user_ids_select, is_blocked_either
 from app.workers.feed_tasks import (
     enqueue_affinity_cache_sync, enqueue_artist_affinity_update,
     enqueue_fanout_network_like, enqueue_fanout_post,
@@ -1000,6 +1000,9 @@ async def get_review(
     review = await db.get(Review, review_id)
     if review is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    # a muted author's post still opens when asked for directly; a blocked one doesn't
+    if viewer is not None and review.user_id != viewer.id and await is_blocked_either(db, viewer.id, review.user_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
     return await build_review_response(db, review, viewer)
 
 
@@ -1025,6 +1028,8 @@ async def review_replies(
     target = await db.get(Review, target_id)
     op_author_id = target.user_id if target is not None else None
     base = Review.parent_id == target_id
+    if viewer is not None:
+        base = and_(base, Review.user_id.not_in(hidden_user_ids_select(viewer.id)))
 
     if sort == "top":
         cand = (await db.execute(
@@ -1186,6 +1191,8 @@ async def object_reviews(
         if topic_max_stars is not None:
             sub.append(SubReview.stars <= topic_max_stars)
         conds.append(exists().where(*sub))
+    if viewer is not None:
+        conds.append(Review.user_id.not_in(hidden_user_ids_select(viewer.id)))
     if following_only:
         if viewer is None:
             return ObjectReviewsResponse(items=[], next_cursor=None)

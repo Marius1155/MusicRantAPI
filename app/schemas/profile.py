@@ -6,7 +6,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator, model_validato
 
 from app.models.user import MentionPolicy
 from app.schemas.auth import _normalize_display_name, _normalize_username
-from app.schemas.common import Colors12
+from app.schemas.common import Colors12, OrderingObject
 from app.schemas.review import ReviewResponse
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -205,6 +205,23 @@ class CustomColorsRequest(BaseModel):
         return {c: getattr(self, c) for c in comps if getattr(self, c)}
 
 
+class FavoriteItem(BaseModel):
+    object_id: int
+    rank: int  # 1 = their number one
+    object: OrderingObject
+
+
+class FavoriteCategory(BaseModel):
+    """One category of a user's profile favourites, in rank order."""
+    content_type: str
+    items: list[FavoriteItem]
+
+
+class SetFavoritesRequest(BaseModel):
+    """The whole category, in rank order (first = number one). Empty clears it."""
+    object_ids: list[int] = Field(max_length=50)
+
+
 class PublicProfileResponse(BaseModel):
     """A user's profile as seen by someone else (or logged out). Colors are the effective
     theme (custom if the user is DEAFENING + customized, else the app palette)."""
@@ -231,6 +248,8 @@ class PublicProfileResponse(BaseModel):
     pinned: list[ReviewResponse] = []
     # DEAFENING profile design (null for everyone else, and for a lapsed subscriber).
     design: dict | None = None
+    # Non-empty favourites categories only, in display order.
+    favorites: list[FavoriteCategory] = []
 
 
 DEFAULT_QUICK_REACTIONS = ["❤️", "😂", "👍", "😮", "😢", "🔥"]

@@ -9,10 +9,10 @@ high-water marks, so group "seen by N" is a cheap count.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +33,25 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def is_muted(p: ConversationParticipant) -> bool:
+    """Muted, and a timed mute hasn't run out."""
+    return p.muted and (p.muted_until is None or p.muted_until > _now())
+
+
 # Lookups
+
+def clear_for(p: ConversationParticipant, conv: Conversation) -> None:
+    """Delete for you: hide everything so far. The chat leaves the inbox until a new message."""
+    p.cleared_up_to_message_id = conv.latest_message_id or 0
+    p.unread_count = 0
+
+
+def visible_to(p: ConversationParticipant):
+    """Filter for the messages this participant hasn't cleared."""
+    if p.cleared_up_to_message_id is None:
+        return true()
+    return Message.id > p.cleared_up_to_message_id
+
 
 async def get_participant(db: AsyncSession, conv_id: int, user_id: int) -> ConversationParticipant | None:
     return await db.scalar(
@@ -419,6 +437,9 @@ async def edit_message(db: AsyncSession, message: Message, user: User, text: str
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only edit your own messages.")
     if message.is_deleted or message.message_type != MessageType.TEXT:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This message can't be edited.")
+    if _now() - message.time > timedelta(minutes=settings.MESSAGE_EDIT_WINDOW_MINUTES):
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            f"Messages can only be edited for {settings.MESSAGE_EDIT_WINDOW_MINUTES} minutes after sending.")
     if not text.strip():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "A text message needs text.")
     if len(text) > settings.MESSAGE_TEXT_MAX:
@@ -536,7 +557,7 @@ async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: Use
             logger.warning("message realtime publish failed for user %s", p.user_id, exc_info=True)
         if p.user_id == sender.id:
             continue
-        if push_preview is None or p.muted:
+        if push_preview is None or is_muted(p):
             continue
         # The message is already committed when this runs, so a failure from here on must not
         # reach the sender as an error: that made clients retry messages that had been sent.

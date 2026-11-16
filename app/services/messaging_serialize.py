@@ -12,6 +12,7 @@ from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageReaction, MessageType, MessageView,
 )
 from app.models.user import User
+from app.services.messaging import is_muted
 from app.services.profile_colors import effective_theme_colors
 from app.services.share import hydrate_shared
 from app.utils.colors import COLOR_FIELDS
@@ -158,7 +159,8 @@ async def serialize_conversations(
             "latest_message_sender_id": c.latest_message_sender_id,
             "latest_message_time": c.latest_message_time,
             "last_activity_at": c.last_activity_at,
-            "unread_count": me.unread_count, "muted": me.muted,
+            "unread_count": me.unread_count, "muted": is_muted(me),
+            "muted_until": me.muted_until if is_muted(me) else None,
             "accepted": me.accepted, "role": me.role.value,
         })
     return out

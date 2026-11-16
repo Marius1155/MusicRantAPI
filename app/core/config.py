@@ -251,8 +251,10 @@ class Settings(BaseSettings):
     REVIEW_RANK_CANDIDATES: int = 300           # popularity-window size re-ranked in-app per page
     REVIEW_HISTORY_MAX: int = 50                # versions returned by /reviews/{id}/history
     PINNED_REVIEWS_CAP: int = 5                  # max posts/reviews a user can pin to their profile
+    FAVORITES_PER_TYPE: int = 10                 # profile favourites per category (artists, albums, ...)
     # Messaging
     MESSAGE_TEXT_MAX: int = 5000
+    MESSAGE_EDIT_WINDOW_MINUTES: int = 15
     MESSAGE_IMAGE_MAX_DIM: int = 2048
     MESSAGE_VIDEO_MAX_DIM: int = 1280
     MESSAGE_VIDEO_MAX_SECONDS: int = 60

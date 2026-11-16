@@ -4,6 +4,7 @@ group management. Real-time sends also come over the WebSocket (app/ws.py), whic
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -30,7 +31,7 @@ from app.schemas.messaging import (
     SharedLink,
     MediaAccessResponse,
     AddMembersRequest, ConversationDetail, ConversationsResponse,
-    CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest,
+    CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest, MuteRequest,
     MessageHistoryResponse, MessageResponse, ParticipantOut, ReactionRequest,
     SendMessageRequest, ShareRequest, ShareResponse, ShareResult, StartDMRequest,
     UpdateGroupRequest, UserMini,
@@ -167,6 +168,11 @@ async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
         ConversationParticipant.left_at.is_(None),
         ConversationParticipant.accepted.is_(not requests),
         or_(Conversation.is_group.is_(True), ~blocked_dm),
+        # deleted-for-you chats stay hidden until something new arrives
+        or_(
+            ConversationParticipant.cleared_up_to_message_id.is_(None),
+            Conversation.latest_message_id > ConversationParticipant.cleared_up_to_message_id,
+        ),
     ]
     stmt = (
         select(ConversationParticipant, Conversation)
@@ -176,7 +182,6 @@ async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
         .limit(limit + 1)
     )
     if cursor:
-        from datetime import datetime
         stmt = stmt.where(Conversation.last_activity_at < datetime.fromisoformat(cursor))
     rows = (await db.execute(stmt)).all()
     has_more = len(rows) > limit
@@ -298,12 +303,35 @@ async def decline_request(conv_id: int, current_user: User = Depends(get_current
     await db.commit()
 
 
+# Delete for you
+
+@router.delete("/conversations/{conv_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_conversation(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Delete for you: your copy of the history goes, everyone else's stays. A group is also left."""
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    p = await svc.require_member(db, conv_id, current_user.id)
+    svc.clear_for(p, conv)
+    await db.commit()
+    if conv.is_group:
+        await remove_member(conv_id, current_user.id, current_user=current_user, db=db)
+
+
 # Mute
 
 @router.put("/conversations/{conv_id}/mute", status_code=status.HTTP_204_NO_CONTENT)
-async def mute_conversation(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def mute_conversation(
+    conv_id: int, body: MuteRequest | None = None,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """No body (old builds) or minutes=null mutes until unmuted."""
     p = await svc.require_member(db, conv_id, current_user.id)
     p.muted = True
+    minutes = body.minutes if body else None
+    p.muted_until = datetime.now(timezone.utc) + timedelta(minutes=minutes) if minutes else None
     await db.commit()
 
 
@@ -311,6 +339,7 @@ async def mute_conversation(conv_id: int, current_user: User = Depends(get_curre
 async def unmute_conversation(conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     p = await svc.require_member(db, conv_id, current_user.id)
     p.muted = False
+    p.muted_until = None
     await db.commit()
 
 
@@ -325,9 +354,9 @@ async def message_history(
     db: AsyncSession = Depends(get_db),
 ):
     """Most-recent-first page of messages; pass the last item's id as cursor to load older."""
-    await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_member(db, conv_id, current_user.id)
     stmt = (
-        select(Message).where(Message.conversation_id == conv_id)
+        select(Message).where(Message.conversation_id == conv_id, svc.visible_to(p))
         .order_by(Message.id.desc()).limit(limit + 1)
     )
     if cursor is not None:
@@ -356,10 +385,11 @@ async def conversation_media(
     message keeps its row but loses its media, so those are filtered out rather than shown as
     gaps in the grid.
     """
-    await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_member(db, conv_id, current_user.id)
     stmt = (
         select(Message).where(
             Message.conversation_id == conv_id,
+            svc.visible_to(p),
             Message.message_type.in_([MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF]),
             Message.is_deleted.is_(False),
             Message.media_url.is_not(None),
@@ -418,10 +448,11 @@ async def conversation_links(
     Matching is done in SQL so paging stays honest: filtering after the fetch would return
     short pages whenever a batch happened to contain no links.
     """
-    await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_member(db, conv_id, current_user.id)
     stmt = (
         select(Message).where(
             Message.conversation_id == conv_id,
+            svc.visible_to(p),
             Message.is_deleted.is_(False),
             Message.text.is_not(None),
             Message.text.op("~*")(r"https?://"),

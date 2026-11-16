@@ -53,6 +53,7 @@ from app.schemas.profile import (
     CustomColorsRequest,
     DeleteAccountRequest,
     DeviceResponse,
+    FavoriteCategory,
     FcmTokenRequest,
     PinReorderRequest,
     ProfilePostItem,
@@ -60,6 +61,7 @@ from app.schemas.profile import (
     ProfileRepliesResponse,
     ProfileResponse,
     PublicProfileResponse,
+    SetFavoritesRequest,
     UpdateProfileRequest,
     ConfirmImageRequest,
     ImageUploadRequest,
@@ -68,6 +70,7 @@ from app.schemas.profile import (
     UserSettingsResponse,
     VerifyEmailChangeRequest,
 )
+from app.services import favorites as favorites_svc
 from app.services import media_uploads
 from app.services.profile_design import validate_design
 from app.services.notifications import get_or_create_settings
@@ -594,6 +597,20 @@ async def reorder_pinned(
     await db.commit()
 
 
+# Profile favourites
+
+@router.put("/me/favorites/{content_type}", response_model=FavoriteCategory)
+async def set_my_favorites(
+    content_type: str,
+    data: SetFavoritesRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Replace one favourites category (artists, projects, songs, music_videos,
+    performance_videos, covers, events) with the given ids, in rank order."""
+    return await favorites_svc.set_favorites(db, current_user.id, content_type, data.object_ids)
+
+
 # Public profile + a user's posts/replies
 
 def _colors12(user: User, prefix: str) -> Colors12:
@@ -640,6 +657,7 @@ async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> 
         is_muted=other and await is_muting(db, viewer.id, user.id),
         pinned=await _pinned_responses(db, user.id, viewer),
         design=user.profile_design if user.subscription_tier == SubscriptionTier.PRO else None,
+        favorites=await favorites_svc.favorites_for(db, user.id),
     )
 
 

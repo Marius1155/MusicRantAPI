@@ -16,5 +16,5 @@ from app.models.social import (  # noqa
 )
 from app.models.tasks import ImportState, UnresolvedImportTask  # noqa
 from app.models.user import (  # noqa
-    PinnedReview, SearchHistory, User, UserBlock, UserMute, UserSettings,
+    PinnedReview, ProfileFavorite, SearchHistory, User, UserBlock, UserMute, UserSettings,
 )

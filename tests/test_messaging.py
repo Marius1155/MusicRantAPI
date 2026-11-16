@@ -1,12 +1,12 @@
 """Messaging unit tests: the pure helpers (channel keys, preview text, serialization
 scrub). DB/Redis/WS-bound flows are left for an integration run, matching the other suites.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from app.core import realtime
 from app.models.messaging import MessageType
-from app.services.messaging import message_preview
+from app.services.messaging import clear_for, is_muted, message_preview, visible_to
 from app.services.messaging_serialize import _message_dict, _reply_preview
 
 NOW = datetime(2026, 6, 15, tzinfo=timezone.utc)
@@ -250,3 +250,22 @@ def test_an_event_line_is_context_not_unread(monkeypatch):
     assert msg.system_event["target_names"] == ["u6"]
     assert conv.latest_message_text == "Ana added u6"
     assert db.executed == []  # no unread_count update
+
+
+def test_is_muted_respects_timed_mutes():
+    now = datetime.now(timezone.utc)
+    assert is_muted(SimpleNamespace(muted=True, muted_until=None))
+    assert is_muted(SimpleNamespace(muted=True, muted_until=now + timedelta(hours=1)))
+    assert not is_muted(SimpleNamespace(muted=True, muted_until=now - timedelta(minutes=1)))
+    assert not is_muted(SimpleNamespace(muted=False, muted_until=None))
+
+
+def test_clear_for_hides_history_so_far():
+    p = SimpleNamespace(cleared_up_to_message_id=None, unread_count=4)
+    assert str(visible_to(p)) == "true"
+    clear_for(p, SimpleNamespace(latest_message_id=120))
+    assert p.cleared_up_to_message_id == 120 and p.unread_count == 0
+    assert "messages.id >" in str(visible_to(p))
+    # an empty chat still records the clear, so it stays out of the inbox
+    clear_for(p, SimpleNamespace(latest_message_id=None))
+    assert p.cleared_up_to_message_id == 0

@@ -13,7 +13,7 @@ from app.models.user import User, UserBlock, UserMute, user_follows
 from app.schemas.notification import RelationshipListResponse, UserSummary
 from app.schemas.profile import ConnectionsResponse, ConnectionUser
 from app.services.counters import bump_follow_counts
-from app.services.relationships import is_blocked_either
+from app.services.relationships import hidden_user_ids_select, is_blocked_either
 from app.workers.notification_tasks import enqueue_follow_notification
 
 router = APIRouter(prefix="/users", tags=["relationships"])
@@ -91,7 +91,7 @@ async def _connections(
         select(User, viewer_follows.label("is_following"))
         .join(user_follows, listed_is == User.id)
         .outerjoin(vf, and_(vf.c.follower_id == viewer_id, vf.c.followed_id == User.id))
-        .where(anchor_is == anchor_id, User.is_active.is_(True))
+        .where(anchor_is == anchor_id, User.is_active.is_(True), User.id.not_in(hidden_user_ids_select(viewer_id)))
         .order_by(viewer_follows.desc(), User.username)
         .limit(limit + 1).offset(offset)
     )).all()

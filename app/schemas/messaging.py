@@ -63,6 +63,11 @@ class UpdateGroupRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
 
 
+class MuteRequest(BaseModel):
+    # None = until unmuted
+    minutes: int | None = Field(None, ge=1, le=60 * 24 * 365)
+
+
 class MarkReadRequest(BaseModel):
     up_to_message_id: int
 
@@ -190,6 +195,7 @@ class ConversationSummary(Colors12):
     last_activity_at: datetime | None
     unread_count: int
     muted: bool
+    muted_until: datetime | None = None
     accepted: bool
     role: str
 
