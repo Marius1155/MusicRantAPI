@@ -14,13 +14,18 @@ Needs AWS credentials (it calls GetSecretValue), which the taskdefs cannot be co
 generated without anyway.
 """
 import json
+import os
 import pathlib
 import subprocess
 
 ACCOUNT = "314415809566"
 REGION = "eu-central-1"
 SECRET_ARN = "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU"
-IMAGE = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/musicrant:latest"
+# The deploy passes the commit it just built, so each task definition revision names one
+# exact image: a rollback is "point the service at the previous revision", and a task that
+# restarts mid-deploy cannot pick up a newer image than its siblings. Local runs get latest.
+IMAGE_TAG = os.environ.get("IMAGE_TAG", "latest")
+IMAGE = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/musicrant:{IMAGE_TAG}"
 EXEC_ROLE = f"arn:aws:iam::{ACCOUNT}:role/musicrant-ecs-execution"
 TASK_ROLE = f"arn:aws:iam::{ACCOUNT}:role/musicrant-ecs-task"
 

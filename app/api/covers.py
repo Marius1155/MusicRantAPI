@@ -205,6 +205,9 @@ async def approve_cover(
     db: AsyncSession = Depends(get_db),
 ):
     cover = await _get_pending(cover_id, db)
+    if cover.status == CoverStatus.DISAPPROVED:
+        # Its file was deleted when it was turned down; approving it would put a dead image live.
+        raise HTTPException(status.HTTP_409_CONFLICT, "That cover was rejected and its image is gone.")
     cover.status = CoverStatus.APPROVED
     moderation.log_action(db, admin.id, "cover.approve", "covers", cover.id)
     await db.commit()
@@ -227,6 +230,9 @@ async def disapprove_cover(
 ):
     """Reject a cover: delete the Cloudinary asset, keep the row for the record."""
     cover = await _get_pending(cover_id, db)
+    if cover.added_by_id is None:
+        # An imported cover is the album's own artwork, not a submission to turn down.
+        raise HTTPException(status.HTTP_409_CONFLICT, "Imported covers can't be rejected here.")
     if cover.public_id:
         await s3_media.delete_media(cover.public_id)
     cover.status = CoverStatus.DISAPPROVED

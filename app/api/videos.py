@@ -230,6 +230,7 @@ async def create_performance(
     title = f"{_join_names(artist_names)} performing {_join_names(song_titles)}"
     if event is not None:
         title = f"{title} ({event.name})"
+    title = title[:500]  # the column's width; many performers and songs can run past it
 
     pv = PerformanceVideo(
         youtube_id=data.youtube_id,
@@ -294,7 +295,7 @@ async def music_video_detail(mv_id: int, db: AsyncSession = Depends(get_db)):
 async def music_video_projects(
     mv_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_mv_projects(db, mv_id, limit=limit, offset=offset)
@@ -308,7 +309,7 @@ async def music_video_projects(
 async def music_video_related(
     mv_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_mv_related_music_videos(db, mv_id, limit=limit, offset=offset)
@@ -330,7 +331,7 @@ async def performance_detail(pv_id: int, db: AsyncSession = Depends(get_db)):
 async def performance_projects(
     pv_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_perf_projects(db, pv_id, limit=limit, offset=offset)
@@ -344,7 +345,7 @@ async def performance_projects(
 async def performance_related(
     pv_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_perf_related_performances(db, pv_id, limit=limit, offset=offset)

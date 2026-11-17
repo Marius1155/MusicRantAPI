@@ -7,6 +7,7 @@ uses EMAIL_HEADER_IMAGE_URL if set, else a CSS gradient over a solid #58ACC1.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from html import escape
 
 BRAND_NAME = "MusicRANT"
 EMAIL_LOGO_URL = ""          # optional hosted wordmark PNG; empty = text wordmark
@@ -123,8 +124,8 @@ def security_alert_email(title: str, detail: str) -> tuple[str, str, str]:
     """Return (subject, html, text) for a security-alert notification."""
     subject = f"{BRAND_NAME} security alert: {title}"
     body = f"""\
-<h1 style="margin:0 0 12px;font-family:{_FONT_TITLE};font-size:24px;color:{_TEXT};">{title}</h1>
-<p style="margin:0 0 20px;color:{_TEXT};font-family:{_FONT_BODY};">{detail}</p>
+<h1 style="margin:0 0 12px;font-family:{_FONT_TITLE};font-size:24px;color:{_TEXT};">{escape(title)}</h1>
+<p style="margin:0 0 20px;color:{_TEXT};font-family:{_FONT_BODY};">{escape(detail)}</p>
 <p style="margin:0;color:{_MUTED};font-size:14px;font-family:{_FONT_BODY};">If this was you, no action is needed. If it wasn't, reset your password immediately and contact support — your account may be compromised.</p>"""
     text = f"{title}\n\n{detail}\n\nIf this wasn't you, reset your password immediately."
     return subject, _shell(body, preheader=title), text

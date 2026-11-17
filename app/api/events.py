@@ -43,7 +43,12 @@ _cache = [Depends(cache_detail())]
 
 # Create (subscribers)
 
-@router.post("/event-series", response_model=EventSeriesResponse, status_code=status.HTTP_201_CREATED)
+# New catalog rows go live unreviewed, so creation is paced per user.
+_create_limit = [Depends(rate_limit(30, 3600, "eventcreate"))]
+
+
+@router.post("/event-series", response_model=EventSeriesResponse, status_code=status.HTTP_201_CREATED,
+             dependencies=_create_limit)
 async def create_series(
     data: EventSeriesCreateRequest,
     current_user: User = Depends(require_premium),
@@ -56,7 +61,8 @@ async def create_series(
     return series
 
 
-@router.post("/events", response_model=EventResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/events", response_model=EventResponse, status_code=status.HTTP_201_CREATED,
+             dependencies=_create_limit)
 async def create_new_event(
     data: EventCreateRequest,
     current_user: User = Depends(require_premium),
@@ -157,7 +163,7 @@ async def confirm_series_image(
 async def popular_events(
     exclude: int | None = None,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     """Most popular events overall (the 'other popular events' rail)."""
@@ -176,7 +182,7 @@ async def event_detail(event_id: int, db: AsyncSession = Depends(get_db)):
 async def event_songs(
     event_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_event_songs(db, event_id, limit=limit, offset=offset)
@@ -186,7 +192,7 @@ async def event_songs(
 async def event_artists(
     event_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_event_artists(db, event_id, limit=limit, offset=offset)
@@ -200,7 +206,7 @@ async def event_artists(
 async def event_performances(
     event_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_event_performances(db, event_id, limit=limit, offset=offset)
@@ -210,7 +216,7 @@ async def event_performances(
 async def popular_event_series(
     exclude: int | None = None,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     """Most popular event series overall (ranked by star average)."""
@@ -236,7 +242,7 @@ async def event_series_events(
     series_id: int,
     exclude: int | None = None,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_series_events(
@@ -252,7 +258,7 @@ async def event_series_events(
 async def event_series_performances(
     series_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_series_performances(db, series_id, limit=limit, offset=offset)

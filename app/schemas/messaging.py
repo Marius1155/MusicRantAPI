@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.utils.links import require_giphy_url
 
 from app.schemas.common import (
     ArtistSummary, Colors12, CoverRef, EventSeriesSummary, EventSummary, MusicVideoSummary,
@@ -16,12 +18,12 @@ from app.schemas.common import (
 # Requests
 
 class StartDMRequest(BaseModel):
-    user_id: int
+    user_id: int = Field(ge=1)
 
 
 class CreateGroupRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    member_ids: list[int] = Field(min_length=1)
+    member_ids: list[int] = Field(min_length=1, max_length=250)
 
 
 class SendMessageRequest(BaseModel):
@@ -30,9 +32,14 @@ class SendMessageRequest(BaseModel):
     media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
     video_job: int | None = None          # VIDEO: a finished job from POST /videos (preferred)
     sha256: str | None = Field(default=None, max_length=64)  # content hash, for reuse
-    gif_url: str | None = None            # Giphy URL for a GIF (hot-linked, nothing stored)
-    width: int = 0
-    height: int = 0
+    gif_url: str | None = Field(default=None, max_length=500)  # Giphy URL (hot-linked, nothing stored)
+    width: int = Field(default=0, ge=0, le=10000)
+    height: int = Field(default=0, ge=0, le=10000)
+
+    @field_validator("gif_url")
+    @classmethod
+    def _giphy_only(cls, v: str | None) -> str | None:
+        return require_giphy_url(v) if v else v
     replying_to_id: int | None = None
     client_msg_id: str | None = Field(default=None, max_length=64)
     # IMAGE/VIDEO only: each recipient may open it this many times (1 or 2); None = keep in chat.
@@ -56,7 +63,7 @@ class MediaUploadRequest(BaseModel):
 
 
 class AddMembersRequest(BaseModel):
-    user_ids: list[int] = Field(min_length=1)
+    user_ids: list[int] = Field(min_length=1, max_length=250)
 
 
 class UpdateGroupRequest(BaseModel):
@@ -69,7 +76,7 @@ class MuteRequest(BaseModel):
 
 
 class MarkReadRequest(BaseModel):
-    up_to_message_id: int
+    up_to_message_id: int = Field(ge=1, le=2**62)
 
 
 class ShareRequest(BaseModel):

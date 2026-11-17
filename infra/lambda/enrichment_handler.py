@@ -19,9 +19,9 @@ import logging
 from app.core.database import dispose_engines
 from app.core.redis import dispose_redis
 from app.integrations.apple_music import AppleRateLimited
-from app.integrations.cloudinary_uploads import CloudinaryError
 from app.imports.musicbrainz.covers import CoverUploadError
 from app.services.artist_photo import AppleThrottled, run_artist_photo_enrichment
+from app.services.media_uploads import RemoteFetchError
 from app.workers.apple_tasks import (
     _Throttled,
     _enrich_album_async,
@@ -33,7 +33,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 # Exceptions that mean "not now, try again" -> let SQS redeliver.
-_RETRYABLE = (_Throttled, AppleThrottled, AppleRateLimited, CoverUploadError, CloudinaryError)
+_RETRYABLE = (_Throttled, AppleThrottled, AppleRateLimited, CoverUploadError, RemoteFetchError)
 
 
 async def _dispatch(task: str, object_id: int) -> None:

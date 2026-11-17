@@ -69,6 +69,21 @@ app = FastAPI(
 )
 
 
+# Nothing is uploaded through the API (media goes straight to S3), so no request needs a body
+# anywhere near this. Without a cap a few 100MB JSON posts are enough to run a 1GB task out
+# of memory. A body sent without Content-Length (chunked) is not covered; Cloudflare
+# buffers requests and sets the header.
+MAX_BODY_BYTES = 1_000_000
+
+
+@app.middleware("http")
+async def limit_body_size(request: Request, call_next):
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def default_no_store(request: Request, call_next):
     """Anything that didn't choose its own caching (every per-user endpoint) is marked
@@ -84,8 +99,11 @@ async def log_validation_errors(request: Request, exc: RequestValidationError):
     """A 422 from schema validation is otherwise invisible: the access log shows the status
     and nothing about which field was wrong. Usually it means a client build predates the
     endpoint it is calling."""
-    logger.warning("422 on %s %s: %s", request.method, request.url.path, exc.errors())
-    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+    # Pydantic echoes the rejected value as `input` (and inside `ctx`). On an auth route that
+    # is a password or a code, so neither the log nor the response carries it.
+    errors = [{k: v for k, v in e.items() if k not in ("input", "ctx", "url")} for e in exc.errors()]
+    logger.warning("422 on %s %s: %s", request.method, request.url.path, errors)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 @app.get("/health", include_in_schema=False)

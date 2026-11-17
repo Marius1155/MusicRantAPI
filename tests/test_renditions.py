@@ -5,6 +5,7 @@ import pytest
 from PIL import Image
 
 from app.services.renditions import (
+    _load,
     ImageRejected,
     LADDER,
     ROLE_MAX,
@@ -174,3 +175,12 @@ def test_png_with_alpha_is_accepted():
     image.save(buf, "PNG")
     result = generate(buf.getvalue(), "avatar")
     assert [r.width for r in result.renditions] == [128, 256, 512]
+
+
+def test_formats_no_phone_sends_are_refused():
+    """A GIF or TIFF is a real image, but only the decoders we need get to parse uploads."""
+    for fmt in ("GIF", "TIFF", "BMP"):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), "red").save(buf, format=fmt)
+        with pytest.raises(ImageRejected):
+            _load(buf.getvalue())

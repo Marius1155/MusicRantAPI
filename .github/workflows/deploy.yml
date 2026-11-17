@@ -72,6 +72,8 @@ jobs:
       # make_taskdef.py reads the key list from Secrets Manager, so this picks up anything
       # added in the console with no code change.
       - name: Register task definitions and redeploy
+        env:
+          IMAGE_TAG: ${{ github.sha }}
         run: |
           set -euo pipefail
           python3 infra/ecs/make_taskdef.py

@@ -17,6 +17,8 @@ review_likes = Table(
     Base.metadata,
     Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
     Column("review_id", Integer, ForeignKey("reviews.id", ondelete="CASCADE"), primary_key=True),
+    # the key leads on user_id, so deleting a post needs this to find its likes
+    Index("ix_review_likes_review", "review_id"),
 )
 
 # Dislikes are no longer used; table kept dormant (no writes) to avoid a data migration.
@@ -25,6 +27,7 @@ review_dislikes = Table(
     Base.metadata,
     Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
     Column("review_id", Integer, ForeignKey("reviews.id", ondelete="CASCADE"), primary_key=True),
+    Index("ix_review_dislikes_review", "review_id"),
 )
 
 
@@ -90,6 +93,7 @@ class Notification(Base):
     __table_args__ = (
         Index("ix_notifications_recipient_unread", "recipient_id", "is_read"),
         Index("ix_notifications_recipient_created", "recipient_id", "created_at"),
+        Index("ix_notifications_recipient_updated", "recipient_id", "updated_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)

@@ -1,10 +1,19 @@
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, Field
 
 from app.models.event import EventType
 
+# These come back from the client on create, so they are checked like any other input: the
+# id goes into URLs we store and fetch, and the rest into fixed-width columns.
+YoutubeId = Annotated[str, Field(pattern=r"^[0-9A-Za-z_-]{11}$")]
+IsoDate = Annotated[str, Field(pattern=r"^(\d{4}-\d{2}-\d{2})?$")]
+DurationMs = Annotated[int, Field(ge=0, le=24 * 3600 * 1000)]
+IdList = Annotated[list[Annotated[int, Field(ge=1)]], Field(max_length=50)]
+
 
 class YoutubeResolveRequest(BaseModel):
-    url: str
+    url: str = Field(max_length=500)
 
 
 class YoutubeResolveResponse(BaseModel):
@@ -37,12 +46,12 @@ class _VideoColors(BaseModel):
 
 
 class MusicVideoCreateRequest(BaseModel):
-    youtube_id: str
-    youtube_url: str
-    title: str               # single song: the song's title; multi-song: user-edited
-    release_date: str
-    duration_ms: int
-    song_ids: list[int]
+    youtube_id: YoutubeId
+    youtube_url: str = Field(max_length=500)
+    title: str = Field(min_length=1, max_length=500)  # single song: its title; multi-song: user-edited
+    release_date: IsoDate
+    duration_ms: DurationMs
+    song_ids: IdList
 
 
 class MusicVideoResponse(_VideoColors):
@@ -58,21 +67,21 @@ class MusicVideoResponse(_VideoColors):
 
 
 class PerformanceCreateRequest(BaseModel):
-    youtube_id: str
-    youtube_url: str
-    release_date: str
-    duration_ms: int
-    song_ids: list[int]
-    artist_ids: list[int]    # the performers (may differ from the songs' artists)
+    youtube_id: YoutubeId
+    youtube_url: str = Field(max_length=500)
+    release_date: IsoDate
+    duration_ms: DurationMs
+    song_ids: IdList
+    artist_ids: IdList       # the performers (may differ from the songs' artists)
     # Event: attach to an existing one (event_id) or create one (event_name + optionally a
     # series via event_series_id or event_series_name). Omit all for a standalone performance.
     event_id: int | None = None
-    event_name: str | None = None
-    event_date: str | None = None
+    event_name: str | None = Field(default=None, max_length=255)
+    event_date: str | None = Field(default=None, max_length=10)
     event_type: EventType | None = None
-    event_location: str | None = None
+    event_location: str | None = Field(default=None, max_length=255)
     event_series_id: int | None = None
-    event_series_name: str | None = None
+    event_series_name: str | None = Field(default=None, max_length=255)
 
 
 class PerformanceResponse(_VideoColors):

@@ -1,0 +1,1442 @@
+[
+ {
+  "endpoint": "feed_page1",
+  "C": 1,
+  "rps": 5.060880929427677,
+  "ok": 51,
+  "p50": 193.54916700103786,
+  "p95": 317.5928959972225,
+  "p99": 337.5418540017563,
+  "codes": {
+   "200": 51
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 136.4756467843137,
+  "sql_per_req": 32.254901960784316,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 47,
+    "ms": 3355.9
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 46,
+    "ms": 489.1
+   },
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 36,
+    "ms": 164.0
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_page1",
+  "C": 8,
+  "rps": 27.52261297843262,
+  "ok": 286,
+  "p50": 282.78781300468836,
+  "p95": 606.0307607440336,
+  "p99": 844.6500499601808,
+  "codes": {
+   "200": 286
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 166.35301333916064,
+  "sql_per_req": 29.234265734265733,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 181,
+    "ms": 21591.8
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 178,
+    "ms": 3398.3
+   },
+   {
+    "q": "SELECT reviews.id FROM reviews WHERE reviews.user_id IN (SELECT user_affinity.user_b FROM user_affinity WHERE user_affinity.user_a = $1::INTEGER AND (user_affin",
+    "calls": 181,
+    "ms": 1173.4
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_page1",
+  "C": 32,
+  "rps": 41.34002466665705,
+  "ok": 445,
+  "p50": 633.4777500014752,
+  "p95": 1482.6691253925665,
+  "p99": 2090.231383478968,
+  "codes": {
+   "200": 445
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 99.68365554831443,
+  "sql_per_req": 26.44943820224719,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 117,
+    "ms": 14829.1
+   },
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews JOIN review_artists ON review_artists.review_id = reviews.id WHERE review_artists.artist_id = $1::INTEG",
+    "calls": 565,
+    "ms": 8039.7
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 117,
+    "ms": 2868.6
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_rebuild",
+  "C": 1,
+  "rps": 6.29337868404649,
+  "ok": 63,
+  "p50": 136.7971659929026,
+  "p95": 300.44912500015926,
+  "p99": 356.1282490490703,
+  "codes": {
+   "200": 63
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 104.43408684126986,
+  "sql_per_req": 35.46031746031746,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 63,
+    "ms": 2980.2
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 62,
+    "ms": 568.9
+   },
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews JOIN review_artists ON review_artists.review_id = reviews.id WHERE review_artists.artist_id = $1::INTEG",
+    "calls": 161,
+    "ms": 441.1
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_rebuild",
+  "C": 8,
+  "rps": 23.77670948363441,
+  "ok": 249,
+  "p50": 309.9862090020906,
+  "p95": 616.2142667948501,
+  "p99": 795.1846733258574,
+  "codes": {
+   "200": 249
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 174.65018782730908,
+  "sql_per_req": 34.04819277108434,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 249,
+    "ms": 19124.9
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 247,
+    "ms": 4296.7
+   },
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews JOIN review_artists ON review_artists.review_id = reviews.id WHERE review_artists.artist_id = $1::INTEG",
+    "calls": 232,
+    "ms": 2381.7
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_rebuild",
+  "C": 32,
+  "rps": 20.759201569316588,
+  "ok": 233,
+  "p50": 1452.8442500013625,
+  "p95": 2170.398899595602,
+  "p99": 2471.3947884418303,
+  "codes": {
+   "200": 233
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 260.176040995708,
+  "sql_per_req": 33.94849785407725,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews WHERE reviews.id IN (SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id IN (SEL",
+    "calls": 233,
+    "ms": 26745.7
+   },
+   {
+    "q": "SELECT reviews.id, reviews.date_created FROM reviews JOIN users ON users.id = reviews.user_id WHERE reviews.user_id IN (SELECT user_follows.followed_id FROM use",
+    "calls": 227,
+    "ms": 4963.4
+   },
+   {
+    "q": "SELECT reviews.id, reviews.popularity_score FROM reviews JOIN review_artists ON review_artists.review_id = reviews.id WHERE review_artists.artist_id = $1::INTEG",
+    "calls": 94,
+    "ms": 2230.2
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_following",
+  "C": 1,
+  "rps": 30.799013917198035,
+  "ok": 308,
+  "p50": 29.927999501524027,
+  "p95": 58.501137503480955,
+  "p99": 78.26851643476404,
+  "codes": {
+   "200": 308
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 12.129880233766238,
+  "sql_per_req": 21.983766233766232,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 308,
+    "ms": 1508.4
+   },
+   {
+    "q": "SELECT DISTINCT ON (project_songs.song_id) project_songs.song_id, projects.id FROM project_songs JOIN projects ON projects.id = project_songs.project_id WHERE p",
+    "calls": 57,
+    "ms": 111.2
+   },
+   {
+    "q": "SELECT song_artists.song_id, artists.id, artists.name FROM song_artists JOIN artists ON artists.id = song_artists.artist_id WHERE song_artists.song_id IN ($1::I",
+    "calls": 57,
+    "ms": 107.1
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_following",
+  "C": 8,
+  "rps": 119.34864875194538,
+  "ok": 1194,
+  "p50": 60.36939600016922,
+  "p95": 114.42029329773483,
+  "p99": 178.39682831967338,
+  "codes": {
+   "200": 1194
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 3.9007810912897787,
+  "sql_per_req": 22.060301507537687,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 1194,
+    "ms": 1989.7
+   },
+   {
+    "q": "SELECT reviews.repost_of_id FROM reviews WHERE reviews.repost_of_id IN ($2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER, $8::INTEGE",
+    "calls": 1194,
+    "ms": 127.1
+   },
+   {
+    "q": "SELECT review_likes.review_id FROM review_likes WHERE review_likes.user_id = $1::INTEGER AND review_likes.review_id IN ($2::INTEGER, $3::INTEGER, $4::INTEGER, $",
+    "calls": 1194,
+    "ms": 123.7
+   }
+  ]
+ },
+ {
+  "endpoint": "feed_following",
+  "C": 32,
+  "rps": 114.14080039349895,
+  "ok": 1176,
+  "p50": 266.17762499517994,
+  "p95": 475.1298230003158,
+  "p99": 644.9185002493323,
+  "codes": {
+   "200": 1176
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.601920268707485,
+  "sql_per_req": 22.090986394557824,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 1176,
+    "ms": 1240.4
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1353,
+    "ms": 119.4
+   },
+   {
+    "q": "SELECT reviews.repost_of_id FROM reviews WHERE reviews.repost_of_id IN ($2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER, $8::INTEGE",
+    "calls": 1176,
+    "ms": 112.4
+   }
+  ]
+ },
+ {
+  "endpoint": "profile",
+  "C": 1,
+  "rps": 141.5882947822294,
+  "ok": 1416,
+  "p50": 6.754708505468443,
+  "p95": 9.259676993679022,
+  "p99": 11.488349951105185,
+  "codes": {
+   "200": 1416
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.5530226384180793,
+  "sql_per_req": 13.0,
+  "top_sql": [
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_follows WHERE user_follows.follower_id = $1::INTEGER AND user_follows.followed_id = $2::INTEGER) AS anon_1",
+    "calls": 2832,
+    "ms": 418.0
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 2832,
+    "ms": 220.1
+   },
+   {
+    "q": "SELECT count(*) AS count_1 FROM reviews WHERE reviews.user_id = $1::INTEGER AND reviews.parent_id IS NULL AND reviews.repost_of_id IS NULL AND reviews.content_t",
+    "calls": 1416,
+    "ms": 112.5
+   }
+  ]
+ },
+ {
+  "endpoint": "profile",
+  "C": 8,
+  "rps": 342.3862692788402,
+  "ok": 3425,
+  "p50": 21.016749989939854,
+  "p95": 35.41745800175702,
+  "p99": 75.51519123546295,
+  "codes": {
+   "200": 3425
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.4113342563503657,
+  "sql_per_req": 13.011678832116788,
+  "top_sql": [
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_follows WHERE user_follows.follower_id = $1::INTEGER AND user_follows.followed_id = $2::INTEGER) AS anon_1",
+    "calls": 6850,
+    "ms": 575.4
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 6850,
+    "ms": 479.0
+   },
+   {
+    "q": "SELECT count(*) AS count_1 FROM reviews WHERE reviews.user_id = $1::INTEGER AND reviews.parent_id IS NULL AND reviews.repost_of_id IS NULL AND reviews.content_t",
+    "calls": 3425,
+    "ms": 262.4
+   }
+  ]
+ },
+ {
+  "endpoint": "profile",
+  "C": 32,
+  "rps": 340.8894809264198,
+  "ok": 3432,
+  "p50": 84.53431249654386,
+  "p95": 173.1070748464844,
+  "p99": 274.1740507993388,
+  "codes": {
+   "200": 3432
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.44739020775058336,
+  "sql_per_req": 13.005244755244755,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 6864,
+    "ms": 593.9
+   },
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_follows WHERE user_follows.follower_id = $1::INTEGER AND user_follows.followed_id = $2::INTEGER) AS anon_1",
+    "calls": 6864,
+    "ms": 490.2
+   },
+   {
+    "q": "SELECT count(*) AS count_1 FROM reviews WHERE reviews.user_id = $1::INTEGER AND reviews.parent_id IS NULL AND reviews.repost_of_id IS NULL AND reviews.content_t",
+    "calls": 3432,
+    "ms": 319.3
+   }
+  ]
+ },
+ {
+  "endpoint": "profile_posts",
+  "C": 1,
+  "rps": 26.67645669314289,
+  "ok": 267,
+  "p50": 35.68054101197049,
+  "p95": 59.840499800338876,
+  "p99": 70.99753594899083,
+  "codes": {
+   "200": 267
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 7.546407621722842,
+  "sql_per_req": 24.573033707865168,
+  "top_sql": [
+   {
+    "q": "SELECT song_artists.song_id, artists.id, artists.name FROM song_artists JOIN artists ON artists.id = song_artists.artist_id WHERE song_artists.song_id IN ($1::I",
+    "calls": 33,
+    "ms": 95.0
+   },
+   {
+    "q": "SELECT DISTINCT ON (project_songs.song_id) project_songs.song_id, projects.id FROM project_songs JOIN projects ON projects.id = project_songs.project_id WHERE p",
+    "calls": 33,
+    "ms": 91.8
+   },
+   {
+    "q": "SELECT song_artists.song_id, artists.id, artists.name FROM song_artists JOIN artists ON artists.id = song_artists.artist_id WHERE song_artists.song_id IN ($1::I",
+    "calls": 37,
+    "ms": 86.9
+   }
+  ]
+ },
+ {
+  "endpoint": "profile_posts",
+  "C": 8,
+  "rps": 117.61587004972039,
+  "ok": 1181,
+  "p50": 60.55816600564867,
+  "p95": 132.108750010957,
+  "p99": 166.8464329908602,
+  "codes": {
+   "200": 1181
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 4.359856886536829,
+  "sql_per_req": 24.385266723116004,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 3543,
+    "ms": 207.3
+   },
+   {
+    "q": "SELECT songs.id, songs.apple_music_id, songs.musicbrainz_id, songs.isrc, songs.isrcs, songs.work_mbid, songs.title, songs.length, songs.preview, songs.apple_che",
+    "calls": 127,
+    "ms": 200.9
+   },
+   {
+    "q": "SELECT song_artists.song_id, artists.id, artists.name FROM song_artists JOIN artists ON artists.id = song_artists.artist_id WHERE song_artists.song_id IN ($1::I",
+    "calls": 127,
+    "ms": 199.7
+   }
+  ]
+ },
+ {
+  "endpoint": "profile_posts",
+  "C": 32,
+  "rps": 110.53049573097616,
+  "ok": 1131,
+  "p50": 263.6763750051614,
+  "p95": 485.6478125002468,
+  "p99": 613.008037499094,
+  "codes": {
+   "200": 1131
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 3.2173061503094615,
+  "sql_per_req": 24.427055702917773,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 3393,
+    "ms": 294.3
+   },
+   {
+    "q": "SELECT songs.id, songs.apple_music_id, songs.musicbrainz_id, songs.isrc, songs.isrcs, songs.work_mbid, songs.title, songs.length, songs.preview, songs.apple_che",
+    "calls": 122,
+    "ms": 134.2
+   },
+   {
+    "q": "SELECT songs.id, songs.apple_music_id, songs.musicbrainz_id, songs.isrc, songs.isrcs, songs.work_mbid, songs.title, songs.length, songs.preview, songs.apple_che",
+    "calls": 143,
+    "ms": 131.2
+   }
+  ]
+ },
+ {
+  "endpoint": "post",
+  "C": 1,
+  "rps": 63.40939647997888,
+  "ok": 634,
+  "p50": 14.705207999213599,
+  "p95": 24.285549557680497,
+  "p99": 31.573735008569198,
+  "codes": {
+   "200": 634
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.3559340236593054,
+  "sql_per_req": 17.085173501577287,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 406,
+    "ms": 214.0
+   },
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 634,
+    "ms": 165.2
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1268,
+    "ms": 143.9
+   }
+  ]
+ },
+ {
+  "endpoint": "post",
+  "C": 8,
+  "rps": 242.51959301552805,
+  "ok": 2431,
+  "p50": 31.47729201009497,
+  "p95": 44.49395849951543,
+  "p99": 95.96652509790145,
+  "codes": {
+   "200": 2431
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.6733833118058421,
+  "sql_per_req": 16.986425339366516,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 1452,
+    "ms": 339.5
+   },
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 2431,
+    "ms": 318.0
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4862,
+    "ms": 293.1
+   }
+  ]
+ },
+ {
+  "endpoint": "post",
+  "C": 32,
+  "rps": 227.0504603213108,
+  "ok": 2292,
+  "p50": 123.84079150069738,
+  "p95": 274.51005434777466,
+  "p99": 535.9752980052175,
+  "codes": {
+   "200": 2292
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.8044229664048871,
+  "sql_per_req": 16.922338568935427,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4584,
+    "ms": 424.2
+   },
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 2292,
+    "ms": 314.3
+   },
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 1340,
+    "ms": 279.0
+   }
+  ]
+ },
+ {
+  "endpoint": "post_replies",
+  "C": 1,
+  "rps": 155.84911715854807,
+  "ok": 1558,
+  "p50": 6.238937501620967,
+  "p95": 7.904941948072519,
+  "p99": 9.281897125329126,
+  "codes": {
+   "200": 1558
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.24030743453145043,
+  "sql_per_req": 8.0,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 1558,
+    "ms": 211.1
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1558,
+    "ms": 123.3
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 1558,
+    "ms": 25.8
+   }
+  ]
+ },
+ {
+  "endpoint": "post_replies",
+  "C": 8,
+  "rps": 464.41966774758527,
+  "ok": 4646,
+  "p50": 15.267854003468528,
+  "p95": 27.87264573998982,
+  "p99": 64.93517949711539,
+  "codes": {
+   "200": 4646
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.10091457576409812,
+  "sql_per_req": 8.008824795523031,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4646,
+    "ms": 256.5
+   },
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 4646,
+    "ms": 126.2
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 4646,
+    "ms": 53.0
+   }
+  ]
+ },
+ {
+  "endpoint": "post_replies",
+  "C": 32,
+  "rps": 312.21888394319404,
+  "ok": 3155,
+  "p50": 68.6797079979442,
+  "p95": 287.0810124994022,
+  "p99": 475.7308121729875,
+  "codes": {
+   "200": 3155
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.13222064659271,
+  "sql_per_req": 8.030427892234549,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 3155,
+    "ms": 220.1
+   },
+   {
+    "q": "SELECT reviews.id AS reviews_id, reviews.stars AS reviews_stars, reviews.title AS reviews_title, reviews.text AS reviews_text, reviews.user_id AS reviews_user_i",
+    "calls": 3155,
+    "ms": 117.5
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 3155,
+    "ms": 45.9
+   }
+  ]
+ },
+ {
+  "endpoint": "project_reviews",
+  "C": 1,
+  "rps": 27.070193462058544,
+  "ok": 271,
+  "p50": 35.05887498613447,
+  "p95": 61.559854504594114,
+  "p99": 70.39809559792049,
+  "codes": {
+   "200": 271
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 7.166448752767529,
+  "sql_per_req": 22.14022140221402,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 271,
+    "ms": 667.9
+   },
+   {
+    "q": "SELECT user_affinity.user_b FROM user_affinity WHERE user_affinity.user_a = $1::INTEGER ORDER BY user_affinity.score * exp($2::FLOAT * EXTRACT($4 FROM now() - u",
+    "calls": 271,
+    "ms": 136.2
+   },
+   {
+    "q": "SELECT users.id, users.subscription_tier FROM users WHERE users.id IN ($1::INTEGER, $2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER",
+    "calls": 28,
+    "ms": 111.2
+   }
+  ]
+ },
+ {
+  "endpoint": "project_reviews",
+  "C": 8,
+  "rps": 107.444764325858,
+  "ok": 1078,
+  "p50": 59.620437503326684,
+  "p95": 161.55822769796941,
+  "p99": 193.3769745862813,
+  "codes": {
+   "200": 1078
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 3.695576967532469,
+  "sql_per_req": 21.97773654916512,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 1078,
+    "ms": 1344.4
+   },
+   {
+    "q": "SELECT users.id, users.subscription_tier FROM users WHERE users.id IN ($1::INTEGER, $2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER",
+    "calls": 144,
+    "ms": 231.8
+   },
+   {
+    "q": "SELECT user_affinity.user_b FROM user_affinity WHERE user_affinity.user_a = $1::INTEGER ORDER BY user_affinity.score * exp($2::FLOAT * EXTRACT(epoch FROM now() ",
+    "calls": 1078,
+    "ms": 217.7
+   }
+  ]
+ },
+ {
+  "endpoint": "project_reviews",
+  "C": 32,
+  "rps": 98.47797136653318,
+  "ok": 1007,
+  "p50": 302.5846660020761,
+  "p95": 558.5660999990065,
+  "p99": 714.3609139576436,
+  "codes": {
+   "200": 1007
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.7109966405163863,
+  "sql_per_req": 22.091360476663358,
+  "top_sql": [
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 1007,
+    "ms": 733.2
+   },
+   {
+    "q": "SELECT user_affinity.user_b FROM user_affinity WHERE user_affinity.user_a = $1::INTEGER ORDER BY user_affinity.score * exp($2::FLOAT * EXTRACT(epoch FROM now() ",
+    "calls": 1007,
+    "ms": 161.2
+   },
+   {
+    "q": "SELECT users.id, users.subscription_tier FROM users WHERE users.id IN ($1::INTEGER, $2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER",
+    "calls": 96,
+    "ms": 108.6
+   }
+  ]
+ },
+ {
+  "endpoint": "project_detail",
+  "C": 1,
+  "rps": 70.21075160404074,
+  "ok": 702,
+  "p50": 12.495937007770408,
+  "p95": 23.27726664880174,
+  "p99": 43.60565892755409,
+  "codes": {
+   "200": 702
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.5242576737891738,
+  "sql_per_req": 16.0,
+  "top_sql": [
+   {
+    "q": "SELECT project_songs.song_id, project_songs.position, project_songs.disc_number FROM project_songs WHERE project_songs.project_id = $1::INTEGER ORDER BY project",
+    "calls": 702,
+    "ms": 226.1
+   },
+   {
+    "q": "SELECT songs.id, songs.apple_music_id, songs.musicbrainz_id, songs.isrc, songs.isrcs, songs.work_mbid, songs.title, songs.length, songs.preview, songs.apple_che",
+    "calls": 2,
+    "ms": 68.5
+   },
+   {
+    "q": "SELECT artists.id, artists.name, project_artists.position FROM artists JOIN project_artists ON project_artists.artist_id = artists.id WHERE project_artists.proj",
+    "calls": 702,
+    "ms": 61.0
+   }
+  ]
+ },
+ {
+  "endpoint": "project_detail",
+  "C": 8,
+  "rps": 193.39663264309445,
+  "ok": 1938,
+  "p50": 37.84672950132517,
+  "p95": 57.557368701964116,
+  "p99": 117.62005354539718,
+  "codes": {
+   "200": 1938
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.14524280753354,
+  "sql_per_req": 16.054179566563466,
+  "top_sql": [
+   {
+    "q": "SELECT project_songs.song_id, project_songs.position, project_songs.disc_number FROM project_songs WHERE project_songs.project_id = $1::INTEGER ORDER BY project",
+    "calls": 1938,
+    "ms": 264.2
+   },
+   {
+    "q": "SELECT artists.id, artists.name, project_artists.position FROM artists JOIN project_artists ON project_artists.artist_id = artists.id WHERE project_artists.proj",
+    "calls": 1938,
+    "ms": 132.7
+   },
+   {
+    "q": "SELECT projects.id AS projects_id, projects.apple_music_id AS projects_apple_music_id, projects.musicbrainz_id AS projects_musicbrainz_id, projects.release_grou",
+    "calls": 1938,
+    "ms": 103.6
+   }
+  ]
+ },
+ {
+  "endpoint": "project_detail",
+  "C": 32,
+  "rps": 211.20426259008664,
+  "ok": 2137,
+  "p50": 138.11354100471362,
+  "p95": 258.51842440315517,
+  "p99": 338.16645212529687,
+  "codes": {
+   "200": 2137
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.87239416612073,
+  "sql_per_req": 16.036031820308843,
+  "top_sql": [
+   {
+    "q": "SELECT project_songs.song_id, project_songs.position, project_songs.disc_number FROM project_songs WHERE project_songs.project_id = $1::INTEGER ORDER BY project",
+    "calls": 2137,
+    "ms": 190.8
+   },
+   {
+    "q": "SELECT artists.id, artists.name, project_artists.position FROM artists JOIN project_artists ON project_artists.artist_id = artists.id WHERE project_artists.proj",
+    "calls": 2137,
+    "ms": 187.7
+   },
+   {
+    "q": "SELECT projects.id AS projects_id, projects.apple_music_id AS projects_apple_music_id, projects.musicbrainz_id AS projects_musicbrainz_id, projects.release_grou",
+    "calls": 2137,
+    "ms": 157.3
+   }
+  ]
+ },
+ {
+  "endpoint": "notifications",
+  "C": 1,
+  "rps": 199.6992429552584,
+  "ok": 2000,
+  "p50": 4.829166500712745,
+  "p95": 6.151054504880449,
+  "p99": 9.756292087695329,
+  "codes": {
+   "200": 2000
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.10271968500000007,
+  "sql_per_req": 7.015,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 2000,
+    "ms": 173.0
+   },
+   {
+    "q": "SELECT notifications.id, notifications.recipient_id, notifications.type, notifications.target_review_id, notifications.count, notifications.recent_actor_ids, no",
+    "calls": 2000,
+    "ms": 13.8
+   },
+   {
+    "q": "SELECT count(*) AS count_1 FROM notifications WHERE notifications.recipient_id = $1::INTEGER",
+    "calls": 2000,
+    "ms": 13.0
+   }
+  ]
+ },
+ {
+  "endpoint": "notifications",
+  "C": 8,
+  "rps": 419.84991786210793,
+  "ok": 4211,
+  "p50": 13.052124995738268,
+  "p95": 51.78756299574161,
+  "p99": 82.94846699573093,
+  "codes": {
+   "200": 4211
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.0887737741629067,
+  "sql_per_req": 7.166231298978865,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4211,
+    "ms": 267.5
+   },
+   {
+    "q": "WITH RECURSIVE typeinfo_tree( oid, ns, name, kind, basetype, elemtype, elemdelim, range_subtype, attrtypoids, attrnames, depth) AS ( SELECT ti.oid, ti.ns, ti.na",
+    "calls": 350,
+    "ms": 48.1
+   },
+   {
+    "q": "SELECT notifications.id, notifications.recipient_id, notifications.type, notifications.target_review_id, notifications.count, notifications.recent_actor_ids, no",
+    "calls": 4211,
+    "ms": 27.0
+   }
+  ]
+ },
+ {
+  "endpoint": "notifications",
+  "C": 32,
+  "rps": 241.91879909018527,
+  "ok": 2438,
+  "p50": 87.20516649918864,
+  "p95": 384.1102125516045,
+  "p99": 613.8477103305926,
+  "codes": {
+   "200": 2438
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.10205252625102565,
+  "sql_per_req": 7.082034454470878,
+  "top_sql": [
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 2438,
+    "ms": 194.1
+   },
+   {
+    "q": "WITH RECURSIVE typeinfo_tree( oid, ns, name, kind, basetype, elemtype, elemdelim, range_subtype, attrtypoids, attrnames, depth) AS ( SELECT ti.oid, ti.ns, ti.na",
+    "calls": 100,
+    "ms": 17.6
+   },
+   {
+    "q": "SELECT notifications.id, notifications.recipient_id, notifications.type, notifications.target_review_id, notifications.count, notifications.recent_actor_ids, no",
+    "calls": 2438,
+    "ms": 16.9
+   }
+  ]
+ },
+ {
+  "endpoint": "followers",
+  "C": 1,
+  "rps": 92.63604739113825,
+  "ok": 926,
+  "p50": 8.754291506193113,
+  "p95": 16.096843999548582,
+  "p99": 34.421905751514714,
+  "codes": {
+   "200": 926
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 3.440090722462205,
+  "sql_per_req": 8.0,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 926,
+    "ms": 3091.4
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1852,
+    "ms": 87.2
+   },
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_blocks WHERE user_blocks.blocker_id = $1::INTEGER AND user_blocks.blocked_id = $2::INTEGER OR user_blocks.blocker_id = $3::INT",
+    "calls": 926,
+    "ms": 5.1
+   }
+  ]
+ },
+ {
+  "endpoint": "followers",
+  "C": 8,
+  "rps": 283.3425066038015,
+  "ok": 2836,
+  "p50": 24.864791499567218,
+  "p95": 45.558375255495775,
+  "p99": 101.37584330805115,
+  "codes": {
+   "200": 2836
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.6054354703808191,
+  "sql_per_req": 8.010225669957688,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 2836,
+    "ms": 4222.8
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 5672,
+    "ms": 301.7
+   },
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_blocks WHERE user_blocks.blocker_id = $1::INTEGER AND user_blocks.blocked_id = $2::INTEGER OR user_blocks.blocker_id = $3::INT",
+    "calls": 2836,
+    "ms": 17.7
+   }
+  ]
+ },
+ {
+  "endpoint": "followers",
+  "C": 32,
+  "rps": 248.36903193548983,
+  "ok": 2537,
+  "p50": 99.3945420050295,
+  "p95": 317.61526659247454,
+  "p99": 593.3560651220611,
+  "codes": {
+   "200": 2537
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.0940674347654706,
+  "sql_per_req": 8.009065825778478,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 2537,
+    "ms": 2450.2
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 5074,
+    "ms": 297.4
+   },
+   {
+    "q": "SELECT EXISTS (SELECT * FROM user_blocks WHERE user_blocks.blocker_id = $1::INTEGER AND user_blocks.blocked_id = $2::INTEGER OR user_blocks.blocker_id = $3::INT",
+    "calls": 2537,
+    "ms": 18.1
+   }
+  ]
+ },
+ {
+  "endpoint": "browse",
+  "C": 1,
+  "rps": 25.184272107271138,
+  "ok": 252,
+  "p50": 36.508812503598165,
+  "p95": 59.7132937538845,
+  "p99": 99.00138791330394,
+  "codes": {
+   "200": 252
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.7828196269841268,
+  "sql_per_req": 36.29761904761905,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 252,
+    "ms": 211.9
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 252,
+    "ms": 104.9
+   },
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 252,
+    "ms": 67.5
+   }
+  ]
+ },
+ {
+  "endpoint": "browse",
+  "C": 8,
+  "rps": 87.71884065089915,
+  "ok": 880,
+  "p50": 84.54658299888251,
+  "p95": 153.01327884662896,
+  "p99": 191.15240135375797,
+  "codes": {
+   "200": 880
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.5414786931818178,
+  "sql_per_req": 36.163636363636364,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 880,
+    "ms": 404.8
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 880,
+    "ms": 167.9
+   },
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 880,
+    "ms": 126.8
+   }
+  ]
+ },
+ {
+  "endpoint": "browse",
+  "C": 32,
+  "rps": 85.9067930866804,
+  "ok": 879,
+  "p50": 345.7494580070488,
+  "p95": 533.8969499964151,
+  "p99": 689.2159635204022,
+  "codes": {
+   "200": 879
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.022177895335609,
+  "sql_per_req": 36.236632536973836,
+  "top_sql": [
+   {
+    "q": "SELECT users.id, users.email, users.username, users.display_name, users.hashed_password, users.google_sub, users.apple_sub, users.is_active, users.is_verified, ",
+    "calls": 879,
+    "ms": 529.0
+   },
+   {
+    "q": "SELECT reviews.id, reviews.stars, reviews.title, reviews.text, reviews.user_id, reviews.date_created, reviews.date_updated, reviews.content_type, reviews.object",
+    "calls": 879,
+    "ms": 215.7
+   },
+   {
+    "q": "SELECT reviews.user_id, reviews.content_type, reviews.object_id, count(*) AS count_1 FROM reviews WHERE (reviews.user_id, reviews.content_type, reviews.object_i",
+    "calls": 879,
+    "ms": 157.7
+   }
+  ]
+ },
+ {
+  "endpoint": "like",
+  "C": 1,
+  "rps": 61.815613591665084,
+  "ok": 618,
+  "p50": 15.910604000964668,
+  "p95": 21.522650094266282,
+  "p99": 26.15335241920552,
+  "codes": {
+   "204": 618
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 3.817073459546926,
+  "sql_per_req": 13.96116504854369,
+  "top_sql": [
+   {
+    "q": "UPDATE reviews SET date_updated=now(), likes_count=(reviews.likes_count + $1::INTEGER), popularity_score=(log(greatest($2::FLOAT * (reviews.likes_count + $1::IN",
+    "calls": 614,
+    "ms": 1297.4
+   },
+   {
+    "q": "INSERT INTO review_likes (user_id, review_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 618,
+    "ms": 381.8
+   },
+   {
+    "q": "INSERT INTO user_affinity (user_a, user_b, score) VALUES ($1::INTEGER, $2::INTEGER, $3::FLOAT) ON CONFLICT ON CONSTRAINT uq_user_affinity_pair DO UPDATE SET sco",
+    "calls": 614,
+    "ms": 313.9
+   }
+  ]
+ },
+ {
+  "endpoint": "like",
+  "C": 8,
+  "rps": 218.54134997679697,
+  "ok": 2189,
+  "p50": 31.668416995671578,
+  "p95": 67.04183319816364,
+  "p99": 110.36698495852758,
+  "codes": {
+   "204": 2189
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.9743296665143888,
+  "sql_per_req": 14.00502512562814,
+  "top_sql": [
+   {
+    "q": "UPDATE reviews SET date_updated=now(), likes_count=(reviews.likes_count + $1::INTEGER), popularity_score=(log(greatest($2::FLOAT * (reviews.likes_count + $1::IN",
+    "calls": 2181,
+    "ms": 2415.2
+   },
+   {
+    "q": "INSERT INTO review_likes (user_id, review_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 2189,
+    "ms": 731.9
+   },
+   {
+    "q": "INSERT INTO user_affinity (user_a, user_b, score) VALUES ($1::INTEGER, $2::INTEGER, $3::FLOAT) ON CONFLICT ON CONSTRAINT uq_user_affinity_pair DO UPDATE SET sco",
+    "calls": 2181,
+    "ms": 436.6
+   }
+  ]
+ },
+ {
+  "endpoint": "like",
+  "C": 32,
+  "rps": 235.4063398002144,
+  "ok": 2374,
+  "p50": 118.73316700803116,
+  "p95": 243.46001075318776,
+  "p99": 353.6826149107946,
+  "codes": {
+   "204": 2374
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 2.0925738445661355,
+  "sql_per_req": 13.988626790227464,
+  "top_sql": [
+   {
+    "q": "UPDATE reviews SET date_updated=now(), likes_count=(reviews.likes_count + $1::INTEGER), popularity_score=(log(greatest($2::FLOAT * (reviews.likes_count + $1::IN",
+    "calls": 2367,
+    "ms": 2700.7
+   },
+   {
+    "q": "INSERT INTO review_likes (user_id, review_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 2374,
+    "ms": 796.3
+   },
+   {
+    "q": "INSERT INTO user_affinity (user_a, user_b, score) VALUES ($1::INTEGER, $2::INTEGER, $3::FLOAT) ON CONFLICT ON CONSTRAINT uq_user_affinity_pair DO UPDATE SET sco",
+    "calls": 2367,
+    "ms": 545.0
+   }
+  ]
+ },
+ {
+  "endpoint": "create_post",
+  "C": 1,
+  "rps": 88.34423579633741,
+  "ok": 883,
+  "p50": 10.60900000447873,
+  "p95": 15.13272030133521,
+  "p99": 18.975690111983546,
+  "codes": {
+   "201": 883
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.8447423454133641,
+  "sql_per_req": 22.033975084937712,
+  "top_sql": [
+   {
+    "q": "INSERT INTO reviews (stars, title, text, user_id, content_type, object_id, parent_id, root_id, repost_of_id, ranked_list_id, is_latest, is_deleted, comments_cou",
+    "calls": 883,
+    "ms": 462.0
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1766,
+    "ms": 90.5
+   },
+   {
+    "q": "UPDATE reviews SET date_updated=now(), root_id=$1::INTEGER, popularity_score=$2::FLOAT WHERE reviews.id = $3::INTEGER",
+    "calls": 883,
+    "ms": 89.8
+   }
+  ]
+ },
+ {
+  "endpoint": "create_post",
+  "C": 8,
+  "rps": 214.3232999492356,
+  "ok": 2144,
+  "p50": 33.350313002301846,
+  "p95": 56.26447674585506,
+  "p99": 122.72654887550848,
+  "codes": {
+   "201": 2144
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.6266790359141794,
+  "sql_per_req": 22.128264925373134,
+  "top_sql": [
+   {
+    "q": "INSERT INTO reviews (stars, title, text, user_id, content_type, object_id, parent_id, root_id, repost_of_id, ranked_list_id, is_latest, is_deleted, comments_cou",
+    "calls": 2144,
+    "ms": 595.1
+   },
+   {
+    "q": "UPDATE reviews SET date_updated=now(), root_id=$1::INTEGER, popularity_score=$2::FLOAT WHERE reviews.id = $3::INTEGER",
+    "calls": 2144,
+    "ms": 255.5
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4288,
+    "ms": 212.5
+   }
+  ]
+ },
+ {
+  "endpoint": "create_post",
+  "C": 32,
+  "rps": 204.95935585915427,
+  "ok": 2066,
+  "p50": 131.14833350118715,
+  "p95": 301.6783747480076,
+  "p99": 425.61763354897226,
+  "codes": {
+   "201": 2066
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.9087472013552764,
+  "sql_per_req": 22.084704743465633,
+  "top_sql": [
+   {
+    "q": "INSERT INTO reviews (stars, title, text, user_id, content_type, object_id, parent_id, root_id, repost_of_id, ranked_list_id, is_latest, is_deleted, comments_cou",
+    "calls": 2066,
+    "ms": 777.6
+   },
+   {
+    "q": "UPDATE reviews SET date_updated=now(), root_id=$1::INTEGER, popularity_score=$2::FLOAT WHERE reviews.id = $3::INTEGER",
+    "calls": 2066,
+    "ms": 431.5
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 4132,
+    "ms": 286.4
+   }
+  ]
+ },
+ {
+  "endpoint": "follow",
+  "C": 1,
+  "rps": 92.30178758104284,
+  "ok": 923,
+  "p50": 10.4992919950746,
+  "p95": 15.467787205125205,
+  "p99": 18.696579534444012,
+  "codes": {
+   "204": 923
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 1.1381837746478876,
+  "sql_per_req": 11.98699891657638,
+  "top_sql": [
+   {
+    "q": "UPDATE users SET updated_at=now(), followers_count=(users.followers_count + $1::INTEGER) WHERE users.id = $2::INTEGER",
+    "calls": 920,
+    "ms": 444.7
+   },
+   {
+    "q": "INSERT INTO user_follows (follower_id, followed_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 923,
+    "ms": 288.4
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 1846,
+    "ms": 199.0
+   }
+  ]
+ },
+ {
+  "endpoint": "follow",
+  "C": 8,
+  "rps": 301.57926477749015,
+  "ok": 3026,
+  "p50": 22.629749997577164,
+  "p95": 41.72112475862377,
+  "p99": 74.74378149345284,
+  "codes": {
+   "204": 3026
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.6591165674157303,
+  "sql_per_req": 12.00561797752809,
+  "top_sql": [
+   {
+    "q": "UPDATE users SET updated_at=now(), followers_count=(users.followers_count + $1::INTEGER) WHERE users.id = $2::INTEGER",
+    "calls": 3011,
+    "ms": 699.9
+   },
+   {
+    "q": "INSERT INTO user_follows (follower_id, followed_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 3026,
+    "ms": 589.3
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 6052,
+    "ms": 386.2
+   }
+  ]
+ },
+ {
+  "endpoint": "follow",
+  "C": 32,
+  "rps": 328.1866643003101,
+  "ok": 3306,
+  "p50": 86.8683750013588,
+  "p95": 189.44805248975172,
+  "p99": 260.25050445386984,
+  "codes": {
+   "204": 3306
+  },
+  "transport_errors": 0,
+  "db_ms_per_req": 0.8205285003024804,
+  "sql_per_req": 11.97307924984876,
+  "top_sql": [
+   {
+    "q": "INSERT INTO user_follows (follower_id, followed_id) VALUES ($1::INTEGER, $2::INTEGER) ON CONFLICT DO NOTHING",
+    "calls": 3306,
+    "ms": 771.8
+   },
+   {
+    "q": "UPDATE users SET updated_at=now(), followers_count=(users.followers_count + $1::INTEGER) WHERE users.id = $2::INTEGER",
+    "calls": 3278,
+    "ms": 699.5
+   },
+   {
+    "q": "SELECT users.id AS users_id, users.email AS users_email, users.username AS users_username, users.display_name AS users_display_name, users.hashed_password AS us",
+    "calls": 6612,
+    "ms": 632.2
+   }
+  ]
+ }
+]

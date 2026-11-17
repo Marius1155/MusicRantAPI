@@ -15,14 +15,14 @@ from app.api.auth import (
     get_current_user_optional,
     require_pro,
 )
-from app.api.reviews import build_review_response
+from app.api.reviews import build_review_responses
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.core.redis import (
     clear_email_change,
     cooldown_remaining,
     get_email_change,
-    increment_email_change_attempts,
+    claim_email_change_attempt,
     revoke_all_refresh_tokens,
     start_cooldown,
     store_email_change_code,
@@ -37,7 +37,7 @@ from app.services.devices import (
 from app.core.security import (
     generate_verification_code,
     hash_verification_code,
-    verify_password,
+    verify_password_async,
     verify_verification_code,
 )
 from dataclasses import asdict
@@ -84,10 +84,10 @@ from app.workers import search_tasks
 router = APIRouter(prefix="/users", tags=["users"])
 
 
-def _require_password(user: User, supplied: str | None) -> None:
+async def _require_password(user: User, supplied: str | None) -> None:
     """Re-authenticate sensitive ops; social-only accounts (no password) skip this."""
     if user.hashed_password:
-        if not supplied or not verify_password(supplied, user.hashed_password):
+        if not supplied or not await verify_password_async(supplied, user.hashed_password):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Current password is incorrect.",
@@ -159,7 +159,7 @@ async def request_email_change(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_password(current_user, data.current_password)
+    await _require_password(current_user, data.current_password)
     if data.new_email == current_user.email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="That is already your email."
@@ -182,7 +182,8 @@ async def request_email_change(
     return {"message": "A verification code was sent to the new email address."}
 
 
-@router.post("/me/email/verify", response_model=ProfileResponse)
+@router.post("/me/email/verify", response_model=ProfileResponse,
+             dependencies=[Depends(rate_limit(10, 300, "emailchangeverify"))])
 async def verify_email_change(
     data: VerifyEmailChangeRequest,
     current_user: User = Depends(get_current_user),
@@ -194,15 +195,17 @@ async def verify_email_change(
     pending = await get_email_change(current_user.id)
     if pending is None:
         raise bad_code
-    new_email, code_hash, attempts = pending
-    if attempts >= settings.EMAIL_CODE_MAX_ATTEMPTS:
+    new_email, code_hash, _ = pending
+    attempt = await claim_email_change_attempt(current_user.id)
+    if attempt < 0:
+        raise bad_code
+    if attempt > settings.EMAIL_CODE_MAX_ATTEMPTS:
         await clear_email_change(current_user.id)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many incorrect attempts. Request a new code.",
         )
     if not verify_verification_code(data.code, code_hash):
-        await increment_email_change_attempts(current_user.id)
         raise bad_code
 
     # Re-check availability at commit time (someone could have taken it meanwhile).
@@ -364,7 +367,7 @@ async def save_profile_design(
     body: ProfileDesignRequest,
     current_user: User = Depends(require_pro), db: AsyncSession = Depends(get_db),
 ):
-    current_user.profile_design = validate_design(body.design)
+    current_user.profile_design = validate_design(body.design, current_user.id)
     await db.commit()
     return ProfileDesignResponse(design=current_user.profile_design)
 
@@ -417,7 +420,7 @@ async def delete_account(
     """Soft-delete now (deactivate + revoke all sessions); a scheduled job purges
     PII after ACCOUNT_DELETION_GRACE_DAYS so an accidental deletion can be undone.
     """
-    _require_password(current_user, data.current_password)
+    await _require_password(current_user, data.current_password)
     current_user.is_active = False
     current_user.deleted_at = datetime.now(timezone.utc)
     await db.commit()
@@ -621,12 +624,14 @@ async def _pinned_responses(db: AsyncSession, user_id: int, viewer: User | None)
     rows = (await db.execute(
         select(PinnedReview).where(PinnedReview.user_id == user_id).order_by(PinnedReview.position)
     )).scalars().all()
-    out = []
-    for p in rows:
-        review = await db.get(Review, p.review_id)
-        if review is not None and not review.is_deleted:
-            out.append(await build_review_response(db, review, viewer))
-    return out
+    if not rows:
+        return []
+    found = {
+        r.id: r for r in (await db.execute(
+            select(Review).where(Review.id.in_([p.review_id for p in rows]), Review.is_deleted.is_(False))
+        )).scalars()
+    }
+    return await build_review_responses(db, [found[p.review_id] for p in rows if p.review_id in found], viewer)
 
 
 async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> PublicProfileResponse:
@@ -721,13 +726,16 @@ async def user_posts(
         )).scalars().all():
             self_replies.setdefault(sr.parent_id, sr)  # earliest self-reply per post
 
-    items = []
-    for r in rows:
-        sr = self_replies.get(r.id)
-        items.append(ProfilePostItem(
-            post=await build_review_response(db, r, viewer),
-            self_reply=await build_review_response(db, sr, viewer) if sr is not None else None,
-        ))
+    # Posts and their self-replies are built together, then paired back up.
+    wanted = list(rows) + [self_replies[r.id] for r in rows if r.id in self_replies]
+    built = {resp.id: resp for resp in await build_review_responses(db, wanted, viewer)}
+    items = [
+        ProfilePostItem(
+            post=built[r.id],
+            self_reply=built[self_replies[r.id].id] if r.id in self_replies else None,
+        )
+        for r in rows
+    ]
     next_cursor = rows[-1].id if len(rows) == limit else None
     return ProfilePostsResponse(items=items, next_cursor=next_cursor)
 
@@ -750,7 +758,7 @@ async def user_replies(
     if cursor is not None:
         stmt = stmt.where(Review.id < cursor)
     rows = (await db.execute(stmt)).scalars().all()
-    items = [await build_review_response(db, r, viewer) for r in rows]
+    items = await build_review_responses(db, list(rows), viewer)
     next_cursor = rows[-1].id if len(rows) == limit else None
     return ProfileRepliesResponse(items=items, next_cursor=next_cursor)
 

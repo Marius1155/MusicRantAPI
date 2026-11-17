@@ -5,7 +5,7 @@ from app.schemas.review import ReviewResponse
 
 class BookmarkRequest(BaseModel):
     # None = just save (leave folders); a list (incl []) = set exact folder membership
-    category_ids: list[int] | None = None
+    category_ids: list[int] | None = Field(default=None, max_length=50)
 
 
 class BookmarkStateResponse(BaseModel):

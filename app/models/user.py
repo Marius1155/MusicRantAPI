@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -296,7 +296,11 @@ class Device(Base):
     jti. device_id is the client's stable install ID, falling back to the jti.
     """
     __tablename__ = "devices"
-    __table_args__ = (UniqueConstraint("user_id", "device_id", name="uq_devices_user_device"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "device_id", name="uq_devices_user_device"),
+        # a push token is moved between sessions by value
+        Index("ix_devices_fcm_token", "fcm_token", postgresql_where=text("fcm_token IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
@@ -333,6 +337,7 @@ class PinnedReview(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "review_id", name="uq_pinned_review"),
         Index("ix_pinned_reviews_user_position", "user_id", "position"),
+        Index("ix_pinned_reviews_review", "review_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)

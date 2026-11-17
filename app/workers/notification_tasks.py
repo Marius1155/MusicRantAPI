@@ -5,6 +5,7 @@ tokens, sends one multicast, and prunes any dead tokens.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -50,6 +51,17 @@ def enqueue_push(
 ) -> None:
     """Fire-and-forget a push to all of a user's devices."""
     run_bg(send_push.apply_async, args=[user_id, title, body, data], queue="high_priority")
+
+
+async def _push_from_worker(user_id: int, title: str, body: str, data: dict | None) -> None:
+    """Queue a push from inside a task and wait for the enqueue to finish.
+
+    enqueue_push is fire-and-forget on the running loop, which suits a request. A task's loop
+    is closed the moment the task returns, cancelling whatever is still pending on it, and
+    the throttle has already recorded the push as sent by then."""
+    await asyncio.to_thread(
+        send_push.apply_async, args=[user_id, title, body, data], queue="high_priority"
+    )
 
 
 # Like / reply notifications: coalesce in-app (always), throttle push (Redis).
@@ -104,8 +116,8 @@ async def _maybe_push(recipient_id, ntype, target_id, count, actor_name, target_
     await mark_pushed(key, settings.NOTIF_PUSH_STATE_TTL_SEC)
 
     title = _TITLES[ntype][0 if count <= 1 else 1]
-    enqueue_push(recipient_id, title, _body(ntype, count, actor_name, target_kind),
-                 {"type": ntype.value.lower(), "target_review_id": target_id})
+    await _push_from_worker(recipient_id, title, _body(ntype, count, actor_name, target_kind),
+                            {"type": ntype.value.lower(), "target_review_id": target_id})
 
 
 def _body(ntype, count, actor_name, target_kind) -> str:
@@ -343,5 +355,5 @@ async def _notify_post_removed(review_id: int) -> None:
     except Exception:
         logger.warning("live post-removed notice failed for user %s", recipient_id, exc_info=True)
     if push_ok and not in_app:
-        enqueue_push(recipient_id, POST_REMOVED_TITLE, POST_REMOVED_BODY,
-                     {"type": "post_removed", "target_review_id": review_id})
+        await _push_from_worker(recipient_id, POST_REMOVED_TITLE, POST_REMOVED_BODY,
+                                {"type": "post_removed", "target_review_id": review_id})

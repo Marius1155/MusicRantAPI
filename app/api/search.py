@@ -11,7 +11,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.reviews import build_review_response
+from app.api.reviews import build_review_responses
 from app.api.auth import get_current_user_optional
 from app.core.cache import cache_private, cache_public
 from app.core.database import get_db
@@ -33,7 +33,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/search", tags=["search"])
 
-_cache = [Depends(cache_public()), Depends(rate_limit(30, 60, "search"))]
+# 90/min: the catalog searches are sent without a token (so the edge can cache them), which
+# keys this on the IP, and a carrier NAT shares one IP between many people typing at once.
+_cache = [Depends(cache_public()), Depends(rate_limit(90, 60, "search"))]
 # people and posts leave out whoever the viewer blocked/muted (or was blocked by), so per-user
 _per_user = [Depends(cache_private), Depends(rate_limit(30, 60, "search"))]
 
@@ -61,7 +63,7 @@ def _limit(limit: int = Query(20, ge=1, le=50)) -> int:
     return limit
 
 
-def _offset(offset: int = Query(0, ge=0)) -> int:
+def _offset(offset: int = Query(0, ge=0, le=1000)) -> int:
     return offset
 
 
@@ -97,7 +99,7 @@ async def search_reviews(
         raise _unavailable(exc)
     has_more = len(rows) > limit
     hidden = await hidden_user_ids(db, viewer.id if viewer else None)
-    items = [await build_review_response(db, r, viewer) for r in rows[:limit] if r.user_id not in hidden]
+    items = await build_review_responses(db, [r for r in rows[:limit] if r.user_id not in hidden], viewer)
     return _page(items, limit, offset, has_more)
 
 

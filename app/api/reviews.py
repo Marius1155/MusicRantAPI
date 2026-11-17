@@ -9,11 +9,12 @@ and user rating aggregates update in the request tx; artist/series roll-ups go a
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -115,26 +116,6 @@ def _post_author(user: User | None) -> PostAuthor | None:
     )
 
 
-async def _viewer_flags(
-    db: AsyncSession, review: Review, viewer: User | None
-) -> tuple[bool, bool, bool]:
-    """(liked, reposted, bookmarked) for this viewer; all False when logged out."""
-    if viewer is None:
-        return False, False, False
-    liked = bool(await db.scalar(
-        select(exists().where(
-            review_likes.c.user_id == viewer.id, review_likes.c.review_id == review.id
-        ))
-    ))
-    reposted = bool(await db.scalar(
-        select(exists().where(Review.repost_of_id == review.id, Review.user_id == viewer.id))
-    ))
-    bookmarked = bool(await db.scalar(
-        select(exists().where(Bookmark.user_id == viewer.id, Bookmark.review_id == review.id))
-    ))
-    return liked, reposted, bookmarked
-
-
 def _version_conds(review: Review) -> list:
     """Live reviews by the same author of the same object (served by ix_reviews_user_object)."""
     return [
@@ -154,109 +135,201 @@ async def build_review_response(
     with_repost: bool = True, with_parent: bool = True,
     liked_by: LikedBy | None = None,
 ) -> ReviewResponse:
-    media_rows = (await db.execute(
-        select(ReviewMedia).where(ReviewMedia.review_id == review.id).order_by(ReviewMedia.position)
-    )).scalars().all()
-    sub_rows = (await db.execute(
-        select(SubReview).where(SubReview.review_id == review.id).order_by(SubReview.position)
-    )).scalars().all()
-    ordering = None
-    if review.ranked_list_id is not None:
-        items = (await db.execute(
-            select(RankedItem).where(RankedItem.ranked_list_id == review.ranked_list_id).order_by(RankedItem.position)
-        )).scalars().all()
-        resolved = await resolve_orderings(db, items)
-        ordering = [
-            OrderingItemResponse(position=i.position, content_type=i.content_type,
-                                 object_id=i.object_id, description=i.description,
-                                 object=resolved.get((i.content_type, i.object_id)))
-            for i in items
-        ]
-    reviewed_object = None
-    if review.content_type is not None and review.object_id is not None:
-        target = SimpleNamespace(content_type=review.content_type, object_id=review.object_id)
-        resolved_target = await resolve_orderings(db, [target])
-        reviewed_object = resolved_target.get((review.content_type, review.object_id))
+    """One post as the client sees it. Lists go through build_review_responses instead."""
+    return (await build_review_responses(
+        db, [review], viewer, with_repost=with_repost, with_parent=with_parent,
+        liked_by={review.id: liked_by} if liked_by is not None else None,
+    ))[0]
 
-    mention_rows = (await db.execute(
+
+async def build_review_responses(
+    db: AsyncSession, reviews: list[Review], viewer: User | None = None, *,
+    with_repost: bool = True, with_parent: bool = True,
+    liked_by: dict[int, LikedBy] | None = None,
+) -> list[ReviewResponse]:
+    """Every post in `reviews` as the client sees it, in the order given.
+
+    Each part (media, ratings, mentions, authors, the viewer's own state...) is fetched once
+    for the whole list. Built one post at a time, a 30-post page was about 360 statements and
+    one API process topped out near 9 feed pages a second.
+    """
+    if not reviews:
+        return []
+
+    # A repost's original and a reply's parent ride along, built shallow.
+    embed_ids = set()
+    for r in reviews:
+        if with_repost and r.repost_of_id is not None:
+            embed_ids.add(r.repost_of_id)
+        if with_parent and r.parent_id is not None:
+            embed_ids.add(r.parent_id)
+    embedded: dict[int, Review] = {}
+    if embed_ids:
+        embedded = {
+            row.id: row
+            for row in (await db.execute(select(Review).where(Review.id.in_(embed_ids)))).scalars()
+        }
+    every: dict[int, Review] = {**embedded, **{r.id: r for r in reviews}}
+    ids = list(every)
+
+    media: dict[int, list] = defaultdict(list)
+    for m in (await db.execute(
+        select(ReviewMedia).where(ReviewMedia.review_id.in_(ids))
+        .order_by(ReviewMedia.review_id, ReviewMedia.position)
+    )).scalars():
+        media[m.review_id].append(m)
+
+    subs: dict[int, list] = defaultdict(list)
+    for sr in (await db.execute(
+        select(SubReview).where(SubReview.review_id.in_(ids))
+        .order_by(SubReview.review_id, SubReview.position)
+    )).scalars():
+        subs[sr.review_id].append(sr)
+
+    ranked: dict[int, list] = defaultdict(list)
+    list_ids = {r.ranked_list_id for r in every.values() if r.ranked_list_id is not None}
+    if list_ids:
+        for item in (await db.execute(
+            select(RankedItem).where(RankedItem.ranked_list_id.in_(list_ids))
+            .order_by(RankedItem.ranked_list_id, RankedItem.position)
+        )).scalars():
+            ranked[item.ranked_list_id].append(item)
+    targets = [item for items in ranked.values() for item in items] + [
+        SimpleNamespace(content_type=r.content_type, object_id=r.object_id)
+        for r in every.values() if r.content_type is not None and r.object_id is not None
+    ]
+    cards = await resolve_orderings(db, targets) if targets else {}
+
+    mentions: dict[int, list[MentionOut]] = defaultdict(list)
+    for m, username, display_name in (await db.execute(
         select(ReviewMention, User.username, User.display_name)
         .join(User, User.id == ReviewMention.mentioned_user_id)
-        .where(ReviewMention.review_id == review.id)
-        .order_by(ReviewMention.offset)
-    )).all()
-    mentions = [
-        MentionOut(user_id=m.mentioned_user_id, username=username, display_name=display_name,
-                   offset=m.offset, length=m.length)
-        for (m, username, display_name) in mention_rows
-    ]
-
-    repost_of = None
-    if with_repost and review.repost_of_id is not None:
-        original = await db.get(Review, review.repost_of_id)
-        if original is not None:
-            repost_of = await build_review_response(db, original, viewer, with_repost=False, with_parent=False)
-
-    # The post/reply a reply is answering, embedded shallow so the client can show it
-    # next to the reply (Twitter-style "replying to").
-    parent = None
-    if with_parent and review.parent_id is not None:
-        parent_row = await db.get(Review, review.parent_id)
-        if parent_row is not None:
-            parent = await build_review_response(db, parent_row, viewer, with_repost=False, with_parent=False)
-
-    author = _post_author(await db.get(User, review.user_id))
-    liked, reposted, bookmarked = await _viewer_flags(db, review, viewer)
-    versions_count = 1
-    if review.content_type is not None and not review.is_deleted:
-        versions_count = await db.scalar(
-            select(func.count()).select_from(Review).where(*_version_conds(review))
-        ) or 1
-    # The author continued it themselves, so the client offers "Show this thread".
-    author_replied = with_parent and review.comments_count > 0 and bool(await db.scalar(
-        select(exists().where(
-            Review.parent_id == review.id, Review.user_id == review.user_id, Review.is_deleted.is_(False),
+        .where(ReviewMention.review_id.in_(ids))
+        .order_by(ReviewMention.review_id, ReviewMention.offset)
+    )).all():
+        mentions[m.review_id].append(MentionOut(
+            user_id=m.mentioned_user_id, username=username, display_name=display_name,
+            offset=m.offset, length=m.length,
         ))
-    ))
 
-    return ReviewResponse(
-        id=review.id,
-        user_id=review.user_id,
-        author=author,
-        kind=_kind(review),
-        stars=float(review.stars) if review.stars is not None else None,
-        title=review.title,
-        text=review.text,
-        content_type=review.content_type,
-        object_id=review.object_id,
-        reviewed_object=reviewed_object,
-        parent_id=review.parent_id,
-        root_id=review.root_id,
-        repost_of_id=review.repost_of_id,
-        is_latest=review.is_latest,
-        is_deleted=review.is_deleted,
-        versions_count=versions_count,
-        likes_count=review.likes_count,
-        comments_count=review.comments_count,
-        reposts_count=review.reposts_count,
-        bookmarks_count=review.bookmarks_count,
-        date_created=review.date_created,
-        date_updated=review.date_updated,
-        media=[MediaResponse(id=m.id, kind=m.kind, url=m.url, width=m.width, height=m.height,
-                             poster_url=m.poster_url) for m in media_rows],
-        ordering=ordering,
-        subreviews=[
-            SubReviewResponse(topic=s.topic, stars=float(s.stars), text=s.text, position=s.position)
-            for s in sub_rows
-        ],
-        repost_of=repost_of,
-        parent=parent,
-        liked_by=liked_by,
-        mentions=mentions,
-        liked=liked,
-        reposted=reposted,
-        bookmarked=bookmarked,
-        author_replied=author_replied,
-    )
+    authors = {
+        u.id: _post_author(u)
+        for u in (await db.execute(
+            select(User).where(User.id.in_({r.user_id for r in every.values()}))
+        )).scalars()
+    }
+
+    liked: set[int] = set()
+    reposted: set[int] = set()
+    bookmarked: set[int] = set()
+    if viewer is not None:
+        liked = set((await db.execute(
+            select(review_likes.c.review_id)
+            .where(review_likes.c.user_id == viewer.id, review_likes.c.review_id.in_(ids))
+        )).scalars())
+        reposted = set((await db.execute(
+            select(Review.repost_of_id)
+            .where(Review.repost_of_id.in_(ids), Review.user_id == viewer.id)
+        )).scalars())
+        bookmarked = set((await db.execute(
+            select(Bookmark.review_id)
+            .where(Bookmark.user_id == viewer.id, Bookmark.review_id.in_(ids))
+        )).scalars())
+
+    # How many live takes the author has on the same object (served by ix_reviews_user_object).
+    version_keys = {
+        (r.user_id, r.content_type, r.object_id)
+        for r in every.values()
+        if r.content_type is not None and r.object_id is not None and not r.is_deleted
+    }
+    versions: dict[tuple, int] = {}
+    if version_keys:
+        for user_id, content_type, object_id, n in (await db.execute(
+            select(Review.user_id, Review.content_type, Review.object_id, func.count())
+            .where(
+                tuple_(Review.user_id, Review.content_type, Review.object_id).in_(version_keys),
+                Review.is_deleted.is_(False),
+            )
+            .group_by(Review.user_id, Review.content_type, Review.object_id)
+        )).all():
+            versions[(user_id, content_type, object_id)] = n
+
+    # The author continued it themselves, so the client offers "Show this thread".
+    continued: set[int] = set()
+    own_reply_keys = {(r.id, r.user_id) for r in reviews if with_parent and r.comments_count > 0}
+    if own_reply_keys:
+        continued = set((await db.execute(
+            select(Review.parent_id)
+            .where(
+                tuple_(Review.parent_id, Review.user_id).in_(own_reply_keys),
+                Review.is_deleted.is_(False),
+            )
+            .distinct()
+        )).scalars())
+
+    def make(review: Review, shallow: bool) -> ReviewResponse:
+        ordering = None
+        if review.ranked_list_id is not None:
+            ordering = [
+                OrderingItemResponse(position=i.position, content_type=i.content_type,
+                                     object_id=i.object_id, description=i.description,
+                                     object=cards.get((i.content_type, i.object_id)))
+                for i in ranked.get(review.ranked_list_id, [])
+            ]
+        reviewed_object = None
+        if review.content_type is not None and review.object_id is not None:
+            reviewed_object = cards.get((review.content_type, review.object_id))
+        repost_of = parent = None
+        if not shallow:
+            if with_repost and review.repost_of_id in embedded:
+                repost_of = make(embedded[review.repost_of_id], shallow=True)
+            if with_parent and review.parent_id in embedded:
+                parent = make(embedded[review.parent_id], shallow=True)
+        versions_count = 1
+        if review.content_type is not None and not review.is_deleted:
+            versions_count = versions.get((review.user_id, review.content_type, review.object_id)) or 1
+        return ReviewResponse(
+            id=review.id,
+            user_id=review.user_id,
+            author=authors.get(review.user_id),
+            kind=_kind(review),
+            stars=float(review.stars) if review.stars is not None else None,
+            # The column allows NULL (older rows); the response does not.
+            title=review.title or "",
+            text=review.text,
+            content_type=review.content_type,
+            object_id=review.object_id,
+            reviewed_object=reviewed_object,
+            parent_id=review.parent_id,
+            root_id=review.root_id,
+            repost_of_id=review.repost_of_id,
+            is_latest=review.is_latest,
+            is_deleted=review.is_deleted,
+            versions_count=versions_count,
+            likes_count=review.likes_count,
+            comments_count=review.comments_count,
+            reposts_count=review.reposts_count,
+            bookmarks_count=review.bookmarks_count,
+            date_created=review.date_created,
+            date_updated=review.date_updated,
+            media=[MediaResponse(id=m.id, kind=m.kind, url=m.url, width=m.width, height=m.height,
+                                 poster_url=m.poster_url) for m in media.get(review.id, [])],
+            ordering=ordering,
+            subreviews=[
+                SubReviewResponse(topic=s.topic, stars=float(s.stars), text=s.text, position=s.position)
+                for s in subs.get(review.id, [])
+            ],
+            repost_of=repost_of,
+            parent=parent,
+            liked_by=None if shallow or liked_by is None else liked_by.get(review.id),
+            mentions=mentions.get(review.id, []),
+            liked=review.id in liked,
+            reposted=review.id in reposted,
+            bookmarked=review.id in bookmarked,
+            author_replied=not shallow and with_parent and review.id in continued,
+        )
+
+    return [make(r, shallow=False) for r in reviews]
 
 
 # Media upload
@@ -864,7 +937,12 @@ async def delete_review(
 
 # Likes (any Review row)
 
-@router.post("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT)
+# Each new like enqueues a notification and a fan-out, so toggling it in a loop is a job pump.
+_LIKE_LIMIT = Depends(rate_limit(120, 60, "like"))
+
+
+@router.post("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT,
+             dependencies=[_LIKE_LIMIT])
 async def like_review(
     review_id: int,
     current_user: User = Depends(get_current_user),
@@ -899,7 +977,8 @@ async def like_review(
         enqueue_fanout_network_like(current_user.id, original.id)  # push to my fans' network-likes
 
 
-@router.delete("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/reviews/{review_id}/like", status_code=status.HTTP_204_NO_CONTENT,
+               dependencies=[_LIKE_LIMIT])
 async def unlike_review(
     review_id: int,
     current_user: User = Depends(get_current_user),
@@ -1000,10 +1079,15 @@ async def get_review(
     review = await db.get(Review, review_id)
     if review is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
-    # a muted author's post still opens when asked for directly; a blocked one doesn't
+    await _ensure_not_blocked(db, review, viewer)
+    return await build_review_response(db, review, viewer)
+
+
+async def _ensure_not_blocked(db: AsyncSession, review: Review, viewer: User | None) -> None:
+    """A muted author's post still opens when asked for directly; a blocked one doesn't,
+    and neither do its replies or earlier versions."""
     if viewer is not None and review.user_id != viewer.id and await is_blocked_either(db, viewer.id, review.user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
-    return await build_review_response(db, review, viewer)
 
 
 _REPLY_ORDER = {"recent": Review.date_created.desc(), "oldest": Review.date_created.asc()}
@@ -1027,6 +1111,7 @@ async def review_replies(
     target_id = post.repost_of_id or post.id
     target = await db.get(Review, target_id)
     op_author_id = target.user_id if target is not None else None
+    await _ensure_not_blocked(db, target or post, viewer)
     base = Review.parent_id == target_id
     if viewer is not None:
         base = and_(base, Review.user_id.not_in(hidden_user_ids_select(viewer.id)))
@@ -1058,13 +1143,13 @@ async def review_replies(
         )).scalars().all():
             op_replies.setdefault(orr.parent_id, orr)
 
-    items = []
-    for r in page:
-        opr = op_replies.get(r.id)
-        items.append(ReplyItem(
-            reply=await build_review_response(db, r, viewer),
-            op_reply=await build_review_response(db, opr, viewer) if opr is not None else None,
-        ))
+    # Replies and the author's answers to them are built together, then paired back up.
+    wanted = list(page) + [op_replies[r.id] for r in page if r.id in op_replies]
+    built = {resp.id: resp for resp in await build_review_responses(db, wanted, viewer)}
+    items = [
+        ReplyItem(reply=built[r.id], op_reply=built[op_replies[r.id].id] if r.id in op_replies else None)
+        for r in page
+    ]
     return RepliesResponse(items=items, next_cursor=next_cursor)
 
 
@@ -1081,6 +1166,7 @@ async def review_versions(
     review = await db.get(Review, review_id)
     if review is None or review.content_type is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Review not found.")
+    await _ensure_not_blocked(db, review, viewer)
     rows = (await db.execute(
         select(Review).where(
             Review.user_id == review.user_id,
@@ -1090,7 +1176,7 @@ async def review_versions(
             Review.is_deleted.is_(False),
         ).order_by(Review.id.desc()).limit(limit + 1).offset(cursor)
     )).scalars().all()
-    items = [await build_review_response(db, r, viewer) for r in rows[:limit]]
+    items = await build_review_responses(db, list(rows[:limit]), viewer)
     next_cursor = cursor + limit if len(rows) > limit else None
     return ReviewVersionsResponse(items=items, next_cursor=next_cursor)
 
@@ -1106,13 +1192,14 @@ async def review_history(
     review = await db.get(Review, review_id)
     if review is None or review.content_type is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Review not found.")
+    await _ensure_not_blocked(db, review, viewer)
     rows = (await db.execute(
         select(Review).where(*_version_conds(review))
         .order_by(Review.id.desc()).limit(settings.REVIEW_HISTORY_MAX)
     )).scalars().all()
     if review not in rows and not review.is_deleted:
         rows.append(review)
-    return ReviewHistoryResponse(items=[await build_review_response(db, r, viewer) for r in rows])
+    return ReviewHistoryResponse(items=await build_review_responses(db, list(rows), viewer))
 
 
 @router.get("/objects/{content_type}/{object_id}/my-review", response_model=MyReviewResponse)
@@ -1229,5 +1316,5 @@ async def object_reviews(
         page = rows[:limit]
         next_cursor = cursor + limit if len(rows) > limit else None
 
-    items = [await build_review_response(db, r, viewer) for r in page]
+    items = await build_review_responses(db, list(page), viewer)
     return ObjectReviewsResponse(items=items, next_cursor=next_cursor)

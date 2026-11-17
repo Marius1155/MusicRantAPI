@@ -21,6 +21,8 @@ celery_app = Celery(
         "app.workers.rating_tasks",
         "app.workers.feed_tasks",
         "app.workers.search_tasks",
+        # Was only ever registered because another module happened to import it.
+        "app.workers.video_tasks",
     ],
 )
 
@@ -124,9 +126,12 @@ def run_async(coro) -> None:
     from app.core.database import dispose_engines
     from app.core.redis import dispose_redis
 
+    from app.core import tasks as bg_tasks
+
     async def _run():
         try:
             await coro
+            await bg_tasks.drain()  # follow-up enqueues must land before the loop closes
         finally:
             # Both always run: leaving Redis pooled on a dead loop is what caused the outage.
             try:

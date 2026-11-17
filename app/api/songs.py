@@ -18,7 +18,7 @@ from app.services.catalog import songs as svc
 router = APIRouter(tags=["songs"], dependencies=[Depends(cache_detail())])
 
 _Limit = Query(20, ge=1, le=100)
-_Offset = Query(0, ge=0)
+_Offset = Query(0, ge=0, le=5000)
 
 
 @router.get("/songs/{song_id}", response_model=SongDetailResponse)

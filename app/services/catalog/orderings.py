@@ -127,7 +127,9 @@ async def _songs(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], Orde
 
 
 async def _covers(db: AsyncSession, ids: list[int]) -> dict[tuple[str, int], OrderingObject]:
-    rows = (await db.execute(select(Cover).where(Cover.id.in_(ids)))).scalars().all()
+    rows = (await db.execute(
+        select(Cover).where(Cover.id.in_(ids), Cover.status == CoverStatus.APPROVED)
+    )).scalars().all()
     proj_ids = [c.object_id for c in rows if c.content_type == "projects"]
     song_ids = [c.object_id for c in rows if c.content_type == "songs"]
     projects = {p.id: p for p in (await db.execute(

@@ -63,16 +63,16 @@ async def _song_best_projects(db: AsyncSession, song_ids: list[int]) -> dict[int
     single/compilation). The client opens this when a song is tapped (songs have no detail)."""
     if not song_ids:
         return {}
+    # DISTINCT ON keeps one row per song in the database. A hit that sits on thousands of
+    # releases otherwise sent every one of those rows back just to keep the first.
     rows = (await db.execute(
         select(ProjectSong.song_id, Project.id)
         .join(Project, Project.id == ProjectSong.project_id)
         .where(ProjectSong.song_id.in_(song_ids))
+        .distinct(ProjectSong.song_id)
         .order_by(ProjectSong.song_id, Project.number_of_songs.desc(), Project.id)
     )).all()
-    best: dict[int, int] = {}
-    for sid, pid in rows:
-        best.setdefault(sid, pid)  # first per song = most songs (query is ordered)
-    return best
+    return {sid: pid for sid, pid in rows}
 
 
 async def song_summaries(

@@ -40,8 +40,14 @@ async def is_refresh_token_valid(jti: str) -> bool:
     return await redis.exists(f"refresh:{jti}") == 1
 
 
-async def revoke_refresh_token(jti: str) -> None:
-    await redis.delete(f"refresh:{jti}")
+async def revoke_refresh_token(jti: str, user_id: int | None = None) -> None:
+    """Drop one refresh token. Pass the user so its jti also leaves their index: every
+    rotation adds one, and the index's TTL is renewed on each, so it otherwise only grows."""
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.delete(f"refresh:{jti}")
+        if user_id is not None:
+            pipe.srem(_user_jtis_key(user_id), jti)
+        await pipe.execute()
 
 
 async def revoke_all_refresh_tokens(user_id: int) -> None:
@@ -89,8 +95,19 @@ async def _get_code(key: str) -> dict[str, str] | None:
     return data or None
 
 
-async def _incr_attempts(key: str) -> int:
-    return await redis.hincrby(key, "attempts", 1)
+# Counts a guess only while the code still exists (a bare HINCRBY would recreate an expired
+# key with no TTL). Returns the attempt number, or -1 when there is no code.
+_CLAIM_ATTEMPT_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+return redis.call('HINCRBY', KEYS[1], 'attempts', 1)
+"""
+
+
+async def _claim_attempt(key: str) -> int:
+    """Take one guess at a code, atomically, BEFORE it is compared. Checking the counter
+    first and incrementing after let any number of parallel requests all read "0 attempts"
+    and each get a guess; counting first caps guesses at the limit whatever the concurrency."""
+    return int(await redis.eval(_CLAIM_ATTEMPT_LUA, 1, key))
 
 
 # Email verification (signup)
@@ -104,8 +121,8 @@ async def get_verification_code(email: str) -> tuple[str, int] | None:
     return (data["hash"], int(data.get("attempts", 0))) if data else None
 
 
-async def increment_verification_attempts(email: str) -> int:
-    return await _incr_attempts(_emailverify_key(email))
+async def claim_verification_attempt(email: str) -> int:
+    return await _claim_attempt(_emailverify_key(email))
 
 
 async def clear_verification_code(email: str) -> None:
@@ -123,8 +140,8 @@ async def get_password_reset_code(email: str) -> tuple[str, int] | None:
     return (data["hash"], int(data.get("attempts", 0))) if data else None
 
 
-async def increment_password_reset_attempts(email: str) -> int:
-    return await _incr_attempts(_pwreset_key(email))
+async def claim_password_reset_attempt(email: str) -> int:
+    return await _claim_attempt(_pwreset_key(email))
 
 
 async def clear_password_reset_code(email: str) -> None:
@@ -145,8 +162,8 @@ async def get_email_change(user_id: int) -> tuple[str, str, int] | None:
     return data["new_email"], data["hash"], int(data.get("attempts", 0))
 
 
-async def increment_email_change_attempts(user_id: int) -> int:
-    return await _incr_attempts(_emailchange_key(user_id))
+async def claim_email_change_attempt(user_id: int) -> int:
+    return await _claim_attempt(_emailchange_key(user_id))
 
 
 async def clear_email_change(user_id: int) -> None:
@@ -216,7 +233,9 @@ async def mark_pushed(key: str, ttl_seconds: int) -> None:
 async def push_cap_ok(recipient_id: int, limit: int, window_sec: int) -> bool:
     """Global per-recipient push cap (fixed window). True if under the cap."""
     key = f"pushcap:{recipient_id}"
-    n = await redis.incr(key)
-    if n == 1:
-        await redis.expire(key, window_sec)
+    # EXPIRE NX with the INCR: a key stranded without a TTL would mute this person's pushes for good.
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.incr(key)
+        pipe.expire(key, window_sec, nx=True)
+        n, _ = await pipe.execute()
     return n <= limit

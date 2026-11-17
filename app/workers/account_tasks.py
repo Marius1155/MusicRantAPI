@@ -17,7 +17,7 @@ from app.core.database import async_session_factory
 from app.search import indexing
 from app.integrations import s3_media
 from app.models.messaging import Message, MessageType
-from app.models.user import User
+from app.models.user import ProfileFavorite, User
 from app.services.profile_colors import COMPANION_FIELDS
 from app.utils.colors import COLOR_FIELDS
 from app.workers.celery_app import celery_app, run_async
@@ -45,8 +45,8 @@ async def _purge_deleted_accounts() -> None:
 
         for user in users:
             # Delete their images (best-effort; logs on failure, doesn't raise).
-            await s3_media.delete_media(s3_media.avatar_prefix(user.id))
-            await s3_media.delete_media(s3_media.banner_prefix(user.id))
+            # Everything under users/{id}: picture, banner, and profile-design images.
+            await s3_media.delete_media(f"users/{user.id}")
 
             user.email = f"deleted_{user.id}@deleted.invalid"
             user.username = f"deleted_{user.id}"
@@ -64,6 +64,7 @@ async def _purge_deleted_accounts() -> None:
                 setattr(user, f"custom_{field}", "")
             for comp in COMPANION_FIELDS:
                 setattr(user, f"recommended_{comp}", "")
+            user.profile_design = None  # can hold their own text (stickers) and image URLs
             user.search_text = ""
             user.is_active = False
 
@@ -89,6 +90,7 @@ async def _purge_deleted_accounts() -> None:
                 )
                 if still_referenced is None:
                     await s3_media.delete_media(public_id)
+            await session.execute(delete(ProfileFavorite).where(ProfileFavorite.user_id.in_(ids)))
             await session.execute(
                 update(Message).where(Message.sender_id.in_(ids))
                 .values(is_deleted=True, text=None, media_url=None, public_id=None)

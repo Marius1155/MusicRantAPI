@@ -70,7 +70,7 @@ def _jpeg(w=1200, h=1200):
 
 
 def _confirm(**kw):
-    base = dict(role="avatar", prefix="users/7/profile", user_id=7, token="tok", current_url=None)
+    base = dict(role="avatar", prefix="users/7/profile", user_id=7, token="token-0001", current_url=None)
     base.update(kw)
     return asyncio.run(media_uploads.confirm(**base))
 
@@ -117,7 +117,7 @@ def test_a_non_image_upload_is_rejected_and_cleaned_up(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         _confirm()
     assert exc.value.status_code == 422
-    assert store.deleted == ["uploads/7/tok"]
+    assert store.deleted == ["uploads/7/token-0001"]
     assert "store_renditions" not in store.calls
 
 
@@ -173,7 +173,7 @@ def test_an_oversized_object_is_refused_even_though_it_declared_otherwise(monkey
     with pytest.raises(HTTPException) as exc:
         _confirm()
     assert exc.value.status_code == 422
-    assert store.deleted == ["uploads/7/tok"]
+    assert store.deleted == ["uploads/7/token-0001"]
     assert store.renditions == {}
 
 
@@ -267,7 +267,7 @@ def test_presign_skips_the_upload_when_the_sender_already_has_those_bytes(monkey
         return "https://media.musicrant.app/dm/u7/abc/v1/w1024.webp"
 
     monkeypatch.setattr(s3_media, "prefix_exists", already_there)
-    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abc" * 16))
+    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abcd" * 16))
     assert ticket.deduped is True
     assert ticket.upload_url == ""          # nothing to upload
     assert ticket.media_token.startswith("sha:")
@@ -285,7 +285,7 @@ def test_presign_still_mints_a_url_for_bytes_it_has_not_seen(monkeypatch):
 
     monkeypatch.setattr(s3_media, "prefix_exists", nothing)
     monkeypatch.setattr(s3_media, "build_upload_url", build)
-    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abc" * 16))
+    ticket = asyncio.run(media_uploads.presign(7, "image/jpeg", 1000, digest="abcd" * 16))
     assert ticket.deduped is False
     assert ticket.upload_url == "https://s3/put"
 

@@ -107,6 +107,40 @@ async def _absorb_artists(db: AsyncSession, winner_id: int, loser_id: int) -> No
         )
 
 
+async def _repoint_references(db: AsyncSession, winner_id: int, loser_id: int) -> None:
+    """Everything else that names a song by id: post orderings and song rankings, profile
+    favourites, and songs shared in messages. Left alone they point at a deleted row and the
+    item just vanishes from the post, profile or chat."""
+    from app.models.messaging import Message
+    from app.models.social import RankedItem
+    from app.models.user import ProfileFavorite
+
+    await db.execute(
+        update(RankedItem)
+        .where(RankedItem.content_type == "songs", RankedItem.object_id == loser_id)
+        .values(object_id=winner_id)
+    )
+    await db.execute(
+        update(Message)
+        .where(Message.shared_content_type == "songs", Message.shared_object_id == loser_id)
+        .values(shared_object_id=winner_id)
+    )
+    # (user, type, object) is unique: someone who favourited both keeps the winner's row.
+    has_winner = select(ProfileFavorite.user_id).where(
+        ProfileFavorite.content_type == "songs", ProfileFavorite.object_id == winner_id)
+    await db.execute(
+        delete(ProfileFavorite).where(
+            ProfileFavorite.content_type == "songs", ProfileFavorite.object_id == loser_id,
+            ProfileFavorite.user_id.in_(has_winner),
+        )
+    )
+    await db.execute(
+        update(ProfileFavorite)
+        .where(ProfileFavorite.content_type == "songs", ProfileFavorite.object_id == loser_id)
+        .values(object_id=winner_id)
+    )
+
+
 async def _resolve_double_reviews(db: AsyncSession, winner_id: int) -> int:
     """One effective rating per user per object: keep each user's newest, supersede the rest.
 
@@ -233,6 +267,8 @@ async def merge_songs(db: AsyncSession, request: SongMergeRequest, reviewer_id: 
         .where(Review.content_type == "songs", Review.object_id == loser.id)
         .values(object_id=winner.id)
     )
+    await _repoint_references(db, winner.id, loser.id)
+
     superseded = await _resolve_double_reviews(db, winner.id)
 
     await db.execute(delete(Song).where(Song.id == loser.id))

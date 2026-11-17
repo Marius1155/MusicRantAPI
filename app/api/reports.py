@@ -194,6 +194,7 @@ async def resolve_report(
     """Resolve: a reported post/review is taken down; reported catalog data is left for a
     manual fix; reported users are just marked handled (suspension is a separate action)."""
     report = await _settle(db, report_id, ReportStatus.RESOLVED, _staff)
+    moderation.log_action(db, _staff.id, "report.resolve", report.content_type, report.object_id)
     artists, series = set(), set()
     taken_down_msg = None
     if report.content_type == "reviews":
@@ -216,8 +217,8 @@ async def resolve_report(
         if to_destroy is not None:
             await s3_media.delete_media(to_destroy[0])
         event = {"type": realtime.EV_MESSAGE_DELETED, "conversation_id": conv_id, "message_id": msg_id}
-        for p in await messaging_svc.active_participants(db, conv_id):
-            await realtime.publish(p.user_id, event)
+        await realtime.publish_many(
+            [p.user_id for p in await messaging_svc.active_participants(db, conv_id)], event)
     await db.refresh(report)
     return report
 
@@ -227,6 +228,7 @@ async def dismiss_report(
     report_id: int, _staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db),
 ):
     report = await _settle(db, report_id, ReportStatus.DISMISSED, _staff)
+    moderation.log_action(db, _staff.id, "report.dismiss", report.content_type, report.object_id)
     await db.commit()
     await db.refresh(report)
     return report

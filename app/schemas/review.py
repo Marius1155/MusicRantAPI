@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.models.social import MediaKind, SubReviewTopic
 from app.schemas.common import Colors12, OrderingObject
+from app.utils.links import require_giphy_url
 from app.services.ratings import ORDERABLE_TYPES, REVIEWABLE_TYPES, VALID_STARS
 
 # absolute ceilings; the endpoint enforces the tier-specific limit on top
@@ -57,8 +58,13 @@ class MediaUploadResponse(BaseModel):
 
 class GifRef(BaseModel):
     url: str = Field(max_length=500)
-    width: int = Field(ge=1)
-    height: int = Field(ge=1)
+    width: int = Field(ge=1, le=10000)
+    height: int = Field(ge=1, le=10000)
+
+    @field_validator("url")
+    @classmethod
+    def _giphy_only(cls, v: str) -> str:
+        return require_giphy_url(v)
 
 
 class MentionRef(BaseModel):
@@ -150,8 +156,8 @@ class CreateReviewRequest(BaseModel):
     stars: float
     title: str = Field(default="", max_length=255)
     text: str = Field(default="", max_length=_REVIEW_TEXT_CEIL)
-    subreviews: list[SubReviewItem] | None = None
-    song_ranking: list[int] | None = None  # ordered song ids, project reviews only
+    subreviews: list[SubReviewItem] | None = Field(default=None, max_length=20)
+    song_ranking: list[int] | None = Field(default=None, max_length=200)  # ordered song ids, project reviews only
     mentions: list[MentionRef] | None = Field(default=None, max_length=50)
 
     _v = field_validator("stars")(_check_stars)
@@ -198,7 +204,7 @@ class EditReviewRequest(BaseModel):
     stars: float | None = None
     title: str | None = Field(default=None, max_length=255)
     text: str | None = Field(default=None, max_length=_REVIEW_TEXT_CEIL)
-    subreviews: list[SubReviewItem] | None = None  # full replacement when provided
+    subreviews: list[SubReviewItem] | None = Field(default=None, max_length=20)  # full replacement when provided
     mentions: list[MentionRef] | None = Field(default=None, max_length=50)  # full replacement when provided
 
     @field_validator("stars")

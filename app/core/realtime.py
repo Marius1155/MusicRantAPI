@@ -60,8 +60,15 @@ async def publish(user_id: int, event: dict) -> None:
 
 
 async def publish_many(user_ids, event: dict) -> None:
-    for uid in user_ids:
-        await publish(uid, event)
+    """One round trip for the lot: a 250-member group message was 250 awaited publishes."""
+    user_ids = list(user_ids)
+    if not user_ids:
+        return
+    data = json.dumps(event, default=_json_default)
+    async with redis.pipeline(transaction=False) as pipe:
+        for uid in user_ids:
+            pipe.publish(user_channel(uid), data)
+        await pipe.execute()
 
 
 async def set_presence(user_id: int, focus: str = "app") -> None:
@@ -71,6 +78,18 @@ async def set_presence(user_id: int, focus: str = "app") -> None:
 
 async def clear_presence(user_id: int) -> None:
     await redis.delete(_presence_key(user_id))
+
+
+async def online_among(user_ids) -> set[int]:
+    """Which of these users are connected, in one round trip."""
+    user_ids = list(user_ids)
+    if not user_ids:
+        return set()
+    async with redis.pipeline(transaction=False) as pipe:
+        for uid in user_ids:
+            pipe.exists(_presence_key(uid))
+        flags = await pipe.execute()
+    return {uid for uid, on in zip(user_ids, flags) if on}
 
 
 async def get_presence(user_id: int) -> str | None:

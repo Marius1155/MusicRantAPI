@@ -88,6 +88,9 @@ class Message(Base):
             "uq_messages_sender_client_id", "sender_id", "client_msg_id", unique=True,
             postgresql_where=text("client_msg_id IS NOT NULL"),
         ),
+        # "is this stored file still referenced?" on delete, and the video finalize lookup
+        Index("ix_messages_public_id", "public_id", postgresql_where=text("public_id IS NOT NULL")),
+        Index("ix_messages_sender", "sender_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
 from app.models.event import Event, EventSeries
-from app.models.media import Cover, MusicVideo, PerformanceVideo
+from app.models.media import Cover, CoverStatus, MusicVideo, PerformanceVideo
 from app.models.music import Project, Song
 from app.models.social import Review
 from app.models.user import User
@@ -62,7 +62,10 @@ async def entity_exists(db: AsyncSession, content_type: str, object_id: int) -> 
     if content_type == "users":
         u = await db.get(User, object_id)
         return u is not None and u.is_active and u.deleted_at is None
-    return await db.get(_CATALOG[content_type][0], object_id) is not None
+    entity = await db.get(_CATALOG[content_type][0], object_id)
+    if isinstance(entity, Cover) and entity.status != CoverStatus.APPROVED:
+        return False  # not public until an admin approves it
+    return entity is not None
 
 
 def _user_mini(u: User) -> dict:

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user
 from app.core.database import get_db
+from app.core.ratelimit import rate_limit
 from app.models.user import User, UserBlock, UserMute, user_follows
 from app.schemas.notification import RelationshipListResponse, UserSummary
 from app.schemas.profile import ConnectionsResponse, ConnectionUser
@@ -40,7 +41,9 @@ async def _unfollow(db: AsyncSession, follower: User, followed: User) -> None:
 
 # Follow / unfollow / followers / following
 
-@router.post("/{user_id}/follow", status_code=204)
+# A new follow notifies its target, so follow/unfollow churn is a notification pump.
+@router.post("/{user_id}/follow", status_code=204,
+             dependencies=[Depends(rate_limit(60, 60, "follow"))])
 async def follow_user(
     user_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
@@ -85,6 +88,12 @@ async def _connections(
 ) -> ConnectionsResponse:
     """List one side of a follow edge, putting people the viewer follows first.
     listed_is/anchor_is are the user_follows columns the listed user / the profile occupy."""
+    # Same visibility as the profile itself: gone, deactivated or blocked either way is a 404.
+    anchor = await db.get(User, anchor_id)
+    if anchor is None or not anchor.is_active or (
+        anchor_id != viewer_id and await is_blocked_either(db, viewer_id, anchor_id)
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found.")
     vf = user_follows.alias("vf")
     viewer_follows = vf.c.follower_id.isnot(None)
     rows = (await db.execute(

@@ -25,7 +25,7 @@ async def project_detail(project_id: int, db: AsyncSession = Depends(get_db)):
 async def project_music_videos(
     project_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await svc.list_project_music_videos(db, project_id, limit=limit, offset=offset)
@@ -35,7 +35,7 @@ async def project_music_videos(
 async def project_performances(
     project_id: int,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     return await svc.list_project_performances(db, project_id, limit=limit, offset=offset)

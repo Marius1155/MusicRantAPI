@@ -13,7 +13,7 @@ from app.services.catalog import genres as svc
 router = APIRouter(tags=["genres"], dependencies=[Depends(cache_public())])
 
 _Limit = Query(20, ge=1, le=100)
-_Offset = Query(0, ge=0)
+_Offset = Query(0, ge=0, le=5000)
 
 
 @router.get("/genres/{genre_id}", response_model=GenreDetailResponse)

@@ -147,6 +147,16 @@ Resources:
             Condition:
               StringEquals:
                 AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${MediaDistribution}"
+          # Originals live in this bucket too (_orig/...), and they are the raw upload:
+          # un-re-encoded, with whatever EXIF/GPS the phone wrote. Without this the allow
+          # above serves them to anyone who edits a rendition URL into its original's key,
+          # and a private message's original bypasses the signed-cookie path (dm/* only).
+          - Sid: NeverServeOriginals
+            Effect: Deny
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${MediaBucket.Arn}/_orig/*"
 
   MediaDistribution:
     Type: AWS::CloudFront::Distribution

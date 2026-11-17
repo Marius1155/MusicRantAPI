@@ -18,7 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import feed_keys
@@ -251,6 +251,15 @@ async def _discovery(db: AsyncSession, user_id: int) -> list[int]:
     return ids
 
 
+# Stands in for "this artist has no reviews" in the hot-reviews cache (ids start at 1).
+_NO_REVIEWS = "0"
+_NO_REVIEWS_TTL_SEC = 900
+
+
+def _hot_ids(cached) -> list[int]:
+    return [int(i) for i in cached if i != _NO_REVIEWS]
+
+
 async def _query_hot_reviews(db: AsyncSession, artist_id: int, limit: int) -> list[tuple[int, float]]:
     """Top `limit` reviews of one artist's music by popularity, with their scores."""
     rows = (await db.execute(
@@ -277,18 +286,22 @@ async def hot_reviews_for_artist(db: AsyncSession, artist_id: int) -> list[int]:
 
     cached = await redis.zrevrange(key, 0, want - 1)
     if cached:
-        return [int(i) for i in cached]
+        return _hot_ids(cached)
 
     lock = feed_keys.artist_hot_reviews_lock(artist_id)
     if await redis.set(lock, 1, nx=True, ex=30):
         try:
             top = await _query_hot_reviews(db, artist_id, settings.FEED_ARTIST_HOT_REVIEWS_SIZE)
-            if top:
-                async with redis.pipeline(transaction=True) as pipe:
-                    pipe.delete(key)
-                    pipe.zadd(key, {str(rid): score for rid, score in top})
-                    pipe.expire(key, settings.FEED_ARTIST_HOT_REVIEWS_TTL_SEC)
-                    await pipe.execute()
+            # An artist nobody has reviewed is cached too (a marker, for a shorter time).
+            # Otherwise every feed build re-queried each such artist, and builds running at
+            # the same moment each sat out the 2s lock wait below, per artist.
+            members = {str(rid): score for rid, score in top} or {_NO_REVIEWS: -1.0}
+            ttl = settings.FEED_ARTIST_HOT_REVIEWS_TTL_SEC if top else _NO_REVIEWS_TTL_SEC
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.delete(key)
+                pipe.zadd(key, members)
+                pipe.expire(key, ttl)
+                await pipe.execute()
             return [rid for rid, _ in top[:want]]
         finally:
             await redis.delete(lock)
@@ -298,7 +311,7 @@ async def hot_reviews_for_artist(db: AsyncSession, artist_id: int) -> list[int]:
         await asyncio.sleep(0.2)
         cached = await redis.zrevrange(key, 0, want - 1)
         if cached:
-            return [int(i) for i in cached]
+            return _hot_ids(cached)
     return [rid for rid, _ in await _query_hot_reviews(db, artist_id, want)]
 
 
@@ -564,19 +577,29 @@ async def following_feed(
     their replies. Muted authors are excluded; blocked users are already off the follow
     graph. id order == creation order, so `id < cursor` walks back through the timeline
     stably."""
-    followed = select(user_follows.c.followed_id).where(user_follows.c.follower_id == user_id)
+    # Per followed account, its newest posts through (user_id, id); then the newest of those.
+    # Asked as one "posts by anyone I follow, newest first, limit N", Postgres walks the whole
+    # table from the newest post down until it has found N by followed accounts: measured at
+    # 24s on 8M posts for someone following 7 people, 4ms this way.
     muted = select(UserMute.muted_id).where(UserMute.muter_id == user_id)
-    stmt = (
-        select(Review)
-        .where(
-            Review.user_id.in_(followed),
-            Review.user_id.not_in(muted),
-            Review.is_deleted.is_(False),
-            Review.is_latest.is_(True),
-        )
-        .order_by(Review.id.desc())
-        .limit(limit)
+    followed = (
+        select(user_follows.c.followed_id)
+        .where(user_follows.c.follower_id == user_id, user_follows.c.followed_id.not_in(muted))
+        .subquery("f")
+    )
+    newest = select(Review.id).where(
+        Review.user_id == followed.c.followed_id,
+        Review.is_deleted.is_(False),
+        Review.is_latest.is_(True),
     )
     if cursor is not None:
-        stmt = stmt.where(Review.id < cursor)
+        newest = newest.where(Review.id < cursor)
+    newest = newest.order_by(Review.id.desc()).limit(limit).lateral("r")
+    ids = (
+        select(newest.c.id)
+        .select_from(followed.join(newest, true()))
+        .order_by(newest.c.id.desc())
+        .limit(limit)
+    )
+    stmt = select(Review).where(Review.id.in_(ids)).order_by(Review.id.desc())
     return list((await db.execute(stmt)).scalars())

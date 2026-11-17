@@ -12,7 +12,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select, true, update
+from sqlalchemy import delete, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -511,12 +511,21 @@ async def remove_reaction(db: AsyncSession, message: Message, user: User) -> Non
 
 # Receipts
 
+def _capped(conv_id: int, up_to_id: int):
+    """A receipt can't claim a message that doesn't exist yet: the client names the id, and
+    an inflated one would show everything sent later as already seen."""
+    latest = select(func.coalesce(Conversation.latest_message_id, 0)).where(
+        Conversation.id == conv_id).scalar_subquery()
+    return func.least(up_to_id, latest)
+
+
 async def mark_read(db: AsyncSession, conv_id: int, user: User, up_to_id: int) -> None:
     await db.execute(
         update(ConversationParticipant)
         .where(ConversationParticipant.conversation_id == conv_id,
                ConversationParticipant.user_id == user.id)
-        .values(last_read_message_id=up_to_id, last_delivered_message_id=up_to_id, unread_count=0)
+        .values(last_read_message_id=_capped(conv_id, up_to_id),
+                last_delivered_message_id=_capped(conv_id, up_to_id), unread_count=0)
     )
 
 
@@ -526,52 +535,63 @@ async def mark_delivered(db: AsyncSession, conv_id: int, user: User, up_to_id: i
         .where(ConversationParticipant.conversation_id == conv_id,
                ConversationParticipant.user_id == user.id,
                func.coalesce(ConversationParticipant.last_delivered_message_id, 0) < up_to_id)
-        .values(last_delivered_message_id=up_to_id)
+        .values(last_delivered_message_id=_capped(conv_id, up_to_id))
     )
 
 
 # Realtime delivery + push (call after commit)
 
-async def _push_allowed(db: AsyncSession, user_id: int) -> bool:
-    # Only the two columns it needs, so it doesn't depend on the rest of the settings row.
-    row = (await db.execute(
-        select(UserSettings.notif_messages, UserSettings.push_enabled).where(UserSettings.user_id == user_id)
-    )).first()
-    return row is None or (row.notif_messages and row.push_enabled)
+async def _push_refusers(db: AsyncSession, user_ids: list[int]) -> set[int]:
+    """Those of [user_ids] who turned message pushes (or all pushes) off. No row = defaults = on."""
+    rows = await db.execute(
+        select(UserSettings.user_id).where(
+            UserSettings.user_id.in_(user_ids),
+            or_(UserSettings.notif_messages.is_(False), UserSettings.push_enabled.is_(False)),
+        )
+    )
+    return set(rows.scalars().all())
 
 
 async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: User,
                   *, push_preview: str | None = None) -> None:
-    """Publish a realtime event to every other active participant; push to those offline."""
-    parts = await active_participants(db, conv.id)
-    sender_name = sender.display_name or sender.username
-    for p in parts:
-        # A pending DM request is meant to reach the recipient - that is what they accept or
-        # decline. A pending group invite is not: the invitee should not see the group's
-        # traffic until they join.
-        if conv.is_group and not p.accepted and p.user_id != sender.id:
-            continue
-        try:
-            await realtime.publish(p.user_id, event)  # echo to the sender's other devices too
-        except Exception:
-            logger.warning("message realtime publish failed for user %s", p.user_id, exc_info=True)
-        if p.user_id == sender.id:
-            continue
-        if push_preview is None or is_muted(p):
-            continue
-        # The message is already committed when this runs, so a failure from here on must not
-        # reach the sender as an error: that made clients retry messages that had been sent.
-        try:
-            if await realtime.get_presence(p.user_id) is not None:
-                continue  # connected -> already delivered live
-            # A savepoint, so a failed read rolls back only itself and the session (and the
-            # caller's loaded objects) stay usable for the next participant.
-            async with db.begin_nested():
-                allowed = await _push_allowed(db, p.user_id)
-            if not allowed:
-                continue
-            title = conv.name or sender_name
-            body = f"{sender_name}: {push_preview}" if conv.is_group else push_preview
-            enqueue_push(p.user_id, title, body, {"type": "message", "conversation_id": str(conv.id)})
-        except Exception:
-            logger.warning("message push failed for user %s", p.user_id, exc_info=True)
+    """Publish a realtime event to every other active participant; push to those offline.
+
+    Batched: one Redis round trip to publish, one for presence, one query for push settings.
+    Per participant it was three round trips each, inside the sender's request, which is
+    seconds for a full group."""
+    # A pending DM request is meant to reach the recipient - that is what they accept or
+    # decline. A pending group invite is not: the invitee should not see the group's
+    # traffic until they join.
+    parts = [
+        p for p in await active_participants(db, conv.id)
+        if not (conv.is_group and not p.accepted and p.user_id != sender.id)
+    ]
+    # The message is already committed when this runs, so a failure from here on must not
+    # reach the sender as an error: that made clients retry messages that had been sent.
+    try:
+        # includes the sender: echo to their other devices too
+        await realtime.publish_many([p.user_id for p in parts], event)
+    except Exception:
+        logger.warning("message realtime publish failed for conversation %s", conv.id, exc_info=True)
+    if push_preview is None:
+        return
+    targets = [p.user_id for p in parts if p.user_id != sender.id and not is_muted(p)]
+    if not targets:
+        return
+    try:
+        online = await realtime.online_among(targets)  # connected -> already delivered live
+        offline = [uid for uid in targets if uid not in online]
+        if not offline:
+            return
+        # A savepoint, so a failed read rolls back only itself and the session (and the
+        # caller's loaded objects) stay usable.
+        async with db.begin_nested():
+            refusers = await _push_refusers(db, offline)
+        sender_name = sender.display_name or sender.username
+        title = conv.name or sender_name
+        body = f"{sender_name}: {push_preview}" if conv.is_group else push_preview
+        for uid in offline:
+            if uid not in refusers:
+                enqueue_push(uid, title, body, {"type": "message", "conversation_id": str(conv.id)})
+    except Exception:
+        logger.warning("message push failed for conversation %s", conv.id, exc_info=True)

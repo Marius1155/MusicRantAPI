@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
 from app.models.event import Event, EventSeries
-from app.models.media import Cover, MusicVideo, PerformanceVideo, music_video_songs, performance_video_artists
+from app.models.media import Cover, CoverStatus, MusicVideo, PerformanceVideo, music_video_songs, performance_video_artists
 from app.models.mixins import build_search_text
 from app.models.music import Project, ProjectArtist, Song, SongArtist
 from app.models.social import ObjectCategoryRating, SubReview, SubReviewTopic
@@ -126,18 +126,26 @@ def _average(obj, prefix: str) -> float:
 ORDER_MODELS = {**ENTITY_MODELS, "artists": Artist, "event_series": EventSeries}
 
 
+def _if_public(entity):
+    """A submitted cover that is pending or rejected can't be reviewed or put in an ordering:
+    either would publish artwork no admin has approved."""
+    if isinstance(entity, Cover) and entity.status != CoverStatus.APPROVED:
+        return None
+    return entity
+
+
 async def load_entity(db: AsyncSession, content_type: str, object_id: int):
     model = ENTITY_MODELS.get(content_type)
     if model is None:
         return None
-    return await db.get(model, object_id)
+    return _if_public(await db.get(model, object_id))
 
 
 async def object_exists(db: AsyncSession, content_type: str, object_id: int) -> bool:
     model = ORDER_MODELS.get(content_type)
     if model is None:
         return False
-    return await db.get(model, object_id) is not None
+    return _if_public(await db.get(model, object_id)) is not None
 
 
 def is_released(entity, content_type: str) -> bool:

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import jwt
 from passlib.context import CryptContext
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 
@@ -35,6 +36,16 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain: str, hashed: str) -> bool:
     return _pwd_context.verify(plain, hashed)
+
+
+async def hash_password_async(password: str) -> str:
+    """bcrypt is a few hundred ms of pure CPU; on the event loop it stalls every other
+    request and socket for that long, so request handlers use these instead."""
+    return await run_in_threadpool(hash_password, password)
+
+
+async def verify_password_async(plain: str, hashed: str) -> bool:
+    return await run_in_threadpool(verify_password, plain, hashed)
 
 
 def create_access_token(user_id: int) -> str:

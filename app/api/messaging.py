@@ -182,7 +182,11 @@ async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
         .limit(limit + 1)
     )
     if cursor:
-        stmt = stmt.where(Conversation.last_activity_at < datetime.fromisoformat(cursor))
+        try:
+            before = datetime.fromisoformat(cursor)
+        except ValueError:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Bad cursor.")
+        stmt = stmt.where(Conversation.last_activity_at < before)
     rows = (await db.execute(stmt)).all()
     has_more = len(rows) > limit
     rows = rows[:limit]
@@ -215,7 +219,10 @@ async def list_requests(
 
 # Create
 
-@router.post("/conversations/dm", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED)
+# Opening chats and inviting people reaches strangers (a request row, and a push for an
+# invite), so each is capped per user.
+@router.post("/conversations/dm", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(rate_limit(60, 3600, "startdm"))])
 async def start_dm(
     body: StartDMRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
@@ -224,7 +231,8 @@ async def start_dm(
     return await _conversation_detail(db, conv, current_user.id)
 
 
-@router.post("/conversations/group", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED)
+@router.post("/conversations/group", response_model=ConversationDetail, status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(rate_limit(20, 3600, "creategroup"))])
 async def create_group(
     body: CreateGroupRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
@@ -486,7 +494,8 @@ async def send_message(
     return MessageResponse(**msg_dict)
 
 
-@router.get("/messaging/media-access", response_model=MediaAccessResponse)
+@router.get("/messaging/media-access", response_model=MediaAccessResponse,
+            dependencies=[Depends(rate_limit(30, 60, "mediaaccess"))])
 async def media_access(_user: User = Depends(get_current_user)):
     """Cookies that let this client read DM media off the CDN.
 
@@ -531,6 +540,7 @@ async def edit_message(
     if message is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
     conv = await db.get(Conversation, message.conversation_id)
+    await svc.require_member(db, message.conversation_id, current_user.id)  # not after leaving
     await svc.edit_message(db, message, current_user, body.text)
     await db.commit()
     await db.refresh(message)
@@ -560,7 +570,8 @@ async def delete_message(
 
 # Reactions
 
-@router.put("/messages/{message_id}/reaction", status_code=status.HTTP_204_NO_CONTENT)
+@router.put("/messages/{message_id}/reaction", status_code=status.HTTP_204_NO_CONTENT,
+            dependencies=[Depends(rate_limit(120, 60, "react"))])
 async def react(
     message_id: int, body: ReactionRequest,
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
@@ -619,7 +630,8 @@ async def _require_admin(db: AsyncSession, conv: Conversation, user_id: int) -> 
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admins only.")
 
 
-@router.post("/conversations/{conv_id}/members", response_model=ConversationDetail)
+@router.post("/conversations/{conv_id}/members", response_model=ConversationDetail,
+             dependencies=[Depends(rate_limit(60, 3600, "addmembers"))])
 async def add_members(
     conv_id: int, body: AddMembersRequest,
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),

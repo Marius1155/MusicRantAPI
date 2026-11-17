@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.utils.links import require_giphy_url
+
 
 class SaveGifRequest(BaseModel):
     giphy_id: str = Field(min_length=1, max_length=64)
@@ -16,10 +18,7 @@ class SaveGifRequest(BaseModel):
     @classmethod
     def _giphy_only(cls, v: str) -> str:
         # Only Giphy's own media hosts: this is a favourites list, not a way to store any URL.
-        host = v.split("://", 1)[-1].split("/", 1)[0].lower()
-        if not (v.startswith("https://") and (host == "giphy.com" or host.endswith(".giphy.com"))):
-            raise ValueError("Only GIPHY GIFs can be saved.")
-        return v
+        return require_giphy_url(v)
 
 
 class SetGifListsRequest(BaseModel):

@@ -17,6 +17,15 @@ def _run_inline(fn, *args, **kwargs) -> None:
         logger.warning("task enqueue failed", exc_info=True)
 
 
+async def drain() -> None:
+    """Wait for every fire-and-forget enqueue started on this loop. A request's loop outlives
+    them; a Celery task's loop is closed as soon as the task returns, which cancels anything
+    still pending - so a task that queued follow-up work could lose it."""
+    pending = [t for t in _pending if not t.done()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 def run_bg(fn, *args, **kwargs) -> None:
     try:
         loop = asyncio.get_running_loop()

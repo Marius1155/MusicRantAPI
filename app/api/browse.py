@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.featured import FEATURABLE
-from app.api.reviews import build_review_response
+from app.api.reviews import build_review_responses
 from app.core import feed_keys
 from app.core.cache import cache_public
 from app.core.config import settings
@@ -156,7 +156,7 @@ async def _hot_posts(db: AsyncSession, limit: int):
     )).scalars().all()
     by_id = {r.id: r for r in rows}
     ordered = [by_id[i] for i in ids if i in by_id]
-    return [await build_review_response(db, r) for r in ordered]
+    return await build_review_responses(db, ordered)
 
 
 @router.get("/browse", response_model=BrowseResponse, dependencies=[Depends(cache_public())])

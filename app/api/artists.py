@@ -23,7 +23,7 @@ from app.services.catalog import artists as svc
 router = APIRouter(tags=["artists"], dependencies=[Depends(cache_detail())])
 
 _Limit = Query(20, ge=1, le=100)
-_Offset = Query(0, ge=0)
+_Offset = Query(0, ge=0, le=5000)
 _Sort = Query("recent", pattern="^(recent|popular)$")
 
 

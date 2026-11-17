@@ -22,8 +22,8 @@ from app.core.redis import (
     cooldown_remaining,
     get_password_reset_code,
     get_verification_code,
-    increment_password_reset_attempts,
-    increment_verification_attempts,
+    claim_password_reset_attempt,
+    claim_verification_attempt,
     is_email_suppressed,
     is_refresh_token_valid,
     record_outbound_email,
@@ -40,9 +40,9 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     generate_verification_code,
-    hash_password,
+    hash_password_async,
     hash_verification_code,
-    verify_password,
+    verify_password_async,
     verify_verification_code,
 )
 from app.core.ratelimit import (
@@ -406,6 +406,13 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists.",
             )
+        if existing.google_sub or existing.apple_sub:
+            # A Google/Apple account whose email the provider didn't vouch for. Resuming
+            # "signup" on it would let a stranger put their own password on a live account.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            )
         # unverified account exists: let them resume signup with new details
         if existing.username.lower() != data.username.lower() and await _username_taken(
             db, data.username
@@ -416,7 +423,7 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             )
         existing.username = data.username
         existing.display_name = data.display_name
-        existing.hashed_password = hash_password(data.password)
+        existing.hashed_password = await hash_password_async(data.password)
         existing.search_text = _user_search_text(existing)
         try:
             await db.commit()
@@ -442,7 +449,7 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
         email=data.email,
         username=data.username,
         display_name=data.display_name,
-        hashed_password=hash_password(data.password),
+        hashed_password=await hash_password_async(data.password),
         is_verified=False,
     )
     user.search_text = _user_search_text(user)
@@ -492,8 +499,11 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
     stored = await get_verification_code(data.email)
     if stored is None:
         raise bad_code
-    code_hash, attempts = stored
-    if attempts >= settings.EMAIL_CODE_MAX_ATTEMPTS:
+    code_hash, _ = stored
+    attempt = await claim_verification_attempt(data.email)
+    if attempt < 0:
+        raise bad_code
+    if attempt > settings.EMAIL_CODE_MAX_ATTEMPTS:
         await clear_verification_code(data.email)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -501,7 +511,6 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
         )
 
     if not verify_verification_code(data.code, code_hash):
-        await increment_verification_attempts(data.email)
         raise bad_code
 
     await clear_verification_code(data.email)
@@ -563,6 +572,19 @@ async def apple_auth(data: SocialAuthRequest, db: AsyncSession = Depends(get_db)
     return await _social_login(db, identity, data)
 
 
+def _link_provider(user: User, identity: SocialIdentity) -> None:
+    """Attach a provider login to the account that already has its (provider-verified) email.
+
+    If that account was never verified, whoever created it never proved they own the address,
+    so its password is not the owner's: anyone can sign up with someone else's email and wait
+    for them to arrive through Google or Apple. Dropping the password closes that takeover;
+    the real owner can set one afterwards."""
+    setattr(user, f"{identity.provider}_sub", identity.sub)
+    if not user.is_verified:
+        user.hashed_password = None
+        user.is_verified = True
+
+
 async def _social_login(
     db: AsyncSession, identity: SocialIdentity, data: SocialAuthRequest
 ) -> TokenResponse:
@@ -577,9 +599,14 @@ async def _social_login(
     if user is None and identity.email:
         user = await _get_user_by_email(db, identity.email)
         if user is not None:
-            setattr(user, f"{identity.provider}_sub", identity.sub)
-            if identity.email_verified and not user.is_verified:
-                user.is_verified = True
+            if not identity.email_verified:
+                # The provider doesn't vouch for this address, so it proves nothing about
+                # who owns the account that already uses it.
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists. Log in with your password.",
+                )
+            _link_provider(user, identity)
             await db.commit()
 
     # 3) Brand-new account.
@@ -609,9 +636,9 @@ async def _social_login(
             await db.rollback()
             # Race: the email/username got taken between our check and commit.
             existing = await _get_user_by_email(db, identity.email)
-            if existing is None:
+            if existing is None or not identity.email_verified:
                 raise
-            setattr(existing, f"{identity.provider}_sub", identity.sub)
+            _link_provider(existing, identity)
             await db.commit()
             user = existing
 
@@ -661,22 +688,24 @@ async def reset_password(data: ResetPasswordRequest, db: AsyncSession = Depends(
     stored = await get_password_reset_code(data.email)
     if stored is None:
         raise bad_code
-    code_hash, attempts = stored
-    if attempts >= settings.EMAIL_CODE_MAX_ATTEMPTS:
+    code_hash, _ = stored
+    attempt = await claim_password_reset_attempt(data.email)
+    if attempt < 0:
+        raise bad_code
+    if attempt > settings.EMAIL_CODE_MAX_ATTEMPTS:
         await clear_password_reset_code(data.email)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many incorrect attempts. Request a new code.",
         )
     if not verify_verification_code(data.code, code_hash):
-        await increment_password_reset_attempts(data.email)
         raise bad_code
 
     user = await _get_user_by_email(db, data.email)
     if user is None:
         raise bad_code
     await clear_password_reset_code(data.email)
-    user.hashed_password = hash_password(data.password)
+    user.hashed_password = await hash_password_async(data.password)
     await db.commit()
     # Stolen-password defence: invalidate every existing session + device.
     await revoke_all_refresh_tokens(user.id)
@@ -699,13 +728,13 @@ async def change_password(
 ):
     """Change password while logged in. Revokes other sessions, returns fresh tokens."""
     if current_user.hashed_password:
-        if not verify_password(data.current_password, current_user.hashed_password):
+        if not await verify_password_async(data.current_password, current_user.hashed_password):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Current password is incorrect.",
             )
     # (social-only accounts have no current password; use /auth/set-password)
-    current_user.hashed_password = hash_password(data.password)
+    current_user.hashed_password = await hash_password_async(data.password)
     await db.commit()
     # Sign out every other session, then re-register this device with fresh tokens.
     await revoke_all_refresh_tokens(current_user.id)
@@ -768,7 +797,7 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     user = result.scalar_one_or_none()
 
     # Constant-ish behaviour: a social-only account has no password to verify.
-    if not user or not user.hashed_password or not verify_password(
+    if not user or not user.hashed_password or not await verify_password_async(
         data.password, user.hashed_password
     ):
         await register_login_failure(identifier)
@@ -808,7 +837,7 @@ async def set_password(
             status_code=status.HTTP_409_CONFLICT,
             detail="This account already has a password. Use change password instead.",
         )
-    current_user.hashed_password = hash_password(data.password)
+    current_user.hashed_password = await hash_password_async(data.password)
     await db.commit()
 
 
@@ -836,7 +865,7 @@ async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
         raise exc
 
     # Rotate: revoke old jti, mint a new pair, and move the device's session onto it.
-    await revoke_refresh_token(jti)
+    await revoke_refresh_token(jti, user_id)
     access_token = create_access_token(user_id)
     new_refresh, new_jti = create_refresh_token(user_id)
     await store_refresh_token(new_jti, user_id)
@@ -849,7 +878,7 @@ async def logout(data: LogoutRequest, db: AsyncSession = Depends(get_db)):
     try:
         payload = decode_token(data.refresh_token)
         if payload.get("type") == "refresh":
-            await revoke_refresh_token(payload["jti"])
+            await revoke_refresh_token(payload["jti"], int(payload["sub"]))
             await remove_device_by_jti(db, payload["jti"])
     except jwt.PyJWTError:
         pass

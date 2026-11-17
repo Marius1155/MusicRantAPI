@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user
-from app.api.reviews import build_review_response
+from app.api.reviews import build_review_responses
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.social import Bookmark, BookmarkCategory, BookmarkInCategory, Review
@@ -216,5 +216,5 @@ async def list_bookmarks(
     rows = (await db.execute(
         base.order_by(Bookmark.created_at.desc()).limit(limit).offset(offset)
     )).scalars().all()
-    items = [await build_review_response(db, r, current_user) for r in rows]
+    items = await build_review_responses(db, list(rows), current_user)
     return BookmarkFeedResponse(items=items, total=total or 0, limit=limit, offset=offset)

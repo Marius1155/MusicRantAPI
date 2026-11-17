@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from dataclasses import dataclass
 
@@ -47,6 +48,19 @@ class ConfirmedMedia:
     colors: dict[str, str]
 
 
+# Tokens come back from the client and become part of storage keys, so they are held to the
+# shapes we hand out: our own random token, or "sha:" + a SHA-256 hex digest.
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def check_token(token: str) -> None:
+    ok = bool(_TOKEN_RE.match(token)) or (
+        token.startswith("sha:") and bool(_DIGEST_RE.match(token[4:])))
+    if not ok:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That upload token isn't valid.")
+
+
 def _unavailable() -> HTTPException:
     return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                          "Image uploads are not available right now.")
@@ -64,6 +78,8 @@ async def presign(
     if not s3_media.configured():
         raise _unavailable()
 
+    if digest and not _DIGEST_RE.match(digest):
+        digest = None  # not a hash: just upload normally
     if digest:
         try:
             existing = await s3_media.prefix_exists(s3_media.dm_content_prefix(user_id, digest), 1)
@@ -126,6 +142,12 @@ async def confirm(
     Order matters and is the whole point: the bytes are validated and re-encoded before
     anything lands in the bucket CloudFront serves, so a rejected upload was never public.
     """
+    check_token(token)
+    if token.startswith("sha:") and role != "dm":
+        # A "sha:" token points at bytes already stored as a private message, which are never
+        # moderated. Accepting one here would put an unscanned image on a public post,
+        # profile or cover.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That upload token isn't valid.")
     reused = await _reuse(user_id, token)
     if reused is not None:
         return reused
@@ -243,6 +265,9 @@ async def start_video(*, prefix: str, user_id: int, token: str) -> str:
     created now and the clip appears when the job finishes. Moderation happens on the captured
     frames afterwards, and a rejection takes the post down the same way a report does.
     """
+    check_token(token)
+    if token.startswith("sha:"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That upload token isn't valid.")
     key = s3_media.upload_key(user_id, token)
     try:
         size_ok = await s3_media.upload_exists(key, max_bytes=settings.MEDIA_MAX_VIDEO_BYTES)
@@ -264,7 +289,9 @@ async def start_video(*, prefix: str, user_id: int, token: str) -> str:
         logger.warning("mediaconvert submit failed for %s: %s", prefix, exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not process that video.") from exc
 
-    video_tasks.enqueue_finalize(job_id, prefix, version, user_id)
+    # A blocking SQS call: off the event loop, but awaited, because a clip whose finalize
+    # task never queues stays "processing" forever.
+    await asyncio.to_thread(video_tasks.enqueue_finalize, job_id, prefix, version, user_id)
     # Empty until the transcode lands: MediaConvert composes the output name from the input
     # basename, so the real key is read off the bucket rather than guessed.
     return ""

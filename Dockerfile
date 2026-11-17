@@ -26,4 +26,7 @@ EXPOSE 8000
 #   celery -A app.workers.celery_app beat
 # The API applies pending migrations first (scripts/migrate_on_start.py) so code and schema
 # ship together; if that fails the task exits and ECS keeps the previous one serving.
-CMD ["sh", "-c", "python -m scripts.migrate_on_start && exec uvicorn main:app --host 0.0.0.0 --port 8000"]
+# --timeout-keep-alive 75: uvicorn's default is 5s, under the ALB's 60s idle timeout, so the
+#   ALB reuses connections uvicorn has already closed and clients see stray 502s.
+# --ws-max-size 65536: the default accepts 16MB websocket frames; ours are a few hundred bytes.
+CMD ["sh", "-c", "python -m scripts.migrate_on_start && exec uvicorn main:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 75 --ws-max-size 65536"]

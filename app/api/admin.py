@@ -30,6 +30,8 @@ from app.schemas.admin import (
     SuspendRequest,
 )
 from app.services import moderation
+from app.services.devices import remove_all_devices
+from app.workers import search_tasks
 from app.workers.notification_tasks import enqueue_push
 
 logger = logging.getLogger(__name__)
@@ -248,6 +250,8 @@ async def close_account(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't close your own account here.")
     if user.role == UserRole.SUPERUSER:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Superusers can't be closed.")
+    if user.role != UserRole.USER and admin.role != UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a superuser can close a staff account.")
     if user.deleted_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "That account is already closed.")
 
@@ -258,6 +262,8 @@ async def close_account(
     moderation.log_action(db, admin.id, "user.close", "users", user.id, body.reason)
     await db.commit()
     await revoke_all_refresh_tokens(user_id)
+    await remove_all_devices(db, user_id)      # no sessions, and no pushes to a closed account
+    search_tasks.enqueue_user_sync(user_id)    # out of search now, as a self-deletion is
     await db.refresh(user)
     return await _respond(user, db)
 
@@ -278,6 +284,7 @@ async def reopen_account(
     user.closed_reason = None
     moderation.log_action(db, admin.id, "user.reopen", "users", user.id)
     await db.commit()
+    search_tasks.enqueue_user_sync(user_id)
     await db.refresh(user)
     return await _respond(user, db)
 

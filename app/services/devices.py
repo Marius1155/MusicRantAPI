@@ -25,7 +25,12 @@ async def register_device(
     existing = await db.scalar(
         select(Device).where(Device.user_id == user_id, Device.device_id == device_id)
     )
+    await _release_push_token(db, user_id, device_id, device)
     if existing is not None:
+        # Logging in again on the same device replaces its session. The old refresh token
+        # must die with it: it used to stay valid for 60 days with no row left to revoke it by.
+        if existing.refresh_jti and existing.refresh_jti != jti:
+            await revoke_refresh_token(existing.refresh_jti, user_id)
         existing.refresh_jti = jti
         existing.last_seen_at = datetime.now(timezone.utc)
         if device:
@@ -39,12 +44,30 @@ async def register_device(
     await db.commit()
 
 
+async def _release_push_token(
+    db: AsyncSession, user_id: int, device_id: str, device: DeviceInfo | None
+) -> None:
+    """A push token belongs to one phone, so it can sit on one session only. Without this a
+    phone whose previous account never logged out cleanly kept receiving that account's
+    notifications after someone else signed in on it."""
+    token = device.fcm_token if device else None
+    if not token:
+        return
+    await db.execute(
+        update(Device)
+        .where(Device.fcm_token == token,
+               ~((Device.user_id == user_id) & (Device.device_id == device_id)))
+        .values(fcm_token=None)
+    )
+
+
 async def rotate_device(
     db: AsyncSession, old_jti: str, new_jti: str, device: DeviceInfo | None = None
 ) -> None:
     """Point the session at the rotated refresh jti (called on /auth/refresh)."""
     row = await db.scalar(select(Device).where(Device.refresh_jti == old_jti))
     if row is not None:
+        await _release_push_token(db, row.user_id, row.device_id, device)
         row.refresh_jti = new_jti
         row.last_seen_at = datetime.now(timezone.utc)
         if device:
@@ -76,7 +99,7 @@ async def revoke_device(db: AsyncSession, user_id: int, device_pk: int) -> bool:
     )
     if row is None:
         return False
-    await revoke_refresh_token(row.refresh_jti)
+    await revoke_refresh_token(row.refresh_jti, user_id)
     await db.delete(row)
     await db.commit()
     return True
@@ -133,7 +156,7 @@ async def _enforce_device_cap(db: AsyncSession, user_id: int) -> None:
         .order_by(Device.last_seen_at.asc()).limit(overflow)
     )
     for row in oldest.scalars().all():
-        await revoke_refresh_token(row.refresh_jti)
+        await revoke_refresh_token(row.refresh_jti, user_id)
         await db.delete(row)
 
 

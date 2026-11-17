@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user
-from app.api.reviews import build_review_response
+from app.api.reviews import build_review_responses
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.models.user import User
@@ -28,12 +28,11 @@ async def get_feed(
     rows, next_cursor, version, sources = await feed_service.serve(db, current_user.id, cursor, refresh)
     nl_ids = [r.id for r in rows if sources.get(r.id) == feed_service.NETWORK_LIKES]
     likers = await feed_service.network_likers(db, current_user.id, nl_ids)
-    items = []
-    for r in rows:
-        lb = likers.get(r.id)
-        liked_by = LikedBy(id=lb[0].id, username=lb[0].username, display_name=lb[0].display_name,
-                           others_count=lb[1]) if lb is not None else None
-        items.append(await build_review_response(db, r, current_user, liked_by=liked_by))
+    liked_by = {
+        review_id: LikedBy(id=user.id, username=user.username, display_name=user.display_name, others_count=others)
+        for review_id, (user, others) in likers.items()
+    }
+    items = await build_review_responses(db, list(rows), current_user, liked_by=liked_by)
     return FeedResponse(items=items, next_cursor=next_cursor, version=version)
 
 
@@ -47,6 +46,6 @@ async def get_following_feed(
 ):
     """Reverse-chronological timeline of top-level posts/reviews from people you follow."""
     rows = await feed_service.following_feed(db, current_user.id, cursor=cursor, limit=limit)
-    items = [await build_review_response(db, r, current_user) for r in rows]
+    items = await build_review_responses(db, list(rows), current_user)
     next_cursor = rows[-1].id if len(rows) == limit else None
     return FollowingFeedResponse(items=items, next_cursor=next_cursor)

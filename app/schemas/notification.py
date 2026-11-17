@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.social import NotificationType
 
@@ -40,7 +40,7 @@ class UnreadCountResponse(BaseModel):
 
 
 class MarkReadRequest(BaseModel):
-    ids: list[int] | None = None  # None -> mark all read
+    ids: list[int] | None = Field(default=None, max_length=500)  # None -> mark all read
 
 
 class UserSummary(BaseModel):

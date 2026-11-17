@@ -20,3 +20,24 @@ def extract_urls(text: str) -> list[str]:
             seen.add(url)
             out.append(url)
     return out
+
+
+def require_giphy_url(url: str) -> str:
+    """A hot-linked GIF must really be on Giphy. Every viewer's app fetches this URL, so an
+    arbitrary host would let a poster log viewers' IPs or serve them anything. Parsed with
+    urlsplit: a prefix/suffix test on the raw string passes "https://evil.example?.giphy.com"."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        host, parts = "", None
+    ok = (
+        parts is not None and parts.scheme == "https" and not parts.username and not parts.password
+        and (host == "giphy.com" or host.endswith(".giphy.com"))
+        and "\\" not in url and not any(c.isspace() for c in url)
+    )
+    if not ok:
+        raise ValueError("Only GIPHY GIFs are allowed.")
+    return url

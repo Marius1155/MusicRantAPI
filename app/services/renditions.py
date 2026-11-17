@@ -30,6 +30,11 @@ try:
 except ImportError:  # pragma: no cover - dependency is in requirements
     logger.warning("pillow-heif missing: HEIF/HEIC uploads will be rejected")
 
+# What a phone or our own importers can send. Pillow would otherwise try every decoder it
+# ships (PSD, TIFF, JPEG 2000, EPS, FITS...) on whatever bytes were uploaded, and those rarely
+# used decoders are where its memory-safety bugs keep turning up.
+ACCEPTED_FORMATS = ("JPEG", "PNG", "WEBP", "HEIF")
+
 WEBP_QUALITY = 82
 WEBP_METHOD = 4
 
@@ -106,9 +111,9 @@ def _load(data: bytes, max_needed: int = 1 << 30) -> Image.Image:
     callers that need it read it before any transform drops it.
     """
     try:
-        probe = Image.open(io.BytesIO(data))
+        probe = Image.open(io.BytesIO(data), formats=ACCEPTED_FORMATS)
         probe.verify()                      # catches truncated/corrupt before we decode
-        image = Image.open(io.BytesIO(data))
+        image = Image.open(io.BytesIO(data), formats=ACCEPTED_FORMATS)
     except Exception as exc:
         raise ImageRejected(f"not a decodable image: {exc}") from exc
 

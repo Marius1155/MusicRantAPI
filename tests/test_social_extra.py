@@ -94,7 +94,10 @@ def test_set_password_refuses_to_replace_an_existing_password(monkeypatch):
     assert e.value.status_code == 409 and user.hashed_password == "existing-hash"
 
     import app.api.auth as auth_api
-    monkeypatch.setattr(auth_api, "hash_password", lambda p: "hashed")
+    async def fake_hash(p):
+        return "hashed"
+
+    monkeypatch.setattr(auth_api, "hash_password_async", fake_hash)
     social = SimpleNamespace(hashed_password=None)
     asyncio.run(set_password(req, social, DB()))
     assert social.hashed_password == "hashed"
