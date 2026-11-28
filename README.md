@@ -43,14 +43,79 @@ A solo-built, full-stack product: one Kotlin codebase for iOS and Android, and a
 ## Architecture
 
 ```mermaid
-flowchart LR
-    App["Mobile app<br/>Compose Multiplatform"] --> CF[Cloudflare] --> API["FastAPI<br/>REST + WebSocket<br/>ECS Fargate"]
-    API --> PG[(Postgres)]
-    API --> VK[(Valkey)]
-    API --> MS[(Meilisearch)]
-    API --> SQS[[SQS]] --> W[Celery workers]
-    W --> MB[(MusicBrainz mirror)]
-    API --> S3[(S3 + CloudFront)]
+flowchart TB
+    App["<b>Mobile app</b><br/>Kotlin · Compose Multiplatform<br/>iOS + Android"]
+
+    subgraph Edge["Edge"]
+        direction LR
+        CF["<b>Cloudflare</b><br/>TLS · WAF · CDN cache"]
+        CDN["<b>CloudFront</b><br/>signed media delivery"]
+    end
+
+    subgraph AWS["AWS"]
+        ALB["<b>Load balancer</b><br/>ALB"]
+
+        subgraph ECS["ECS Fargate"]
+            direction LR
+            API["<b>FastAPI</b><br/>REST + WebSocket"]
+            Beat["<b>Celery Beat</b><br/>scheduled jobs"]
+            Workers["<b>Celery workers</b><br/>4 queues"]
+        end
+
+        SQS[["<b>SQS</b><br/>notifications · feed · imports · enrichment"]]
+
+        subgraph Data["Data"]
+            direction LR
+            PG[("<b>Postgres</b><br/>app DB")]
+            VK[("<b>Valkey</b><br/>feeds · sessions · pub/sub")]
+            MS[("<b>Meilisearch</b><br/>32M docs")]
+            Mirror[("<b>MusicBrainz</b><br/>mirror DB")]
+        end
+
+        subgraph Media["Media"]
+            direction LR
+            UP[("<b>S3 uploads</b><br/>quarantine")]
+            MC["<b>MediaConvert</b><br/>video transcoding"]
+            MED[("<b>S3 media</b><br/>private origin")]
+        end
+    end
+
+    subgraph Ext["Third-party services"]
+        direction LR
+        MB["MusicBrainz<br/>dumps"]
+        CAA["Cover Art<br/>Archive"]
+        AM["Apple Music<br/>API"]
+        YT["YouTube<br/>API"]
+        FCM["FCM / APNs<br/>push"]
+        RC["RevenueCat<br/>subscriptions"]
+    end
+
+    App --> CF --> ALB --> API
+    App -. "presigned upload" .-> UP
+    App --> CDN --> MED
+
+    API --> PG & VK & MS
+    API --> SQS
+    Beat --> SQS --> Workers
+    Workers --> PG & VK & MS & Mirror
+    Workers --> UP
+    Workers --> MC --> MED
+
+    MB --> Mirror
+    Workers --> CAA & AM & YT & FCM
+    FCM -.-> App
+    RC -. "webhooks" .-> API
+
+    classDef client fill:#d7efe3,stroke:#4f9e86,color:#10231c
+    classDef edge fill:#fde7c8,stroke:#d39237,color:#2b1a05
+    classDef compute fill:#dfe3f6,stroke:#6a76b8,color:#141a33
+    classDef store fill:#d6eef3,stroke:#4c9db0,color:#0e2329
+    classDef ext fill:#eeeeee,stroke:#8a8a8a,color:#1d1d1d
+    class App client
+    class CF,CDN edge
+    class ALB,API,Beat,Workers,SQS,MC compute
+    class PG,VK,MS,Mirror,UP,MED store
+    class MB,CAA,AM,YT,FCM,RC ext
 ```
 
 ## Engineering highlights
