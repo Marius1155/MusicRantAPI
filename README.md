@@ -68,8 +68,8 @@ flowchart TB
             direction LR
             PG[("<b>Postgres</b><br/>app DB")]
             VK[("<b>Valkey</b><br/>feeds · sessions · pub/sub")]
-            MS[("<b>Meilisearch</b><br/>32M docs")]
-            Mirror[("<b>MusicBrainz</b><br/>mirror DB")]
+            MS[("<b>Meilisearch</b><br/>search index · derived<br/>32M docs")]
+            Mirror[("<b>MusicBrainz mirror</b><br/>derived · rebuilt from dumps")]
         end
 
         subgraph Media["Media"]
@@ -101,7 +101,8 @@ flowchart TB
     Workers --> UP
     Workers --> MC --> MED
 
-    MB --> Mirror
+    MB -. "loaded from dumps" .-> Mirror
+    PG -. "indexed from" .-> MS
     Workers --> CAA & AM & YT & FCM
     FCM -.-> App
     RC -. "webhooks" .-> API
