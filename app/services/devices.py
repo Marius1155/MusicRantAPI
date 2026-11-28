@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.redis import revoke_refresh_token
+from app.services.sessions import end_session
 from app.models.user import Device
 from app.schemas.auth import DeviceInfo
 
@@ -30,7 +31,7 @@ async def register_device(
         # Logging in again on the same device replaces its session. The old refresh token
         # must die with it: it used to stay valid for 60 days with no row left to revoke it by.
         if existing.refresh_jti and existing.refresh_jti != jti:
-            await revoke_refresh_token(existing.refresh_jti, user_id)
+            await end_session(db, user_id, await revoke_refresh_token(existing.refresh_jti, user_id))
         existing.refresh_jti = jti
         existing.last_seen_at = datetime.now(timezone.utc)
         if device:
@@ -99,9 +100,10 @@ async def revoke_device(db: AsyncSession, user_id: int, device_pk: int) -> bool:
     )
     if row is None:
         return False
-    await revoke_refresh_token(row.refresh_jti, user_id)
+    family = await revoke_refresh_token(row.refresh_jti, user_id)
     await db.delete(row)
     await db.commit()
+    await end_session(db, user_id, family)
     return True
 
 
@@ -156,7 +158,7 @@ async def _enforce_device_cap(db: AsyncSession, user_id: int) -> None:
         .order_by(Device.last_seen_at.asc()).limit(overflow)
     )
     for row in oldest.scalars().all():
-        await revoke_refresh_token(row.refresh_jti, user_id)
+        await end_session(db, user_id, await revoke_refresh_token(row.refresh_jti, user_id))
         await db.delete(row)
 
 

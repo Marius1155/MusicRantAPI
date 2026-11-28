@@ -18,6 +18,8 @@ class VideoJobStatus:
     PROCESSING = "processing"
     READY = "ready"
     REJECTED = "rejected"   # frame moderation said no (posts only)
+    UNCHECKED = "unchecked"  # moderation couldn't answer even after retries: refused, not passed (D13)
+    TOO_LONG = "too_long"   # longer than the video limit
     FAILED = "failed"
 
 

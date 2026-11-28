@@ -60,6 +60,8 @@ class UpdateProfileRequest(BaseModel):
 
 class DeleteAccountRequest(BaseModel):
     current_password: str | None = None  # required if the account has a password
+    # the username typed out (with or without @): a deliberate step, not one tap
+    confirm_username: str | None = Field(default=None, max_length=100)
 
 
 class FcmTokenRequest(BaseModel):

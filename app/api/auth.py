@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -25,10 +26,14 @@ from app.core.redis import (
     claim_password_reset_attempt,
     claim_verification_attempt,
     is_email_suppressed,
-    is_refresh_token_valid,
+    REFRESH_PENDING,
+    claim_refresh_token,
+    publish_refresh_result,
+    read_refresh_result,
+    release_refresh_claim,
+    revoke_refresh_family,
     record_outbound_email,
     suppress_email,
-    revoke_all_refresh_tokens,
     revoke_refresh_token,
     start_cooldown,
     store_password_reset_code,
@@ -42,13 +47,15 @@ from app.core.security import (
     generate_verification_code,
     hash_password_async,
     hash_verification_code,
+    password_needs_rehash,
     verify_password_async,
     verify_verification_code,
 )
 from app.core.ratelimit import (
     clear_login_failures,
     client_ip,
-    login_lock_remaining,
+    login_ip_lock_remaining,
+    login_needs_captcha,
     rate_limit,
     register_login_failure,
 )
@@ -57,14 +64,17 @@ from app.integrations.email import (
     send_security_alert_email,
     send_verification_email,
 )
-from app.integrations.hcaptcha import CaptchaError, verify_captcha
+from app.integrations import apple_signin
+from app.integrations.hcaptcha import CaptchaError, captcha_enabled, verify_captcha
 from app.integrations.social_auth import (
     SocialAuthError,
     SocialIdentity,
+    check_nonce,
     verify_apple_token,
     verify_google_token,
 )
 from app.workers import search_tasks
+from app.services.sessions import access_token_revoked, end_all_sessions, end_session
 from app.services.devices import (
     register_device,
     remove_all_devices,
@@ -132,11 +142,11 @@ async def get_current_user(
         if payload.get("type") != "access":
             raise exc
         user_id = int(payload["sub"])
-    except jwt.PyJWTError:
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         raise exc
 
     user = await db.get(User, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or access_token_revoked(user, payload):
         raise exc
     if user.is_suspended:
         # A timed suspension ends on its own; the first request after it expires clears the flag.
@@ -164,9 +174,9 @@ async def get_current_user_optional(
         if payload.get("type") != "access":
             return None
         user = await db.get(User, int(payload["sub"]))
-    except (jwt.PyJWTError, KeyError, ValueError):
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         return None
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or access_token_revoked(user, payload):
         return None
     if user.is_suspended:
         if not moderation.suspension_expired(user):
@@ -216,8 +226,8 @@ def require_staff(current_user: User = Depends(get_current_user)) -> User:
 # Helpers
 
 async def _issue_tokens(user_id: int, db: AsyncSession, device=None, is_new_user: bool = False) -> TokenResponse:
-    access_token = create_access_token(user_id)
     refresh_token, jti = create_refresh_token(user_id)
+    access_token = create_access_token(user_id, family=jti)  # a new sign-in's family is its first jti
     await store_refresh_token(jti, user_id)
     await register_device(db, user_id, jti, device)  # track the session/device
     return TokenResponse(access_token=access_token, refresh_token=refresh_token, is_new_user=is_new_user)
@@ -347,7 +357,13 @@ async def resend_webhook(request: Request):
     ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid webhook signature.")
 
-    recipients, reason = _addresses_to_suppress(json.loads(body))
+    event = json.loads(body)
+    # EMAIL_BOUNCED / EMAIL_COMPLAINED: alarm markers (M22, infra/ALARMS.md).
+    if event.get("type") == "email.bounced":
+        logger.info("EMAIL_BOUNCED type=%s", ((event.get("data") or {}).get("bounce") or {}).get("type"))
+    elif event.get("type") == "email.complained":
+        logger.warning("EMAIL_COMPLAINED")
+    recipients, reason = _addresses_to_suppress(event)
     for address in recipients:
         await suppress_email(address, settings.EMAIL_BOUNCE_SUPPRESS_DAYS * 86400)
     if recipients:
@@ -554,6 +570,7 @@ async def resend_code(data: ResendCodeRequest, db: AsyncSession = Depends(get_db
 async def google_auth(data: SocialAuthRequest, db: AsyncSession = Depends(get_db)):
     try:
         identity = await verify_google_token(data.id_token)
+        await check_nonce(identity, data.nonce)
     except SocialAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
     return await _social_login(db, identity, data)
@@ -567,9 +584,24 @@ async def google_auth(data: SocialAuthRequest, db: AsyncSession = Depends(get_db
 async def apple_auth(data: SocialAuthRequest, db: AsyncSession = Depends(get_db)):
     try:
         identity = await verify_apple_token(data.id_token)
+        await check_nonce(identity, data.nonce)
     except SocialAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
-    return await _social_login(db, identity, data)
+    tokens = await _social_login(db, identity, data)
+    if data.authorization_code:
+        await _keep_apple_refresh_token(db, identity, data.authorization_code)
+    return tokens
+
+
+async def _keep_apple_refresh_token(db: AsyncSession, identity, code: str) -> None:
+    """Best-effort: without it the account still works, it just can't be revoked at Apple."""
+    refresh = await apple_signin.exchange_code(identity.audience, code)
+    if not refresh:
+        return
+    user = await db.scalar(select(User).where(User.apple_sub == identity.sub))
+    if user is not None:
+        user.apple_refresh_token = apple_signin.seal(identity.audience, refresh)
+        await db.commit()
 
 
 def _link_provider(user: User, identity: SocialIdentity) -> None:
@@ -708,7 +740,7 @@ async def reset_password(data: ResetPasswordRequest, db: AsyncSession = Depends(
     user.hashed_password = await hash_password_async(data.password)
     await db.commit()
     # Stolen-password defence: invalidate every existing session + device.
-    await revoke_all_refresh_tokens(user.id)
+    await end_all_sessions(db, user.id)
     await remove_all_devices(db, user.id)
     await _safe_security_email(
         user.email, "Your password was reset",
@@ -737,7 +769,7 @@ async def change_password(
     current_user.hashed_password = await hash_password_async(data.password)
     await db.commit()
     # Sign out every other session, then re-register this device with fresh tokens.
-    await revoke_all_refresh_tokens(current_user.id)
+    await end_all_sessions(db, current_user.id)
     await remove_all_devices(db, current_user.id)
     await _safe_security_email(
         current_user.email, "Your password was changed",
@@ -777,17 +809,32 @@ async def check_email(email: str, db: AsyncSession = Depends(get_db)):
     response_model=TokenResponse,
     dependencies=[Depends(rate_limit(10, 60, "login"))],
 )
-async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
-    """Log in with either email or username + password (brute-force locked)."""
+async def login(request: Request, data: LoginRequest, db: AsyncSession = Depends(get_db)):
+    """Log in with either email or username + password (see D4 notes in core/ratelimit)."""
     identifier = data.identifier.strip()
+    ip = client_ip(request)
 
-    locked = await login_lock_remaining(identifier)
+    locked = await login_ip_lock_remaining(identifier, ip)
     if locked > 0:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed attempts. Try again later.",
             headers={"Retry-After": str(locked)},
         )
+    if await login_needs_captcha(identifier):
+        if not captcha_enabled():
+            # No captcha configured: fall back to the old per-account lock.
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed attempts. Try again later.",
+                headers={"Retry-After": str(settings.LOGIN_LOCKOUT_SECONDS)},
+            )
+        # One solve per attempt (hCaptcha tokens are single-use). A failed or missing
+        # captcha is not a password failure and locks nothing.
+        try:
+            await verify_captcha(data.captcha_token, ip)
+        except CaptchaError as exc:
+            raise HTTPException(status_code=status.HTTP_428_PRECONDITION_REQUIRED, detail=str(exc))
 
     if "@" in identifier:
         query = select(User).where(User.email == identifier.lower())
@@ -800,7 +847,7 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     if not user or not user.hashed_password or not await verify_password_async(
         data.password, user.hashed_password
     ):
-        await register_login_failure(identifier)
+        await register_login_failure(identifier, ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
         )
@@ -814,7 +861,11 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
             detail="Email not verified. Check your inbox for a code.",
         )
 
-    await clear_login_failures(identifier)
+    await clear_login_failures(identifier, ip)
+    if password_needs_rehash(user.hashed_password):
+        # old bcrypt hash: store the same password as Argon2id now that we have it in hand
+        user.hashed_password = await hash_password_async(data.password)
+        await db.commit()
     return await _issue_tokens(user.id, db, data.device)
 
 
@@ -856,20 +907,59 @@ async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
         payload = decode_token(data.refresh_token)
         if payload.get("type") != "refresh":
             raise exc
-        jti = payload["jti"]
+        jti = str(payload["jti"])
         user_id = int(payload["sub"])
-    except jwt.PyJWTError:
+        # Tokens from before families existed are the root of their own family.
+        family = str(payload.get("fam") or jti)
+        ttl = int(payload["exp"] - time.time())
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         raise exc
 
-    if not await is_refresh_token_valid(jti):
+    # Single use, atomically (D2): two requests with one token can no longer both mint a
+    # session. A retry within REFRESH_GRACE_SEC (a response lost on a bad connection) gets
+    # the same pair again; an old token used later, while its family is still live, means
+    # someone else has a copy, and the whole family is signed out.
+    outcome = await claim_refresh_token(jti, user_id, family)
+    if outcome == REFRESH_PENDING:
+        for _ in range(50):  # the winner is mid-mint; up to ~5s
+            await asyncio.sleep(0.1)
+            outcome = await read_refresh_result(jti) or "invalid"
+            if outcome != REFRESH_PENDING:
+                break
+        else:
+            # Not 401: the app would sign out. A 503 keeps its tokens for a retry.
+            raise HTTPException(status_code=503, detail="Try again", headers={"Retry-After": "1"})
+    if outcome.startswith("{"):
+        return TokenResponse(**json.loads(outcome))
+    if outcome == "reused":
+        live = await revoke_refresh_family(family, user_id)
+        if live:
+            await remove_device_by_jti(db, live)
+        await end_session(db, user_id, family)
+        logger.warning("refresh token reuse: user=%s family=%s; family signed out", user_id, family)
+        # Since D19 a backup no longer carries tokens, so a reuse is a real warning sign.
+        owner = await db.get(User, user_id)
+        if owner is not None and owner.email:
+            await _safe_security_email(
+                owner.email, "A device was signed out",
+                "We signed out one of your devices because its sign-in was used from two places "
+                "at once. If that wasn't you, change your password.",
+            )
+        raise exc
+    if outcome != "claimed":
         raise exc
 
-    # Rotate: revoke old jti, mint a new pair, and move the device's session onto it.
-    await revoke_refresh_token(jti, user_id)
-    access_token = create_access_token(user_id)
-    new_refresh, new_jti = create_refresh_token(user_id)
-    await store_refresh_token(new_jti, user_id)
-    await rotate_device(db, jti, new_jti, data.device)
+    try:
+        access_token = create_access_token(user_id, family)
+        new_refresh, new_jti = create_refresh_token(user_id, family)
+        await store_refresh_token(new_jti, user_id, family)
+        await rotate_device(db, jti, new_jti, data.device)
+    except BaseException:
+        await release_refresh_claim(jti, user_id, family, ttl)
+        raise
+    await publish_refresh_result(
+        jti, json.dumps({"access_token": access_token, "refresh_token": new_refresh})
+    )
     return TokenResponse(access_token=access_token, refresh_token=new_refresh)
 
 
@@ -878,9 +968,10 @@ async def logout(data: LogoutRequest, db: AsyncSession = Depends(get_db)):
     try:
         payload = decode_token(data.refresh_token)
         if payload.get("type") == "refresh":
-            await revoke_refresh_token(payload["jti"], int(payload["sub"]))
+            family = await revoke_refresh_token(payload["jti"], int(payload["sub"]))
             await remove_device_by_jti(db, payload["jti"])
-    except jwt.PyJWTError:
+            await end_session(db, int(payload["sub"]), family)
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         pass
 
 
@@ -889,7 +980,7 @@ async def logout_all(
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
     """Revoke every refresh token + device for the user (sign out everywhere)."""
-    await revoke_all_refresh_tokens(current_user.id)
+    await end_all_sessions(db, current_user.id)
     await remove_all_devices(db, current_user.id)
 
 

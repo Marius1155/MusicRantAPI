@@ -21,6 +21,11 @@ async def take_ready(db: AsyncSession, job_id: int, user_id: int, purpose: str,
         raise HTTPException(status.HTTP_409_CONFLICT, "That video is still processing.")
     if job.status == VideoJobStatus.REJECTED:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That video can't be posted.")
+    if job.status == VideoJobStatus.UNCHECKED:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "We couldn't check that video right now. Try posting it again in a few minutes.")
+    if job.status == VideoJobStatus.TOO_LONG:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Videos can be up to a minute long.")
     if job.status != VideoJobStatus.READY or not job.url:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That video couldn't be processed.")
     if job.consumed:

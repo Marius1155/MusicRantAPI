@@ -357,3 +357,94 @@ async def _notify_post_removed(review_id: int) -> None:
     if push_ok and not in_app:
         await _push_from_worker(recipient_id, POST_REMOVED_TITLE, POST_REMOVED_BODY,
                                 {"type": "post_removed", "target_review_id": review_id})
+
+
+# Staff notices (D9): every admin and superuser, in the app (feed row, plus a live banner or a
+# push) and by email to STAFF_ALERT_EMAIL, in case the app is what's broken.
+
+def enqueue_contributor_review_alert(user_id: int, resolves: int) -> None:
+    run_bg(notify_contributor_review.apply_async, args=[user_id, resolves], queue="high_priority")
+
+
+def enqueue_quota_warning(resolves: int) -> None:
+    run_bg(notify_quota_warning.apply_async, args=[resolves], queue="high_priority")
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_contributor_review")
+def notify_contributor_review(user_id: int, resolves: int) -> None:
+    run_async(_notify_contributor_review(user_id, resolves))
+
+
+@celery_app.task(name="app.workers.notification_tasks.notify_quota_warning")
+def notify_quota_warning(resolves: int) -> None:
+    run_async(_notify_quota_warning(resolves))
+
+
+async def _staff_ids(session) -> list[int]:
+    from sqlalchemy import select
+    from app.models.user import UserRole
+    return list((await session.scalars(select(User.id).where(
+        User.role.in_((UserRole.ADMIN, UserRole.SUPERUSER)), User.is_active.is_(True),
+    ))).all())
+
+
+async def _notify_contributor_review(user_id: int, resolves: int) -> None:
+    from app.integrations.email import send_staff_alert_email
+
+    async with async_session_factory() as session:
+        user = await session.get(User, user_id)
+        if user is None:
+            return
+        name = user.display_name or user.username
+        staff = await _staff_ids(session)
+        for sid in staff:
+            # coalesces: "A and 2 others passed the daily video limit"
+            await record_notification(session, sid, NotificationType.CONTRIBUTOR_REVIEW, None, user_id)
+        await session.commit()
+    title = "Video limit reached"
+    body = f"@{user.username} added {resolves} new videos today and is waiting for review."
+    await _staff_out(staff, NotificationType.CONTRIBUTOR_REVIEW, title, body, actor=user, actor_name=name)
+    await send_staff_alert_email(
+        f"@{user.username} passed the daily video limit",
+        f"{name} (@{user.username}, id {user.id}) resolved {resolves} new YouTube videos today. "
+        f"They can add up to {settings.YT_RESOLVE_HARD_LIMIT} before they are paused; approving them "
+        f"raises their limit to {settings.YT_RESOLVE_TRUSTED_LIMIT} a day.",
+    )
+
+
+async def _notify_quota_warning(resolves: int) -> None:
+    from app.integrations.email import send_staff_alert_email
+    from app.models.social import Notification
+
+    async with async_session_factory() as session:
+        staff = await _staff_ids(session)
+        for sid in staff:
+            session.add(Notification(recipient_id=sid, type=NotificationType.QUOTA_WARNING,
+                                     target_review_id=None, count=1, recent_actor_ids=[], is_read=False))
+        await session.commit()
+    title = "YouTube quota running low"
+    body = (f"{resolves} of today's YouTube lookups are used. Adding videos pauses for everyone "
+            f"at {settings.YT_RESOLVE_GLOBAL_STOP} until midnight Pacific.")
+    await _staff_out(staff, NotificationType.QUOTA_WARNING, title, body, actor=None, actor_name="")
+    await send_staff_alert_email(title, body)
+
+
+async def _staff_out(staff: list[int], ntype: NotificationType, title: str, body: str,
+                     *, actor: User | None, actor_name: str) -> None:
+    kind = ntype.value.lower()
+    for sid in staff:
+        try:
+            if await realtime.get_presence(sid) is not None:
+                await realtime.publish(sid, {
+                    "type": realtime.EV_NOTIFICATION, "kind": kind, "target_review_id": None,
+                    "text": body,
+                    "actor": None if actor is None else {
+                        "id": actor.id, "username": actor.username,
+                        "display_name": actor_name, "profile_picture": actor.profile_picture,
+                    },
+                })
+            else:
+                # System notice for staff: ignores the social toggles, like POST_REMOVED.
+                await _push_from_worker(sid, title, body, {"type": kind})
+        except Exception:
+            logger.warning("staff notice %s failed for %s", kind, sid, exc_info=True)

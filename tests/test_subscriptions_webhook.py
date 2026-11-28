@@ -341,3 +341,55 @@ def test_webhook_accepts_and_applies(monkeypatch):
     assert resp.status_code == 200
     assert u.subscription_tier is SubscriptionTier.PRO
     assert u.subscription_status is SubscriptionStatus.ACTIVE
+
+
+# --- sandbox purchases (D8) ------------------------------------------------
+
+def _sandbox(event):
+    return {**event, "environment": "SANDBOX"}
+
+
+def test_sandbox_purchase_ignored_for_regular_users():
+    from app.models.user import UserRole
+    u = _user()
+    u.role = UserRole.USER
+    db = FakeDB(u)
+    _apply(_sandbox(_event("INITIAL_PURCHASE", entitlements=["deafening"],
+                           expiration_at_ms=_ms(NOW + timedelta(days=30)))), db)
+    assert u.subscription_tier is SubscriptionTier.FREE and db.commits == 0
+
+
+def test_sandbox_expiration_cannot_strip_a_real_subscription():
+    from app.models.user import UserRole
+    u = _user(tier=SubscriptionTier.PRO, status=SubscriptionStatus.ACTIVE)
+    u.role = UserRole.USER
+    _apply(_sandbox(_event("EXPIRATION")), FakeDB(u))
+    assert u.subscription_tier is SubscriptionTier.PRO
+
+
+def test_sandbox_purchase_applies_to_staff():
+    from app.models.user import UserRole
+    u = _user()
+    u.role = UserRole.ADMIN
+    _apply(_sandbox(_event("INITIAL_PURCHASE", entitlements=["deafening"],
+                           expiration_at_ms=_ms(NOW + timedelta(days=30)))), FakeDB(u))
+    assert u.subscription_tier is SubscriptionTier.PRO
+
+
+def test_sandbox_allowed_on_staging(monkeypatch):
+    from app.models.user import UserRole
+    monkeypatch.setattr(settings, "REVENUECAT_ALLOW_SANDBOX", True)
+    u = _user()
+    u.role = UserRole.USER
+    _apply(_sandbox(_event("INITIAL_PURCHASE", entitlements=["loud"],
+                           expiration_at_ms=_ms(NOW + timedelta(days=30)))), FakeDB(u))
+    assert u.subscription_tier is SubscriptionTier.BASIC
+
+
+def test_production_events_unchanged_for_regular_users():
+    from app.models.user import UserRole
+    u = _user()
+    u.role = UserRole.USER
+    _apply({**_event("INITIAL_PURCHASE", entitlements=["deafening"],
+                     expiration_at_ms=_ms(NOW + timedelta(days=30))), "environment": "PRODUCTION"}, FakeDB(u))
+    assert u.subscription_tier is SubscriptionTier.PRO

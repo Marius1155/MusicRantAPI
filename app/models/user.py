@@ -102,6 +102,15 @@ class User(SearchableMixin, Base):
     suspended_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     # set on deletion request; a scheduled job purges PII after the grace window
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Sign in with Apple refresh token, encrypted (integrations/apple_signin); revoked on deletion
+    apple_refresh_token: Mapped[str | None] = mapped_column(Text)
+    # set when staff approve this user to add videos past the daily soft limit (D9)
+    trusted_contributor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trusted_contributor_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    # access tokens issued before this are refused (password reset, sign out everywhere)
+    sessions_revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # {sign-in family: unix time} ended in the last access-token lifetime (see services/sessions)
+    revoked_sessions: Mapped[dict | None] = mapped_column(JSONB)
     # set when an admin closed the account rather than the user asking for it
     closed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     closed_reason: Mapped[str | None] = mapped_column(String(500))

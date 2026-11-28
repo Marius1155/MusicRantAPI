@@ -1,0 +1,20 @@
+# Security updates only (audit D5): `open-pull-requests-limit: 0` turns off routine version
+# bumps, while Dependabot security updates (enabled in repo Settings > Code security) still
+# open a PR when a package we use gets a published advisory.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0

@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint
+from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Integer, String, Table, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -69,6 +69,8 @@ class MusicVideo(SearchableMixin, AdaptiveColorsMixin, Base):
     featured_message: Mapped[str] = mapped_column(Text, default="")
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    # null for rows added before 2026-11 (the column had no default then)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class PerformanceVideo(SearchableMixin, AdaptiveColorsMixin, Base):
@@ -106,6 +108,8 @@ class PerformanceVideo(SearchableMixin, AdaptiveColorsMixin, Base):
     featured_message: Mapped[str] = mapped_column(Text, default="")
 
     added_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    # null for rows added before 2026-11 (the column had no default then)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Cover(Base):

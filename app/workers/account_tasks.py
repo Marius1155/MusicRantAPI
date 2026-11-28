@@ -1,7 +1,10 @@
-"""Daily jobs (Celery Beat): account lifecycle cleanup.
+"""Account lifecycle jobs (Celery Beat).
 
-`purge_deleted_accounts` strips PII from soft-deleted accounts past the grace window,
-keeping the row as a tombstone so reviews/posts stay referentially intact.
+`delete_account` / `delete_pending_accounts` finish a user's own deletion (immediate, no
+grace period; services/account_deletion). The API does it inline; these are the retry and
+the safety net.
+`purge_deleted_accounts` strips PII from accounts *staff* closed, past the grace window
+(staff closures stay reversible for that long), keeping the row as a tombstone.
 `prune_unverified_accounts` hard-deletes signups that were never verified, freeing the
 username and email they were holding.
 """
@@ -25,6 +28,43 @@ from app.workers.celery_app import celery_app, run_async
 logger = logging.getLogger(__name__)
 
 
+def enqueue_account_deletion(user_id: int) -> None:
+    from app.core.tasks import run_bg
+    run_bg(delete_account.apply_async, args=[user_id], queue="normal")
+
+
+@celery_app.task(name="app.workers.account_tasks.delete_account")
+def delete_account(user_id: int) -> None:
+    run_async(_delete_account(user_id))
+
+
+async def _delete_account(user_id: int) -> None:
+    from app.services.account_deletion import delete_account_data
+    async with async_session_factory() as session:
+        await delete_account_data(session, user_id)
+
+
+@celery_app.task(name="app.workers.account_tasks.delete_pending_accounts")
+def delete_pending_accounts() -> None:
+    run_async(_delete_pending_accounts())
+
+
+async def _delete_pending_accounts() -> None:
+    """Self-deleted accounts whose deletion didn't finish (deploy mid-request, an error)."""
+    from app.services.account_deletion import PLACEHOLDER_USERNAME, delete_account_data
+    async with async_session_factory() as session:
+        ids = (await session.scalars(select(User.id).where(
+            User.deleted_at.is_not(None), User.closed_by_id.is_(None),
+            User.username != PLACEHOLDER_USERNAME,
+        ).limit(50))).all()
+    for uid in ids:
+        try:
+            async with async_session_factory() as session:
+                await delete_account_data(session, uid)
+        except Exception:
+            logger.exception("account deletion retry failed for %s", uid)
+
+
 @celery_app.task(name="app.workers.account_tasks.purge_deleted_accounts")
 def purge_deleted_accounts() -> None:
     run_async(_purge_deleted_accounts())
@@ -37,6 +77,7 @@ async def _purge_deleted_accounts() -> None:
             select(User).where(
                 User.deleted_at.is_not(None),
                 User.deleted_at < cutoff,
+                User.closed_by_id.is_not(None),  # a user's own deletion is immediate
                 # username is the cheap marker that this row hasn't been purged yet.
                 User.username.not_like("deleted_%"),
             )

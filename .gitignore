@@ -240,3 +240,11 @@ sample_verification_email.html
 email_header_gradient.png
 
 MIGRATIONS.md
+# Agent session notes / run reports (local only)
+HANDOFF.md
+SESSION_HANDOFF.md
+RUN_COMPLETE.md
+
+# Backfill resume checkpoints
+.link_release_backfill_*
+.secondary_types_backfill

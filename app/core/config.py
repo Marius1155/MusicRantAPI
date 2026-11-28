@@ -1,5 +1,35 @@
+import json
+import os
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import model_validator
+
+# ECS injects the whole `musicrant/app` secret as this one variable (audit D14), so the deploy
+# never needs to read the secret to list its keys. Unpacked into ordinary environment
+# variables before Settings loads; a variable set on its own wins over the same key in here.
+APP_SECRET_ENV = "MUSICRANT_APP_SECRET"
+# Credentials come from the task IAM role, never from static keys in the secret.
+_NEVER_FROM_SECRET = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
+
+
+def _unpack_app_secret() -> None:
+    raw = os.environ.pop(APP_SECRET_ENV, None)
+    if not raw:
+        return
+    try:
+        values = json.loads(raw)
+    except ValueError as exc:
+        # Fail the start: ECS then keeps the previous task running.
+        raise RuntimeError(f"{APP_SECRET_ENV} is not valid JSON") from exc
+    if not isinstance(values, dict):
+        raise RuntimeError(f"{APP_SECRET_ENV} must be a JSON object")
+    for key, value in values.items():
+        if key in _NEVER_FROM_SECRET or key in os.environ:
+            continue
+        os.environ[key] = value if isinstance(value, str) else json.dumps(value)
+
+
+_unpack_app_secret()
 
 # Placeholder secret shipped in the sample .env; must never reach a real deployment.
 _PLACEHOLDER_SECRET = "changeme-replace-with-256-bit-random-secret"
@@ -59,10 +89,13 @@ class Settings(BaseSettings):
     SQS_IMPORT_URL: str = ""
     # Lazy on-access enrichment queue: Apple Music lookups + cover uploads.
     SQS_ENRICHMENT_URL: str = ""
-    # True: enrichment runs on the Celery worker and crons run on Celery Beat (lean/no-NAT).
-    # False: enrichment producers send raw JSON to the SQS queue for the Lambda consumer,
-    # and the crons move to EventBridge (production path; needs NAT + RDS Proxy).
-    JOBS_VIA_CELERY: bool = True
+    # Serverless switches (infra/README.md). Both off = everything on Celery, as today.
+    # ENRICHMENT_VIA_LAMBDA: enrichment producers send raw JSON to the SQS queue for the
+    #   enrichment Lambda instead of Celery messages (needs NAT + RDS Proxy, M1-M3).
+    # CRONS_VIA_EVENTBRIDGE: Beat schedules nothing; EventBridge Scheduler invokes the
+    #   scheduler Lambda, which enqueues the same Beat jobs for the workers (needs no VPC).
+    ENRICHMENT_VIA_LAMBDA: bool = False
+    CRONS_VIA_EVENTBRIDGE: bool = False
 
     # Apple Music API (lazy enrichment: previews + canonical links)
     APPLE_MUSIC_KEY_ID: str = ""
@@ -116,6 +149,15 @@ class Settings(BaseSettings):
     # Comma-separated so one backend accepts iOS + Android + Web client IDs.
     GOOGLE_CLIENT_IDS: str = ""                 # OAuth client IDs (…apps.googleusercontent.com)
     APPLE_CLIENT_IDS: str = ""                  # app bundle ID(s) + Service ID for web
+    # Refuse Google/Apple sign-ins without a one-time nonce (D11). Off until old app builds are gone.
+    SOCIAL_NONCE_REQUIRED: bool = False
+    # Sign in with Apple key (a .p8 from the Apple developer portal with "Sign in with Apple"
+    # enabled), for exchanging the app's authorization code and revoking the user's Apple
+    # tokens when they delete their account (Apple requires it). Team id falls back to
+    # APPLE_MUSIC_TEAM_ID (same developer account). Blank = no exchange, no revocation.
+    APPLE_SIGNIN_KEY_ID: str = ""
+    APPLE_SIGNIN_PRIVATE_KEY: str = ""
+    APPLE_TEAM_ID: str = ""
 
     # Signup captcha (hCaptcha). Unset = disabled, so dev/tests need no network.
     # Guards the one endpoint rate limits can't: a signup flood rotates both the email and
@@ -146,8 +188,9 @@ class Settings(BaseSettings):
 
     # Rate limiting (fixed-window, per client IP, in Valkey)
     RATE_LIMIT_ENABLED: bool = True
-    LOGIN_MAX_FAILURES: int = 5                # failed logins before a temporary lock
-    LOGIN_LOCKOUT_SECONDS: int = 900           # how long the account/identifier stays locked
+    LOGIN_MAX_FAILURES: int = 5                # failed logins on an account before a captcha is required
+    LOGIN_IP_MAX_FAILURES: int = 20            # failed logins on an account from one IP before that IP is locked
+    LOGIN_LOCKOUT_SECONDS: int = 900           # window for both counters, and the IP lock's length
 
     # Posts & reviews
     POST_TEXT_LIMIT_FREE: int = 560
@@ -253,7 +296,26 @@ class Settings(BaseSettings):
     PINNED_REVIEWS_CAP: int = 5                  # max posts/reviews a user can pin to their profile
     FAVORITES_PER_TYPE: int = 10                 # profile favourites per category (artists, albums, ...)
     # Messaging
+    # One event loop per Celery worker process, so DB and Redis pools survive between tasks
+    # (audit D12). Off = a fresh loop and fresh connections for every task (the old way).
+    CELERY_PERSISTENT_LOOP: bool = False
     MESSAGE_TEXT_MAX: int = 5000
+    # YouTube resolve budget (audit D9). The Data API allows 10,000 units a day for the whole
+    # app (reset at midnight Pacific); each new resolve costs 1. Per user per day: staff are
+    # told at the soft limit, the user stops at the hard limit until approved, and approved
+    # (trusted) contributors stop at their own cap. App-wide: staff warned, then resolves stop.
+    YT_RESOLVE_SOFT_LIMIT: int = 100
+    YT_RESOLVE_HARD_LIMIT: int = 200
+    YT_RESOLVE_TRUSTED_LIMIT: int = 1000
+    YT_RESOLVE_GLOBAL_WARN: int = 7000
+    YT_RESOLVE_GLOBAL_STOP: int = 9000
+    YT_METADATA_CACHE_SEC: int = 86400
+    # Where staff alerts are also emailed, in case the app's own notifications don't arrive.
+    STAFF_ALERT_EMAIL: str = "marius-gabriel.budai@musicrant.app"
+    # Message requests (audit D7): new requests to people who don't follow you, per 24h, and
+    # how long a declined request stops the same sender opening another.
+    DM_REQUESTS_PER_DAY: int = 20
+    DM_DECLINE_COOLDOWN_DAYS: int = 30
     MESSAGE_EDIT_WINDOW_MINUTES: int = 15
     MESSAGE_IMAGE_MAX_DIM: int = 2048
     MESSAGE_VIDEO_MAX_DIM: int = 1280
@@ -303,6 +365,12 @@ class Settings(BaseSettings):
 
     # Subscriptions (RevenueCat webhooks set the subscription_* columns)
     REVENUECAT_WEBHOOK_AUTH: str = ""          # shared secret expected in the webhook Authorization header
+    # Sandbox (TestFlight / license-tester) purchases are free. False = they only apply to
+    # staff accounts, so testers can't grant themselves premium; True for a staging server.
+    REVENUECAT_ALLOW_SANDBOX: bool = False
+    # Paid subs past subscription_expires_at by this long with no EXPIRATION webhook are
+    # dropped by the daily sweep (covers a lost webhook; the gap covers store billing retry).
+    SUBSCRIPTION_EXPIRY_GRACE_DAYS: int = 3
     REVENUECAT_ENTITLEMENT_BASIC: str = "loud"      # RevenueCat entitlement id for LOUD (basic)
     REVENUECAT_ENTITLEMENT_PRO: str = "deafening"   # RevenueCat entitlement id for DEAFENING (pro)
     FOUNDER_CUTOFF: str = ""                    # ISO date (YYYY-MM-DD); purchases on/before get is_founder. "" = disabled

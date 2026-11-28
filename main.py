@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.api.admin import router as admin_router
+from app.api.contributors import router as contributors_router
 from app.api.app_config import router as app_config_router
 from app.api.artists import router as artists_router
 from app.api.auth import router as auth_router
@@ -131,6 +132,7 @@ app.include_router(gifs_router)
 app.include_router(video_jobs_router)
 app.include_router(reports_router)
 app.include_router(admin_router)
+app.include_router(contributors_router)
 app.include_router(links_router)
 app.include_router(feed_router)
 app.include_router(media_router)

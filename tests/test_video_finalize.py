@@ -67,3 +67,91 @@ def test_dm_video_is_exempt_from_frame_moderation():
 
     source = inspect.getsource(video_tasks._finalize)
     assert 'prefix.startswith("dm/")' in source
+
+
+def test_transcode_stops_one_second_past_the_limit():
+    settings = _job_settings("s3://in/clip.mp4", "posts/1/tok/v1", 60.0)
+    assert settings["Inputs"][0]["InputClippings"] == [{"EndTimecode": "00:01:01:00"}]
+
+
+def test_job_state_reads_the_output_duration(monkeypatch):
+    import asyncio
+    from app.integrations import mediaconvert
+
+    class Client:
+        def get_job(self, Id):
+            return {"Job": {"Status": "COMPLETE", "OutputGroupDetails": [
+                {"OutputDetails": [{"DurationInMs": 61000}]}, {"OutputDetails": [{}]}]}}
+
+    monkeypatch.setattr(mediaconvert, "_mediaconvert", lambda: Client())
+    assert asyncio.run(mediaconvert.job_state("j")) == ("COMPLETE", None, 61000)
+
+
+def _finalize_with(monkeypatch, *, prefix="posts/7/tok", duration=30000, verdict="ok"):
+    """Run _finalize with every outside call faked; returns the ordered list of what it did."""
+    import asyncio
+    from types import SimpleNamespace
+    from app.workers import video_tasks
+
+    steps = []
+
+    async def job_state(job_id):
+        return "COMPLETE", None, duration
+
+    async def noop(*a, **k):
+        return None
+
+    async def locate(prefix, version):
+        return f"{prefix}/v1/clip_720p.mp4"
+
+    async def frames(prefix, version):
+        return [("f0", b"x")]
+
+    async def judge(fr):
+        steps.append(f"moderated:{verdict}")
+        return verdict
+
+    async def mark(prefix, status, **fields):
+        steps.append(f"mark:{status}")
+
+    async def take_down(prefix, notify=True):
+        steps.append(f"take_down:notify={notify}")
+
+    async def record(prefix, url):
+        steps.append("video_url_set")
+
+    async def poster(prefix, version, fr):
+        steps.append("poster")
+
+    monkeypatch.setattr(video_tasks.mediaconvert, "job_state", job_state)
+    monkeypatch.setattr(video_tasks, "_locate_mp4", locate)
+    monkeypatch.setattr(video_tasks, "_read_frames", frames)
+    monkeypatch.setattr(video_tasks, "_frames_verdict", judge)
+    monkeypatch.setattr(video_tasks.video_jobs, "mark", mark)
+    monkeypatch.setattr(video_tasks, "_take_down", take_down)
+    monkeypatch.setattr(video_tasks, "_record_video", record)
+    monkeypatch.setattr(video_tasks, "_make_poster", poster)
+    monkeypatch.setattr(video_tasks, "_alert_moderation_down", noop)
+    for name in ("finalize_object", "delete_prefix", "delete_upload"):
+        monkeypatch.setattr(video_tasks.s3_media, name, noop)
+    asyncio.run(video_tasks._finalize(SimpleNamespace(request=SimpleNamespace(retries=0)), "j", prefix, 1, 7))
+    return steps
+
+
+def test_a_post_video_is_ready_only_after_it_passed(monkeypatch):
+    assert _finalize_with(monkeypatch) == ["moderated:ok", "poster", "video_url_set", "mark:ready"]
+
+
+def test_rejected_and_unchecked_videos_never_become_ready(monkeypatch):
+    assert _finalize_with(monkeypatch, verdict="rejected") == [
+        "moderated:rejected", "mark:rejected", "take_down:notify=True"]
+    assert _finalize_with(monkeypatch, verdict="unchecked") == [
+        "moderated:unchecked", "mark:unchecked", "take_down:notify=False"]
+
+
+def test_too_long_is_refused_before_anything_else(monkeypatch):
+    assert _finalize_with(monkeypatch, duration=61000) == ["mark:too_long", "take_down:notify=False"]
+
+
+def test_dm_videos_skip_moderation(monkeypatch):
+    assert _finalize_with(monkeypatch, prefix="dm/u7/abc") == ["poster", "video_url_set", "mark:ready"]

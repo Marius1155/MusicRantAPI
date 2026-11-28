@@ -22,10 +22,10 @@ def enqueue_artist_photo(
     force: bool = False,
 ) -> None:
     if force or artist_photo_due(checked_at, has_photo):
-        if settings.JOBS_VIA_CELERY:
-            fetch_artist_photo.delay(artist_id)
-        else:
+        if settings.ENRICHMENT_VIA_LAMBDA:
             send_enrichment("fetch_artist_photo", artist_id)
+        else:
+            fetch_artist_photo.delay(artist_id)
 
 
 @celery_app.task(

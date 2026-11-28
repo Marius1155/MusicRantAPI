@@ -101,32 +101,50 @@ def rate_limit(limit: int, window: int, scope: str):
     return dependency
 
 
-# login lockout, keyed by the lowercased identifier
+# Login protection (audit D4). Failures are counted twice:
+# - per account (any IP): past LOGIN_MAX_FAILURES every attempt needs a solved captcha.
+#   Nothing is locked, so knowing someone's username is not enough to keep them out.
+# - per account and IP: past LOGIN_IP_MAX_FAILURES that IP is locked out of that account.
+#   A troll locks only their own address; captcha-farm guessing still hits a wall.
 
 def _login_key(identifier: str) -> str:
     return f"loginfail:{identifier.lower()}"
 
 
-async def login_lock_remaining(identifier: str) -> int:
-    """Seconds the identifier is locked for (0 if not locked)."""
+def _login_ip_key(identifier: str, ip: str) -> str:
+    return f"loginfail:{identifier.lower()}:{ip}"
+
+
+async def login_ip_lock_remaining(identifier: str, ip: str) -> int:
+    """Seconds this IP is locked out of this account (0 if not locked)."""
     if not settings.RATE_LIMIT_ENABLED:
         return 0
-    key = _login_key(identifier)
+    key = _login_ip_key(identifier, ip)
     count = await redis.get(key)
-    if count is not None and int(count) >= settings.LOGIN_MAX_FAILURES:
+    if count is not None and int(count) >= settings.LOGIN_IP_MAX_FAILURES:
         ttl = await redis.ttl(key)
         return ttl if ttl and ttl > 0 else 0
     return 0
 
 
-async def register_login_failure(identifier: str) -> None:
-    key = _login_key(identifier)
-    # Same INCR/EXPIRE atomicity fix as _hit; here a stranded key locks a real account out.
+async def login_needs_captcha(identifier: str) -> bool:
+    if not settings.RATE_LIMIT_ENABLED:
+        return False
+    count = await redis.get(_login_key(identifier))
+    return count is not None and int(count) >= settings.LOGIN_MAX_FAILURES
+
+
+async def register_login_failure(identifier: str, ip: str) -> None:
+    key, ip_key = _login_key(identifier), _login_ip_key(identifier, ip)
+    # INCR and EXPIRE in one transaction: a stranded key without a TTL would never clear.
     async with redis.pipeline(transaction=True) as pipe:
         pipe.incr(key)
-        pipe.expire(key, settings.LOGIN_LOCKOUT_SECONDS, nx=True)
+        # renewed on each failure: the captcha stays on while an attack continues
+        pipe.expire(key, settings.LOGIN_LOCKOUT_SECONDS)
+        pipe.incr(ip_key)
+        pipe.expire(ip_key, settings.LOGIN_LOCKOUT_SECONDS, nx=True)
         await pipe.execute()
 
 
-async def clear_login_failures(identifier: str) -> None:
-    await redis.delete(_login_key(identifier))
+async def clear_login_failures(identifier: str, ip: str) -> None:
+    await redis.delete(_login_key(identifier), _login_ip_key(identifier, ip))

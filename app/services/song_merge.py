@@ -141,11 +141,12 @@ async def _repoint_references(db: AsyncSession, winner_id: int, loser_id: int) -
     )
 
 
-async def _resolve_double_reviews(db: AsyncSession, winner_id: int) -> int:
+async def _resolve_double_reviews(db: AsyncSession, winner_id: int, loser_id: int | None = None) -> int:
     """One effective rating per user per object: keep each user's newest, supersede the rest.
 
-    After remapping, a user who reviewed both songs holds two is_latest rows on the winner,
-    which would double-count them in the histogram. This is exactly what a re-review does
+    Run before the loser's reviews move onto the winner (across both songs): a user who
+    reviewed both would otherwise hold two is_latest rows on the winner, which the unique
+    index refuses and which would double-count them in the histogram. This is exactly what a re-review does
     (app/api/reviews.py:467), so the older rows are superseded rather than deleted - their
     text stays readable at GET /reviews/{id}/versions, and deleting the newest promotes one
     back automatically.
@@ -154,7 +155,7 @@ async def _resolve_double_reviews(db: AsyncSession, winner_id: int) -> int:
         select(Review.id, Review.user_id, Review.date_created)
         .where(
             Review.content_type == "songs",
-            Review.object_id == winner_id,
+            Review.object_id.in_([winner_id] if loser_id is None else [winner_id, loser_id]),
             Review.is_latest.is_(True),
             Review.is_deleted.is_(False),
         )
@@ -262,14 +263,15 @@ async def merge_songs(db: AsyncSession, request: SongMergeRequest, reviewer_id: 
                                        *([loser.isrc] if loser.isrc else [])]))
     await db.execute(update(Song).where(Song.id == winner.id).values(isrcs=merged_isrcs or None))
 
+    # Before the reviews move: one latest per (user, song) is a unique index (D16), so
+    # someone who reviewed both songs must already be down to one when they land together.
+    superseded = await _resolve_double_reviews(db, winner.id, loser.id)
     await db.execute(
         update(Review)
         .where(Review.content_type == "songs", Review.object_id == loser.id)
         .values(object_id=winner.id)
     )
     await _repoint_references(db, winner.id, loser.id)
-
-    superseded = await _resolve_double_reviews(db, winner.id)
 
     await db.execute(delete(Song).where(Song.id == loser.id))
 

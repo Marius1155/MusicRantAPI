@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import realtime
 from app.core.config import settings
+from app.core.redis import mark_once, redis
 from app.models.messaging import (
     Conversation, ConversationParticipant, Message, MessageReaction, MessageType, MessageView,
     ParticipantRole,
@@ -118,15 +119,63 @@ async def find_or_create_dm(db: AsyncSession, me: User, other_id: int) -> tuple[
     if existing is not None:
         return existing, False
 
+    if await redis.exists(_declined_key(other_id, me.id)):
+        # They declined my request recently. Hand back that conversation: I can still write
+        # in it, they left it and receive nothing, and I am not told.
+        declined = await _find_declined_dm(db, me.id, other_id)
+        if declined is not None:
+            return declined, False
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't message this user.")
+
+    recipient_follows_me = await follows(db, other_id, me.id)
+    if not recipient_follows_me:
+        count = await redis.get(_requests_key(me.id))
+        if count is not None and int(count) >= settings.DM_REQUESTS_PER_DAY:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "You've sent a lot of message requests today. Try again tomorrow.",
+            )
+
     conv = Conversation(is_group=False, created_by_id=me.id, last_activity_at=_now())
     db.add(conv)
     await db.flush()
-    recipient_follows_me = await follows(db, other_id, me.id)
     db.add(ConversationParticipant(conversation_id=conv.id, user_id=me.id, accepted=True))
     db.add(ConversationParticipant(
         conversation_id=conv.id, user_id=other_id, accepted=recipient_follows_me))
     await db.flush()
+    if not recipient_follows_me:
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.incr(_requests_key(me.id))
+            pipe.expire(_requests_key(me.id), 86400, nx=True)
+            await pipe.execute()
     return conv, True
+
+
+def _requests_key(user_id: int) -> str:
+    return f"dmrequests:{user_id}"
+
+
+def _declined_key(decliner_id: int, sender_id: int) -> str:
+    return f"dmdeclined:{decliner_id}:{sender_id}"
+
+
+async def _find_declined_dm(db: AsyncSession, me_id: int, other_id: int) -> Conversation | None:
+    """My newest 1:1 with `other` that I'm still in and they have left."""
+    mine = select(ConversationParticipant.conversation_id).where(
+        ConversationParticipant.user_id == me_id, ConversationParticipant.left_at.is_(None)
+    )
+    return await db.scalar(
+        select(Conversation)
+        .join(ConversationParticipant, ConversationParticipant.conversation_id == Conversation.id)
+        .where(
+            Conversation.is_group.is_(False),
+            Conversation.id.in_(mine),
+            ConversationParticipant.user_id == other_id,
+            ConversationParticipant.left_at.is_not(None),
+        )
+        .order_by(Conversation.id.desc())
+        .limit(1)
+    )
 
 
 async def create_group(db: AsyncSession, creator: User, name: str, member_ids: list[int]) -> tuple[Conversation, list[int], list[int]]:
@@ -160,7 +209,17 @@ async def accept_request(db: AsyncSession, conv_id: int, user: User) -> None:
 
 async def decline_request(db: AsyncSession, conv_id: int, user: User) -> None:
     p = await require_member(db, conv_id, user.id)
+    was_request = not p.accepted
     p.left_at = _now()  # leave the conversation; it's hidden from the user thereafter
+    conv = await db.get(Conversation, conv_id)
+    if was_request and conv is not None and not conv.is_group:
+        # The same sender can't just open a new request (D7).
+        others = [o for o in await active_participants(db, conv_id) if o.user_id != user.id]
+        for o in others:
+            await redis.set(
+                _declined_key(user.id, o.user_id), 1,
+                ex=settings.DM_DECLINE_COOLDOWN_DAYS * 86400,
+            )
 
 
 # Group membership (admin)
@@ -590,8 +649,17 @@ async def deliver(db: AsyncSession, conv: Conversation, event: dict, sender: Use
         sender_name = sender.display_name or sender.username
         title = conv.name or sender_name
         body = f"{sender_name}: {push_preview}" if conv.is_group else push_preview
+        # A request the recipient hasn't accepted pushes once, without the text (D7): a
+        # stranger can't buzz someone's phone with every message, or put words on their lock screen.
+        pending = {p.user_id for p in parts if not conv.is_group and not p.accepted}
         for uid in offline:
-            if uid not in refusers:
-                enqueue_push(uid, title, body, {"type": "message", "conversation_id": str(conv.id)})
+            if uid in refusers:
+                continue
+            if uid in pending:
+                if await mark_once(f"dmrequestpush:{conv.id}:{uid}", settings.DM_DECLINE_COOLDOWN_DAYS * 86400):
+                    enqueue_push(uid, sender_name, "wants to send you a message",
+                                 {"type": "message", "conversation_id": str(conv.id)})
+                continue
+            enqueue_push(uid, title, body, {"type": "message", "conversation_id": str(conv.id)})
     except Exception:
         logger.warning("message push failed for conversation %s", conv.id, exc_info=True)

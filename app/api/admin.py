@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_staff
 from app.core.database import get_db
-from app.core.redis import revoke_all_refresh_tokens
+from app.services.sessions import end_all_sessions
 from app.models.media import Cover, CoverStatus
 from app.models.moderation import AdminAction
 from app.models.social import MergeStatus, Report, ReportStatus, SongMergeRequest
@@ -126,7 +126,19 @@ async def overview(
         comped_users=await count(
             User, User.subscription_status == SubscriptionStatus.COMPED,
         ),
+        pending_contributors=await _pending_contributor_count(db),
     )
+
+
+async def _pending_contributor_count(db: AsyncSession) -> int:
+    from app.models.social import ContributorReview
+    from app.services.youtube_budget import quota_day
+    return await db.scalar(
+        select(func.count()).select_from(ContributorReview)
+        .join(User, User.id == ContributorReview.user_id)
+        .where(ContributorReview.day == quota_day(), ContributorReview.decision.is_(None),
+               User.trusted_contributor_at.is_(None))
+    ) or 0
 
 
 # Users
@@ -202,7 +214,7 @@ async def suspend_user(
         f"{body.duration}{f' - {body.reason}' if body.reason else ''}",
     )
     await db.commit()
-    await revoke_all_refresh_tokens(user_id)  # kill sessions immediately
+    await end_all_sessions(db, user_id)  # kill sessions immediately
     await db.refresh(user)
 
     ends = "permanently" if until is None else f"until {until:%d %b %Y}"
@@ -261,7 +273,7 @@ async def close_account(
     user.closed_reason = body.reason
     moderation.log_action(db, admin.id, "user.close", "users", user.id, body.reason)
     await db.commit()
-    await revoke_all_refresh_tokens(user_id)
+    await end_all_sessions(db, user_id)
     await remove_all_devices(db, user_id)      # no sessions, and no pushes to a closed account
     search_tasks.enqueue_user_sync(user_id)    # out of search now, as a self-deletion is
     await db.refresh(user)
@@ -278,6 +290,9 @@ async def reopen_account(
     user = await _get_user(user_id, db)
     if user.deleted_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "That account isn't closed.")
+    if user.closed_by_id is None:
+        # Deleted by its owner: that's their decision, and its data is being erased (D10).
+        raise HTTPException(status.HTTP_409_CONFLICT, "The owner deleted this account; it can't be restored.")
     user.is_active = True
     user.deleted_at = None
     user.closed_by_id = None

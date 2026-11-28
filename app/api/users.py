@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from pydantic import BaseModel
 
@@ -23,11 +24,13 @@ from app.core.redis import (
     cooldown_remaining,
     get_email_change,
     claim_email_change_attempt,
-    revoke_all_refresh_tokens,
     start_cooldown,
     store_email_change_code,
 )
 from app.integrations.email import send_security_alert_email
+from app.services.account_deletion import delete_account_data
+from app.services.sessions import end_all_sessions
+from app.workers import account_tasks
 from app.services.devices import (
     list_devices,
     remove_all_devices,
@@ -81,6 +84,7 @@ from app.services.relationships import follows, is_blocked_either, is_muting
 from app.utils.colors import COLOR_FIELDS
 from app.workers import search_tasks
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/users", tags=["users"])
 
 
@@ -409,7 +413,7 @@ async def confirm_design_image(
 
 @router.delete(
     "/me",
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_200_OK,
     dependencies=[Depends(rate_limit(5, 3600, "deleteaccount"))],
 )
 async def delete_account(
@@ -417,23 +421,32 @@ async def delete_account(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Soft-delete now (deactivate + revoke all sessions); a scheduled job purges
-    PII after ACCOUNT_DELETION_GRACE_DAYS so an accidental deletion can be undone.
-    """
+    """Delete the account and all its data now, no grace period (D10; see
+    services/account_deletion). Needs the password, if the account has one, and the
+    username typed out."""
     await _require_password(current_user, data.current_password)
+    typed = (data.confirm_username or "").strip().lstrip("@").lower()
+    if typed != current_user.username.lower():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Type your username exactly to confirm.",
+        )
+    user_id = current_user.id
+    # Unusable from this moment, whatever happens below.
     current_user.is_active = False
     current_user.deleted_at = datetime.now(timezone.utc)
     await db.commit()
-    # The account is inaccessible from this moment, so the profile must leave search now -
-    # not in ACCOUNT_DELETION_GRACE_DAYS when the purge job scrubs the row. sync_user
-    # resolves to a removal because is_indexable_user is already false.
-    search_tasks.enqueue_user_sync(current_user.id)
-    await revoke_all_refresh_tokens(current_user.id)
-    await remove_all_devices(db, current_user.id)
-    return {
-        "message": "Account scheduled for deletion.",
-        "purge_after_days": settings.ACCOUNT_DELETION_GRACE_DAYS,
-    }
+    search_tasks.enqueue_user_sync(user_id)
+    await end_all_sessions(db, user_id)
+    await remove_all_devices(db, user_id)
+    try:
+        await delete_account_data(db, user_id)
+    except Exception:
+        # The account is already closed; the worker retries, and the sweep catches anything left.
+        logger.exception("inline account deletion failed for %s; queued", user_id)
+        await db.rollback()
+        account_tasks.enqueue_account_deletion(user_id)
+    return {"message": "Account deleted."}
 
 
 # Devices / sessions (multi-device + push tokens)

@@ -16,18 +16,22 @@ import asyncio
 import json
 import logging
 
-from app.core.database import dispose_engines
-from app.core.redis import dispose_redis
-from app.integrations.apple_music import AppleRateLimited
-from app.imports.musicbrainz.covers import CoverUploadError
-from app.services.artist_photo import AppleThrottled, run_artist_photo_enrichment
-from app.services.media_uploads import RemoteFetchError
-from app.workers.apple_tasks import (
+import app_secret
+
+app_secret.load()  # before anything imports app.core.config
+
+from app.core.database import dispose_engines  # noqa: E402
+from app.core.redis import dispose_redis  # noqa: E402
+from app.integrations.apple_music import AppleRateLimited  # noqa: E402
+from app.imports.musicbrainz.covers import CoverUploadError  # noqa: E402
+from app.services.artist_photo import AppleThrottled, run_artist_photo_enrichment  # noqa: E402
+from app.services.media_uploads import RemoteFetchError  # noqa: E402
+from app.workers.apple_tasks import (  # noqa: E402
     _Throttled,
     _enrich_album_async,
     _enrich_song_async,
 )
-from app.workers.cover_tasks import _upload_album_cover_async
+from app.workers.cover_tasks import _upload_album_cover_async  # noqa: E402
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)

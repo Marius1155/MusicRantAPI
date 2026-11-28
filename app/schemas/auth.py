@@ -110,6 +110,11 @@ class SocialAuthRequest(BaseModel):
     username: str | None = None
     display_name: str | None = None
     device: DeviceInfo | None = None
+    # the raw one-time value whose SHA-256 is the token's nonce claim (D11)
+    nonce: str | None = Field(default=None, max_length=128)
+    # Apple only: the one-time code from the same sign-in, exchanged for a refresh token so
+    # the user's Apple tokens can be revoked when they delete their account
+    authorization_code: str | None = Field(default=None, max_length=2048)
 
     @field_validator("username")
     @classmethod
@@ -127,6 +132,8 @@ class LoginRequest(BaseModel):
     identifier: str
     password: str
     device: DeviceInfo | None = None
+    # required once the account has LOGIN_MAX_FAILURES recent failures (428 until sent)
+    captcha_token: str | None = None
 
 
 class RefreshRequest(BaseModel):

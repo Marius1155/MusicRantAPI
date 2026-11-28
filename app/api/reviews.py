@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, delete, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user, get_current_user_optional
@@ -609,7 +610,15 @@ async def create_review(
         is_latest=True,
     )
     db.add(review)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # Another request for the same review won the race (a double tap, a retry): the
+        # unique index (D16) refused this one, so nothing is counted twice.
+        await db.rollback()
+        if "uq_reviews_one_latest" in str(exc.orig):
+            raise HTTPException(status.HTTP_409_CONFLICT, "That review was already posted.")
+        raise
     review.popularity_score = hot_score(0, datetime.now(timezone.utc))
 
     category_pairs = []
@@ -850,6 +859,9 @@ async def _take_down(db: AsyncSession, review: Review) -> tuple[set[int], set[in
             if ev and ev.series_id:
                 affected_series.add(ev.series_id)
         review.is_latest = False
+        # Written before the previous version is promoted: one latest per (user, object) is a
+        # unique index (D16), and the flush would otherwise update the older row first.
+        await db.flush()
         previous = await db.scalar(
             select(Review).where(
                 Review.user_id == review.user_id,
@@ -1033,6 +1045,19 @@ async def repost_review(
         popularity_score=hot_score(0, datetime.now(timezone.utc)),
     )
     db.add(repost)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # The same repost, a moment earlier (D16's unique index): return that one.
+        await db.rollback()
+        if "uq_reviews_one_repost" not in str(exc.orig):
+            raise
+        existing = await db.scalar(
+            select(Review).where(Review.user_id == current_user.id, Review.repost_of_id == original.id)
+        )
+        if existing is None:
+            raise
+        return await build_review_response(db, existing, current_user)
     await bump_review_counter(db, original.id, Review.reposts_count, 1)
     await bump_user_affinity(db, current_user.id, original.user_id, settings.AFFINITY_WEIGHT_REPOST)
     await db.commit()

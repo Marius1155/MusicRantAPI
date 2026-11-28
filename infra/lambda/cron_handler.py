@@ -1,57 +1,32 @@
-"""Lambda for the housekeeping crons that moved off Celery Beat.
+"""EventBridge Scheduler's target when CRONS_VIA_EVENTBRIDGE is on: enqueues a Beat job.
 
-One function, fanned out by EventBridge Scheduler: each schedule passes a constant
-input {"job": "<name>"}. These run one-at-a-time on a schedule, so there is no
-connection-storm concern (one invocation = one DB connection through the proxy).
+It replaces the Beat container as the clock, not the workers: each schedule passes
+{"job": "<BEAT_JOBS key>"} and this sends that same Celery task to the same queue, with the
+same options (e.g. the drain's `expires`), exactly as Beat would. So the long and heavy jobs
+still run on the workers, and this function needs no database, no Valkey and no VPC.
+The schedules in infra/sam/template.yaml are generated from BEAT_JOBS
+(scripts/gen_sam_schedules.py), and a test fails if the two ever differ.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 
-from app.core.database import dispose_engines
-from app.core.redis import dispose_redis
-from app.workers.account_tasks import _purge_deleted_accounts
-from app.workers.feed_tasks import _refresh_global_hot_posts
-from app.workers.similarity_tasks import _refresh_artist_similarity
-from app.workers.subscription_tasks import (
-    _expire_comped_subscriptions,
-    _notify_expiring_trials,
-)
+import app_secret
+
+app_secret.load()  # celery_app reads the queue URLs from the settings
+
+from app.workers.celery_app import BEAT_JOBS, celery_app  # noqa: E402
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_JOBS = {
-    "purge_deleted_accounts": _purge_deleted_accounts,
-    "refresh_artist_similarity": _refresh_artist_similarity,
-    "expire_comped_subscriptions": _expire_comped_subscriptions,
-    "notify_expiring_trials": _notify_expiring_trials,
-    "refresh_global_hot_posts": _refresh_global_hot_posts,
-}
-
 
 def handler(event, context):
-    job = (event or {}).get("job")
-    fn = _JOBS.get(job)
-    if fn is None:
-        raise ValueError(f"unknown cron job {job!r}; expected one of {sorted(_JOBS)}")
-    logger.info("running cron job %s", job)
-    asyncio.run(_run(fn))
-    return {"ok": True, "job": job}
-
-
-async def _run(fn):
-    """Same loop-bound-pool discipline as the Celery worker's run_async.
-
-    A warm Lambda container reuses this module across invocations, each on a fresh
-    asyncio.run() loop, so the pooled asyncpg and redis connections must not outlive the
-    loop that opened them.
-    """
-    try:
-        await fn()
-    finally:
-        try:
-            await dispose_engines()
-        finally:
-            await dispose_redis()
+    name = (event or {}).get("job")
+    entry = BEAT_JOBS.get(name)
+    if entry is None:
+        raise ValueError(f"unknown cron job {name!r}; expected one of {sorted(BEAT_JOBS)}")
+    options = dict(entry.get("options") or {})
+    result = celery_app.send_task(entry["task"], **options)
+    logger.info("enqueued %s (%s) as %s", name, entry["task"], result.id)
+    return {"ok": True, "job": name, "task_id": result.id}

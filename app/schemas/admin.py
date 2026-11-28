@@ -21,6 +21,7 @@ class AdminOverviewResponse(BaseModel):
     pending_song_merges: int
     suspended_users: int
     comped_users: int
+    pending_contributors: int = 0
 
 
 class AdminUserResponse(BaseModel):
@@ -163,3 +164,39 @@ class AdminCoverListResponse(BaseModel):
 class ReplaceCoverRequest(BaseModel):
     """Disapprove a submission and put the admin's own image live in its place."""
     token: str
+
+
+class AdminContributorResponse(BaseModel):
+    """A user in the D9 contributor lists: who they are, and how much they add."""
+    user: AdminUserResponse
+    resolves_today: int            # new YouTube lookups today (Pacific day)
+    limit_today: int               # where they stop today
+    videos_today: int
+    videos_total: int
+    flagged_at: datetime | None = None
+    review_decision: str | None = None
+    trusted_at: datetime | None = None
+    trusted_by_username: str | None = None
+
+
+class AdminContributorListResponse(BaseModel):
+    items: list[AdminContributorResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminContributedVideo(BaseModel):
+    content_type: str              # "music_videos" | "performance_videos"
+    id: int
+    title: str
+    youtube_id: str | None
+    thumbnail: str | None
+    created_at: datetime | None
+
+
+class AdminContributedVideoListResponse(BaseModel):
+    items: list[AdminContributedVideo]
+    total: int
+    limit: int
+    offset: int

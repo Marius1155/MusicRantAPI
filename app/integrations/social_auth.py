@@ -5,6 +5,8 @@ audience (our client IDs) and issuer, then trust the token's stable `sub`.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 from dataclasses import dataclass
 
@@ -38,6 +40,8 @@ class SocialIdentity:
     email: str | None
     email_verified: bool
     name: str | None       # Google only; Apple sends the name out-of-band
+    audience: str = ""     # the client id the token was issued to (Apple's code is bound to it)
+    nonce: str | None = None  # the `nonce` claim: sha256 hex of the app's one-time value
 
 
 def _client_ids(raw: str) -> list[str]:
@@ -73,6 +77,8 @@ async def verify_google_token(id_token: str) -> SocialIdentity:
         email=email,
         email_verified=bool(claims.get("email_verified")),
         name=claims.get("name"),
+        audience=str(claims.get("aud", "")),
+        nonce=claims.get("nonce"),
     )
 
 
@@ -93,4 +99,37 @@ async def verify_apple_token(identity_token: str) -> SocialIdentity:
         email=email,
         email_verified=email_verified,
         name=None,  # Apple only provides the name once, in the client callback
+        audience=str(claims.get("aud", "")),
+        nonce=claims.get("nonce"),
     )
+
+
+# One-time nonce (audit D11). The app makes a random value per sign-in, gives its SHA-256 to
+# Google/Apple (who copy it into the token's `nonce` claim) and sends us the raw value. A
+# token copied off a device or out of a log is useless without that raw value, and each one
+# works once.
+
+_NONCE_TTL = 3600  # a Google ID token lives an hour; Apple's ten minutes
+
+
+def nonce_hash(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+async def check_nonce(identity: SocialIdentity, raw_nonce: str | None) -> None:
+    from app.core import redis as core_redis
+
+    if raw_nonce:
+        expected = nonce_hash(raw_nonce)
+        if not identity.nonce or not hmac.compare_digest(identity.nonce, expected):
+            raise SocialAuthError("Sign-in token doesn't match this request")
+        fresh = await core_redis.redis.set(f"socialnonce:{expected}", 1, ex=_NONCE_TTL, nx=True)
+        if not fresh:
+            raise SocialAuthError("This sign-in was already used")
+        return
+    if identity.nonce:
+        # The token was issued with a nonce, so the request must carry it.
+        raise SocialAuthError("Sign-in token doesn't match this request")
+    if settings.SOCIAL_NONCE_REQUIRED:
+        raise SocialAuthError("Please update the app to sign in")
+    # App builds from before 2026-11 send no nonce; allowed until SOCIAL_NONCE_REQUIRED.

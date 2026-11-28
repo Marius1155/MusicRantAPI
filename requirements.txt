@@ -6,9 +6,10 @@ alembic==1.18.4
 pydantic-settings==2.14.2
 PyJWT==2.15.0
 cryptography==50.0.0
-passlib[bcrypt]==1.7.4
-# bcrypt 4.0.1 is the last release passlib 1.7.4 works with
-bcrypt==4.0.1
+# password hashing: Argon2id for new hashes; bcrypt only to read hashes from before 2026-11
+pwdlib[argon2,bcrypt]==0.4.2
+argon2-cffi==25.1.0
+bcrypt==5.0.0
 redis==7.4.0
 email-validator==2.3.0
 celery[sqs]==5.4.0

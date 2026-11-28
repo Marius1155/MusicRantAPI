@@ -24,12 +24,6 @@
       "Condition": {
         "StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}
       }
-    },
-    {
-      "Sid": "ReadSecretKeyNamesForTaskDefs",
-      "Effect": "Allow",
-      "Action": "secretsmanager:GetSecretValue",
-      "Resource": "arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU"
     }
   ]
 }

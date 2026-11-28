@@ -1,8 +1,8 @@
 import enum
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer,
+    Boolean, Column, Date, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer,
     Numeric, String, Table, Text, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -76,6 +76,10 @@ class NotificationType(str, enum.Enum):
     MENTION = "MENTION"
     # System notice to an author: their post was taken down (its video failed NSFW moderation).
     POST_REMOVED = "POST_REMOVED"
+    # Staff only (D9): someone passed the daily video-add limit and waits for review
+    # (actors = those users), and the app-wide YouTube quota is running low.
+    CONTRIBUTOR_REVIEW = "CONTRIBUTOR_REVIEW"
+    QUOTA_WARNING = "QUOTA_WARNING"
 
 
 class ReportStatus(str, enum.Enum):
@@ -399,3 +403,20 @@ class SongMergeRequest(Base):
     absorbed: Mapped[dict | None] = mapped_column(JSONB)
 
     date_created: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class ContributorReview(Base):
+    """A user who passed the daily YouTube-resolve soft limit on one (Pacific) day (D9).
+    Pending until staff approve it (the user becomes a trusted contributor) or dismiss it."""
+
+    __tablename__ = "contributor_reviews"
+    __table_args__ = (UniqueConstraint("user_id", "day", name="uq_contributor_review_user_day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    day: Mapped[date] = mapped_column(Date, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # "approved" | "dismissed"; null while pending
+    decision: Mapped[str | None] = mapped_column(String(16))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decided_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))

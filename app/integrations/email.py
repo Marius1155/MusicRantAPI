@@ -12,6 +12,7 @@ import httpx
 from app.core.config import settings
 from app.integrations.email_templates import (
     security_alert_email,
+    staff_alert_email,
     trial_ending_email,
     verification_email,
 )
@@ -36,6 +37,17 @@ async def send_security_alert_email(to_email: str, title: str, detail: str) -> N
     """Notify the account's old address of a sensitive change (takeover tripwire)."""
     subject, html, text = security_alert_email(title, detail)
     await _send(to_email, subject, html, text)
+
+
+async def send_staff_alert_email(title: str, detail: str) -> None:
+    """Email STAFF_ALERT_EMAIL; best-effort, a failure is logged."""
+    if not settings.STAFF_ALERT_EMAIL:
+        return
+    subject, html, text = staff_alert_email(title, detail)
+    try:
+        await _send(settings.STAFF_ALERT_EMAIL, subject, html, text)
+    except Exception:
+        logger.warning("staff alert email failed: %s", title, exc_info=True)
 
 
 async def send_trial_ending_email(to_email: str, days_left: int) -> None:
@@ -64,11 +76,17 @@ async def _send_resend(to_email: str, subject: str, html: str, text: str) -> Non
         "text": text,
     }
     headers = {"Authorization": f"Bearer {settings.RESEND_API_KEY}"}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(_RESEND_ENDPOINT, json=payload, headers=headers)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(_RESEND_ENDPOINT, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        logger.error("EMAIL_SEND_FAILED provider=resend status=network: %s", exc)
+        raise EmailSendError("Email provider unreachable") from exc
     if not resp.is_success:
-        logger.error("Resend send failed %d: %.300s", resp.status_code, resp.text)
+        # EMAIL_SEND_FAILED / EMAIL_SENT: alarm markers (M22, infra/ALARMS.md).
+        logger.error("EMAIL_SEND_FAILED provider=resend status=%d: %.300s", resp.status_code, resp.text)
         raise EmailSendError("Email provider rejected the message")
+    logger.info("EMAIL_SENT provider=resend")
 
 
 async def _send_sendgrid(to_email: str, subject: str, html: str, text: str) -> None:

@@ -44,7 +44,7 @@ def test_a_full_outbox_closes_the_socket_instead_of_growing():
 
 
 def test_socket_auth_takes_access_tokens_only_and_reports_expiry():
-    uid, exp = _authenticate(create_access_token(7))
+    uid, exp, _ = _authenticate(create_access_token(7))
     assert uid == 7 and exp > 0
     assert _authenticate(create_refresh_token(7)[0]) is None
     assert _authenticate("garbage") is None and _authenticate(None) is None

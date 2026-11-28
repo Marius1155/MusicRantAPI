@@ -13,21 +13,22 @@ parallel = true
 capabilities = "CAPABILITY_IAM"
 confirm_changeset = true
 resolve_image_repos = true   # let SAM create/manage the ECR repo for the image
-region = "us-east-1"         # set to your region
-# Fill these in (or pass --parameter-overrides on the CLI). DatabaseUrl is set in a
-# SECOND deploy: first deploy creates the proxy, read the DBProxyEndpoint output,
-# then put the proxy host here and deploy again.
+region = "eu-central-1"
+# Check every value before deploying (queue names: `aws sqs list-queues`). DatabaseUrl is set
+# in a SECOND deploy: the first creates the proxy; read the DBProxyEndpoint output, put the
+# proxy host here, deploy again. Everything else the Lambdas need comes from AppSecretArn.
 parameter_overrides = [
-  "VpcSubnetIds=subnet-AAAA,subnet-BBBB",
+  "VpcSubnetIds=subnet-PRIVATE-A,subnet-PRIVATE-B",
   "LambdaSecurityGroupId=sg-LAMBDA",
   "DBProxySecurityGroupId=sg-PROXY",
-  "RdsDbInstanceIdentifier=musicrant-app-db",
-  "DBSecretArn=arn:aws:secretsmanager:us-east-1:ACCT:secret:musicrant/appdb-XXXX",
+  "RdsDbInstanceIdentifier=musicrant-app",
+  "DBSecretArn=arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/appdb-XXXX",
   "DatabaseUrl=postgresql+asyncpg://USER:PASS@PROXY-ENDPOINT:5432/musicrant",
-  "MirrorDatabaseUrl=postgresql+asyncpg://unused:unused@localhost:5432/unused",
-  "EnrichmentQueueArn=arn:aws:sqs:us-east-1:ACCT:musicrant-enrichment",
-  "EnrichmentQueueUrl=https://sqs.us-east-1.amazonaws.com/ACCT/musicrant-enrichment",
-  "HighPriorityQueueArn=arn:aws:sqs:us-east-1:ACCT:musicrant-high-priority",
-  "HighPriorityQueueUrl=https://sqs.us-east-1.amazonaws.com/ACCT/musicrant-high-priority",
+  "AppSecretArn=arn:aws:secretsmanager:eu-central-1:314415809566:secret:musicrant/app-mVl2AU",
+  "MediaBucketName=musicrant-media-314415809566",
+  "EnrichmentQueueArn=arn:aws:sqs:eu-central-1:314415809566:musicrant-enrichment",
+  "HighPriorityQueueArn=arn:aws:sqs:eu-central-1:314415809566:musicrant-high-priority",
+  "NormalQueueArn=arn:aws:sqs:eu-central-1:314415809566:musicrant-normal",
+  "ImportQueueArn=arn:aws:sqs:eu-central-1:314415809566:musicrant-import",
   "EnrichmentReservedConcurrency=5",
 ]

@@ -206,17 +206,27 @@ def _strip_entitlement(user: User) -> bool:
     return True
 
 
+def _ignored_sandbox(event: dict, user: User) -> bool:
+    """A free test purchase (TestFlight, Play license tester) on a non-staff account (D8)."""
+    if event.get("environment") != "SANDBOX" or settings.REVENUECAT_ALLOW_SANDBOX:
+        return False
+    if user.role in (UserRole.ADMIN, UserRole.SUPERUSER):
+        return False
+    logger.info("revenuecat %s: sandbox event for non-staff user %s ignored", event.get("type"), user.id)
+    return True
+
+
 async def _apply_transfer(event: dict, db: AsyncSession) -> None:
     """A subscription moved between app_user_ids: strip it from the source accounts (so they
     can't keep premium they no longer own) and apply it to the destinations."""
     changed = False
     for app_user_id in event.get("transferred_from") or []:
         user = await _resolve_user(app_user_id, db)
-        if user is not None and _strip_entitlement(user):
+        if user is not None and not _ignored_sandbox(event, user) and _strip_entitlement(user):
             changed = True
     for app_user_id in event.get("transferred_to") or []:
         user = await _resolve_user(app_user_id, db)
-        if user is None:
+        if user is None or _ignored_sandbox(event, user):
             continue
         if _grant_entitlement(user, event, set_founder=False):
             changed = True
@@ -238,6 +248,8 @@ async def _apply_event(event: dict, db: AsyncSession) -> None:
     if user is None:
         logger.info("revenuecat webhook: no user for app_user_id=%s (type=%s)",
                     event.get("app_user_id"), etype)
+        return
+    if _ignored_sandbox(event, user):
         return
 
     if etype in _GRANT_EVENTS:

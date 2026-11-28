@@ -28,26 +28,104 @@ def _user_jtis_key(user_id: int) -> str:
     return f"user:{user_id}:refresh_jtis"
 
 
-async def store_refresh_token(jti: str, user_id: int) -> None:
+def _family_key(family: str) -> str:
+    """The one live jti of a rotation chain (each refresh replaces it)."""
+    return f"refresh_family:{family}"
+
+
+def _grace_key(jti: str) -> str:
+    return f"refresh_grace:{jti}"
+
+
+REFRESH_GRACE_SEC = 30
+REFRESH_PENDING = "pending"
+
+
+async def store_refresh_token(jti: str, user_id: int, family: str | None = None) -> None:
     async with redis.pipeline(transaction=True) as pipe:
-        pipe.set(f"refresh:{jti}", user_id, ex=_REFRESH_TTL)
+        pipe.set(f"refresh:{jti}", f"{user_id}:{family or jti}", ex=_REFRESH_TTL)
         pipe.sadd(_user_jtis_key(user_id), jti)
         pipe.expire(_user_jtis_key(user_id), _REFRESH_TTL)
+        pipe.set(_family_key(family or jti), jti, ex=_REFRESH_TTL)
         await pipe.execute()
 
 
-async def is_refresh_token_valid(jti: str) -> bool:
-    return await redis.exists(f"refresh:{jti}") == 1
+# One atomic step per refresh attempt (D2). Outcomes:
+#   claimed  - this request used the token; it must mint the next pair and publish it
+#   pending  - another request claimed it a moment ago and is still minting
+#   {json}   - claimed within the grace window: the pair already issued for it
+#   reused   - an older token of a family whose current token is still live: two parties
+#              hold copies of this session
+#   invalid  - unknown, logged out, revoked or expired
+# "reused" requires the family's current token to be live, so a token replayed after a
+# logout, device removal or sign-out-everywhere is just invalid, not an alarm.
+_CLAIM_REFRESH_LUA = """
+if redis.call('DEL', KEYS[1]) == 1 then
+  redis.call('SREM', KEYS[4], ARGV[1])
+  redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2])
+  return 'claimed'
+end
+local g = redis.call('GET', KEYS[2])
+if g then return g end
+local cur = redis.call('GET', KEYS[3])
+if cur and cur ~= ARGV[1] and redis.call('EXISTS', 'refresh:' .. cur) == 1 then
+  return 'reused'
+end
+return 'invalid'
+"""
 
 
-async def revoke_refresh_token(jti: str, user_id: int | None = None) -> None:
-    """Drop one refresh token. Pass the user so its jti also leaves their index: every
-    rotation adds one, and the index's TTL is renewed on each, so it otherwise only grows."""
+async def claim_refresh_token(jti: str, user_id: int, family: str) -> str:
+    return await redis.eval(
+        _CLAIM_REFRESH_LUA, 4,
+        f"refresh:{jti}", _grace_key(jti), _family_key(family), _user_jtis_key(user_id),
+        jti, REFRESH_GRACE_SEC, REFRESH_PENDING,
+    )
+
+
+async def publish_refresh_result(jti: str, result_json: str) -> None:
+    """What a retry of the same token within the grace window gets back: the same pair."""
+    await redis.set(_grace_key(jti), result_json, ex=REFRESH_GRACE_SEC)
+
+
+async def read_refresh_result(jti: str) -> str | None:
+    return await redis.get(_grace_key(jti))
+
+
+async def release_refresh_claim(jti: str, user_id: int, family: str, ttl: int) -> None:
+    """Undo a claim whose minting failed, so the phone's retry works instead of being
+    treated as a replay."""
     async with redis.pipeline(transaction=True) as pipe:
-        pipe.delete(f"refresh:{jti}")
+        pipe.set(f"refresh:{jti}", f"{user_id}:{family}", ex=max(ttl, 1))
+        pipe.sadd(_user_jtis_key(user_id), jti)
+        pipe.set(_family_key(family), jti, ex=max(ttl, 1))
+        pipe.delete(_grace_key(jti))
+        await pipe.execute()
+
+
+async def revoke_refresh_family(family: str, user_id: int) -> str | None:
+    """End a rotation chain: delete its live token. Returns that token's jti (for the device
+    row) or None if the chain had already ended."""
+    live = await redis.getdel(_family_key(family))
+    if live:
+        await revoke_refresh_token(live, user_id)
+    return live
+
+
+async def revoke_refresh_token(jti: str, user_id: int | None = None) -> str | None:
+    """Drop one refresh token and return its sign-in family (None if it was already gone).
+    Pass the user so its jti also leaves their index: every rotation adds one, and the
+    index's TTL is renewed on each, so it otherwise only grows."""
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.getdel(f"refresh:{jti}")
         if user_id is not None:
             pipe.srem(_user_jtis_key(user_id), jti)
-        await pipe.execute()
+        value = (await pipe.execute())[0]
+    if value is None:
+        return None
+    # "{user}:{family}"; tokens stored before families existed hold just the user id
+    _, _, family = str(value).partition(":")
+    return family or jti
 
 
 async def revoke_all_refresh_tokens(user_id: int) -> None:

@@ -49,6 +49,21 @@ jobs:
 
       - run: python -m pytest -q
 
+      # Known vulnerabilities in what was just installed (audit D5). Warns, never blocks: an
+      # advisory published today must not stop an unrelated urgent deploy. Dependabot covers
+      # the time between deploys.
+      - name: pip-audit
+        continue-on-error: true
+        run: |
+          pip install pip-audit==2.10.1
+          if pip-audit --progress-spinner off --format markdown > audit.md; then
+            echo "pip-audit: no known vulnerabilities" >> "$GITHUB_STEP_SUMMARY"
+          else
+            { echo "## pip-audit found known vulnerabilities"; cat audit.md; } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=pip-audit::Known vulnerabilities in installed packages, see the run summary"
+            exit 1
+          fi
+
   deploy:
     needs: test
     runs-on: ubuntu-latest
@@ -69,8 +84,9 @@ jobs:
       # revision - so without this step a newly added secret never reaches the container and
       # the app boots with it unset, silently. That is how YOUTUBE_API_KEY and both
       # HCAPTCHA_* keys sat correct in Secrets Manager while missing from the running tasks.
-      # make_taskdef.py reads the key list from Secrets Manager, so this picks up anything
-      # added in the console with no code change.
+      # The taskdefs pass the whole secret as one variable (MUSICRANT_APP_SECRET) that the app
+      # unpacks at start, so anything added in the console arrives with no code change, and
+      # this job never needs to read the secret itself (audit D14).
       - name: Register task definitions and redeploy
         env:
           IMAGE_TAG: ${{ github.sha }}

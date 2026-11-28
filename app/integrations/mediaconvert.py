@@ -50,11 +50,18 @@ def _mediaconvert():
     return _client
 
 
+def _timecode(seconds: int) -> str:
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}:00"
+
+
 def _job_settings(input_url: str, output_prefix: str, duration_seconds: float) -> dict:
     interval = max(1, int(duration_seconds // FRAME_CAPTURE_COUNT) or 1)
     return {
         "Inputs": [{
             "FileInput": input_url,
+            # Never transcode (and pay for) more than the limit plus a second. The extra second
+            # is how the finalize step tells a clip that was too long from one that fits (D13).
+            "InputClippings": [{"EndTimecode": _timecode(int(duration_seconds) + 1)}],
             "AudioSelectors": {"Audio Selector 1": {"DefaultSelection": "DEFAULT"}},
             # Phones record portrait as landscape frames plus a rotation matrix in the
             # container. MediaConvert ignores that by default, which turns every portrait clip
@@ -147,10 +154,15 @@ async def submit(input_key: str, output_prefix: str, duration_seconds: float = 6
     return response["Job"]["Id"]
 
 
-async def job_state(job_id: str) -> tuple[str, str | None]:
-    """(status, error message). Status is SUBMITTED/PROGRESSING/COMPLETE/ERROR/CANCELED."""
+async def job_state(job_id: str) -> tuple[str, str | None, int | None]:
+    """(status, error message, output duration in ms once COMPLETE). Status is
+    SUBMITTED/PROGRESSING/COMPLETE/ERROR/CANCELED."""
     try:
         job = (await asyncio.to_thread(_mediaconvert().get_job, Id=job_id))["Job"]
     except (BotoCoreError, ClientError) as exc:
         raise MediaConvertError(f"could not read job {job_id}: {exc}") from exc
-    return job["Status"], job.get("ErrorMessage")
+    durations = [
+        d.get("DurationInMs") for g in job.get("OutputGroupDetails") or []
+        for d in g.get("OutputDetails") or [] if d.get("DurationInMs")
+    ]
+    return job["Status"], job.get("ErrorMessage"), max(durations) if durations else None

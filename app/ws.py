@@ -25,6 +25,7 @@ from app.core.security import decode_token
 from app.models.messaging import Conversation
 from app.models.user import User
 from app.schemas.messaging import SendMessageRequest
+from app.services.sessions import EV_SESSION_REVOKED, access_token_revoked
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -45,8 +46,11 @@ class Connection:
     """One live socket and its outbox. Frames are written by a single task per socket, so a
     slow phone delays only itself and never the instance-wide subscriber loop."""
 
-    def __init__(self, ws: WebSocket) -> None:
+    def __init__(self, ws: WebSocket, family: str | None = None, issued_at: int = 0) -> None:
         self.ws = ws
+        # which sign-in opened it, so a revocation can close exactly its sockets
+        self.family = family
+        self.issued_at = issued_at
         self.outbox: asyncio.Queue = asyncio.Queue(maxsize=_OUTBOX_MAX)
         self._writer: asyncio.Task | None = None
 
@@ -66,6 +70,13 @@ class Connection:
     async def _close(self) -> None:
         try:
             await self.ws.close(code=1011)
+        except Exception:
+            pass
+
+    async def close_revoked(self) -> None:
+        # 4401 = the app's "token no longer valid": it refreshes, or signs out if it cannot
+        try:
+            await self.ws.close(code=4401)
         except Exception:
             pass
 
@@ -139,13 +150,28 @@ class ConnectionManager:
             await asyncio.sleep(1)
 
     def _push_local(self, uid: int, payload: dict) -> None:
+        if payload.get("type") == EV_SESSION_REVOKED:
+            self._close_revoked(uid, payload)
+            return
         for conn in list(self.local.get(uid, ())):
             if not conn.offer(payload):
                 self.local[uid].discard(conn)
 
-    async def connect(self, uid: int, ws: WebSocket) -> Connection:
+    def _close_revoked(self, uid: int, payload: dict) -> None:
+        before, family = payload.get("before"), payload.get("family")
+        for conn in list(self.local.get(uid, ())):
+            if (before is not None and conn.issued_at < int(before)) or (
+                family is not None and conn.family == family
+            ):
+                self.local[uid].discard(conn)
+                conn.stop()
+                asyncio.create_task(conn.close_revoked())
+
+    async def connect(
+        self, uid: int, ws: WebSocket, family: str | None = None, issued_at: int = 0
+    ) -> Connection:
         await ws.accept()
-        conn = Connection(ws)
+        conn = Connection(ws, family, issued_at)
         conn.start()
         async with self._lock:
             first = not self.local[uid]
@@ -167,15 +193,15 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-def _authenticate(token: str | None) -> tuple[int, float] | None:
-    """(user id, token expiry as a unix time) for a valid access token."""
+def _authenticate(token: str | None) -> tuple[int, float, dict] | None:
+    """(user id, token expiry as a unix time, claims) for a valid access token."""
     if not token:
         return None
     try:
         payload = decode_token(token)
         if payload.get("type") != "access":
             return None
-        return int(payload["sub"]), float(payload["exp"])
+        return int(payload["sub"]), float(payload["exp"]), payload
     except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         return None
 
@@ -256,13 +282,18 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     if auth is None:
         await websocket.close(code=1008)
         return
-    uid, expires_at = auth
+    uid, expires_at, claims = auth
     async with async_session_factory() as db:
         user = await db.get(User, uid)
         if user is None or not user.is_active or user.is_suspended:
             await websocket.close(code=1008)
             return
-    conn = await manager.connect(uid, websocket)
+        if access_token_revoked(user, claims):
+            await websocket.close(code=4401)
+            return
+    conn = await manager.connect(
+        uid, websocket, claims.get("fam"), int(claims.get("iat") or 0)
+    )
     await realtime.set_presence(uid, "app")
     window_start, window_frames = time.monotonic(), 0
     try:

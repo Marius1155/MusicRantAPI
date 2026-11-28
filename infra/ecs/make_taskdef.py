@@ -1,22 +1,17 @@
 """Build the ECS task definitions (api, worker, beat) for the app.
 
-Reads the key names from the Secrets Manager secret itself and points each at the matching
-key. Only key references go into the output (no secret values), so the taskdef-*.json files
-are safe to keep in git.
+The whole `musicrant/app` secret is injected as one variable, MUSICRANT_APP_SECRET, which
+`app/core/config.py` unpacks into the individual settings at start (audit D14). So the
+deploy never reads the secret: it used to call GetSecretValue just to list the key names,
+which meant the GitHub deploy role could read every production secret. And a key added in
+the console still reaches the app with no code change, which is what the key list was for
+(YOUTUBE_API_KEY and both HCAPTCHA_* keys once went missing because a list was stale).
 
-The key list used to come from the local .env, which silently broke every secret added
-straight from the AWS console: it never appeared in .env, so it never made it into a
-taskdef, so ECS never injected it and the app booted with the value unset and nothing in any
-log to say so. That is how YOUTUBE_API_KEY and both HCAPTCHA_* keys went missing while being
-perfectly correct in Secrets Manager. The secret is the authority, so read it from there.
-
-Needs AWS credentials (it calls GetSecretValue), which the taskdefs cannot be correctly
-generated without anyway.
+Needs no AWS credentials. The output holds only the secret's ARN, so it's safe in git.
 """
 import json
 import os
 import pathlib
-import subprocess
 
 ACCOUNT = "314415809566"
 REGION = "eu-central-1"
@@ -29,25 +24,8 @@ IMAGE = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/musicrant:{IMAGE_TAG}"
 EXEC_ROLE = f"arn:aws:iam::{ACCOUNT}:role/musicrant-ecs-execution"
 TASK_ROLE = f"arn:aws:iam::{ACCOUNT}:role/musicrant-ecs-task"
 
-# Credentials come from the task IAM role, never as static env keys.
-SKIP = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
-
-SECRET_ID = "musicrant/app"
-
-
-def secret_keys() -> list[str]:
-    """Key names only - the values are fetched but never stored or printed."""
-    raw = subprocess.run(
-        ["aws", "secretsmanager", "get-secret-value",
-         "--secret-id", SECRET_ID, "--query", "SecretString", "--output", "text"],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    return sorted(k for k in json.loads(raw) if k not in SKIP)
-
-
-keys = secret_keys()
-
-secrets = [{"name": k, "valueFrom": f"{SECRET_ARN}:{k}::"} for k in keys]
+SECRET_ENV = "MUSICRANT_APP_SECRET"  # must match APP_SECRET_ENV in app/core/config.py
+secrets = [{"name": SECRET_ENV, "valueFrom": SECRET_ARN}]
 
 
 def taskdef(family, container_name, cpu, mem, prefix, command=None, port=None):
@@ -94,4 +72,4 @@ out.mkdir(parents=True, exist_ok=True)
     taskdef("musicrant-worker", "worker", "512", "1024", "worker", command=WORKER_CMD), indent=2))
 (out / "taskdef-beat.json").write_text(json.dumps(
     taskdef("musicrant-beat", "beat", "256", "512", "beat", command=BEAT_CMD), indent=2))
-print(f"wrote api/worker/beat task defs with {len(secrets)} secret keys each")
+print(f"wrote api/worker/beat task defs; the whole secret goes in as {SECRET_ENV}")

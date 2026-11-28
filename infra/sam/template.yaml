@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  MusicRant serverless workloads: RDS Proxy + the enrichment Lambda (SQS-triggered,
-  replaces the Celery enrichment worker) + the cron Lambda (EventBridge Scheduler,
-  replaces the converted Celery Beat jobs). The FastAPI app and the import/normal/
-  high_priority Celery workers are unchanged and keep their direct DB connection.
+  MusicRant serverless workloads, ready but NOT deployed (see infra/README.md):
+  RDS Proxy + the enrichment Lambda (SQS-triggered; ENRICHMENT_VIA_LAMBDA=true replaces the
+  Celery enrichment worker; needs NAT + RDS Proxy) + the cron Lambda (EventBridge
+  Scheduler -> enqueues the Beat jobs for the workers; CRONS_VIA_EVENTBRIDGE=true replaces
+  the Beat container; needs no VPC). Both read the same `musicrant/app` secret as ECS.
 
 Parameters:
   # --- networking (from your existing VPC; Lambdas need DB + Valkey, both in-VPC) ---
@@ -31,25 +32,28 @@ Parameters:
     Description: >
       asyncpg URL pointing at the RDS PROXY endpoint (see stack output DBProxyEndpoint),
       e.g. postgresql+asyncpg://USER:PASS@<proxy-endpoint>:5432/musicrant
-  MirrorDatabaseUrl:
+
+  # --- app config ---
+  AppSecretArn:
     Type: String
-    NoEcho: true
-    Default: "postgresql+asyncpg://unused:unused@localhost:5432/unused"
-    Description: Placeholder; these Lambdas never touch the MB mirror, but config.py requires it.
+    Description: ARN of the `musicrant/app` secret (the same one the ECS tasks get).
+  MediaBucketName:
+    Type: String
+    Description: The media bucket (musicrant-media-<account>); enrichment writes covers and artist photos there.
 
   # --- queues ---
   EnrichmentQueueArn:
     Type: String
-    Description: ARN of the existing enrichment SQS queue.
-  EnrichmentQueueUrl:
-    Type: String
-    Description: URL of the existing enrichment SQS queue.
+    Description: ARN of the enrichment SQS queue (the enrichment Lambda consumes it).
   HighPriorityQueueArn:
     Type: String
-    Description: ARN of the high_priority queue (cron Lambda sends push jobs to it via Celery).
-  HighPriorityQueueUrl:
+    Description: ARN of the high_priority queue (the cron Lambda enqueues to it).
+  NormalQueueArn:
     Type: String
-    Description: URL of the high_priority queue.
+    Description: ARN of the normal queue (the cron Lambda enqueues to it).
+  ImportQueueArn:
+    Type: String
+    Description: ARN of the import queue (the cron Lambda enqueues to it).
 
   # --- tuning ---
   EnrichmentReservedConcurrency:
@@ -118,11 +122,12 @@ Resources:
   # ---------------------------------------------------------------------------
   # Enrichment Lambda: consumes the enrichment SQS queue (Apple lookups, cover +
   # artist-photo uploads). Reserved concurrency + the Valkey token bucket bound Apple.
+  # In the VPC (RDS through the proxy, Valkey) with NAT egress (Apple, Cover Art Archive).
   # ---------------------------------------------------------------------------
   EnrichmentFunction:
     Type: AWS::Serverless::Function
     Metadata:
-      Dockerfile: Dockerfile
+      Dockerfile: infra/lambda/Dockerfile
       DockerContext: ../..
       DockerTag: musicrant-workers
     Properties:
@@ -133,14 +138,18 @@ Resources:
       VpcConfig:
         SubnetIds: !Ref VpcSubnetIds
         SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppSecretArn
+        - S3CrudPolicy:
+            BucketName: !Ref MediaBucketName
       Environment:
         Variables:
+          APP_SECRET_ARN: !Ref AppSecretArn
+          # Overrides the secret's direct URL: Lambdas go through the proxy.
           DATABASE_URL: !Ref DatabaseUrl
-          MIRROR_DATABASE_URL: !Ref MirrorDatabaseUrl
-          SQS_ENRICHMENT_URL: !Ref EnrichmentQueueUrl
-          # NOTE: add the rest of your app config here (same vars your ECS task injects):
-          # SECRET_KEY, REDIS_URL, CLOUDINARY_*, APPLE_MUSIC_*, etc. The Valkey + Cloudinary
-          # + Apple settings are required for these tasks to actually do work.
       Events:
         EnrichmentQueue:
           Type: SQS
@@ -150,63 +159,101 @@ Resources:
             FunctionResponseTypes: [ReportBatchItemFailures]
 
   # ---------------------------------------------------------------------------
-  # Cron Lambda: the housekeeping jobs that left Celery Beat. EventBridge Scheduler
-  # fires each on its own cadence, passing {"job": "..."} as constant input.
+  # Cron Lambda: the clock, not the work. EventBridge Scheduler fires each Beat job on its
+  # own cadence and this enqueues it for the workers, exactly as Beat does. Only sends to
+  # SQS, so: no VPC, no database, no NAT. The schedules are generated from BEAT_JOBS.
   # ---------------------------------------------------------------------------
   CronFunction:
     Type: AWS::Serverless::Function
     Metadata:
-      Dockerfile: Dockerfile
+      Dockerfile: infra/lambda/Dockerfile
       DockerContext: ../..
       DockerTag: musicrant-workers
     Properties:
       PackageType: Image
       ImageConfig:
         Command: ["cron_handler.handler"]
-      Timeout: 300
-      VpcConfig:
-        SubnetIds: !Ref VpcSubnetIds
-        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Timeout: 30
+      MemorySize: 256
       Policies:
-        - SQSSendMessagePolicy:
-            QueueName: !Select [4, !Split [":", !Ref HighPriorityQueueArn]]
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppSecretArn
+            - Effect: Allow
+              Action: [sqs:SendMessage, sqs:GetQueueAttributes, sqs:GetQueueUrl]
+              Resource:
+                - !Ref HighPriorityQueueArn
+                - !Ref NormalQueueArn
+                - !Ref ImportQueueArn
       Environment:
         Variables:
-          DATABASE_URL: !Ref DatabaseUrl
-          MIRROR_DATABASE_URL: !Ref MirrorDatabaseUrl
-          SQS_HIGH_PRIORITY_URL: !Ref HighPriorityQueueUrl
-          # NOTE: also needs REDIS_URL (mark_once, global-hot), RESEND/email + FCM creds
-          # (trial reminders, comp pushes), CLOUDINARY_* (account purge deletes assets).
+          APP_SECRET_ARN: !Ref AppSecretArn
       Events:
-        PurgeDeletedAccounts:
+        # BEGIN GENERATED SCHEDULES (scripts/gen_sam_schedules.py; do not edit by hand)
+        DeletePendingAccounts:
           Type: ScheduleV2
           Properties:
-            ScheduleExpression: cron(30 3 * * ? *)
-            ScheduleExpressionTimezone: UTC
-            Input: '{"job": "purge_deleted_accounts"}'
+            ScheduleExpression: rate(15 minutes)
+            Input: '{"job": "delete-pending-accounts"}'
+        DrainSyncLedger:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(5 minutes)
+            Input: '{"job": "drain-sync-ledger"}'
         ExpireCompedSubscriptions:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: cron(45 3 * * ? *)
             ScheduleExpressionTimezone: UTC
-            Input: '{"job": "expire_comped_subscriptions"}'
-        RefreshArtistSimilarity:
+            Input: '{"job": "expire-comped-subscriptions"}'
+        ExpireLapsedPaidSubscriptions:
           Type: ScheduleV2
           Properties:
-            ScheduleExpression: cron(0 4 * * ? *)
+            ScheduleExpression: cron(50 3 * * ? *)
             ScheduleExpressionTimezone: UTC
-            Input: '{"job": "refresh_artist_similarity"}'
+            Input: '{"job": "expire-lapsed-paid-subscriptions"}'
+        LiftExpiredSuspensions:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(30 minutes)
+            Input: '{"job": "lift-expired-suspensions"}'
         NotifyExpiringTrials:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: cron(0 16 * * ? *)
             ScheduleExpressionTimezone: UTC
-            Input: '{"job": "notify_expiring_trials"}'
+            Input: '{"job": "notify-expiring-trials"}'
+        PruneUnverifiedAccounts:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(15 3 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "prune-unverified-accounts"}'
+        PurgeDeletedAccounts:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(30 3 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "purge-deleted-accounts"}'
+        RefreshArtistSimilarity:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 4 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "refresh-artist-similarity"}'
         RefreshGlobalHotPosts:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: rate(15 minutes)
-            Input: '{"job": "refresh_global_hot_posts"}'
+            Input: '{"job": "refresh-global-hot-posts"}'
+        ReplayFailedProjectWrites:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 5 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "replay-failed-project-writes"}'
+        # END GENERATED SCHEDULES
 
 Outputs:
   DBProxyEndpoint:

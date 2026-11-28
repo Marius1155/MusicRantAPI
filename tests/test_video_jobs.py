@@ -45,24 +45,35 @@ def test_refusals(kw, user, purpose, conv, code):
     assert e.value.status_code == code
 
 
-def test_any_rejected_frame_rejects_the_clip(monkeypatch):
+def test_frame_verdicts_fail_closed(monkeypatch):
     from app.integrations import s3_media
     from app.workers import video_tasks
 
     monkeypatch.setattr(video_tasks.settings, "MEDIA_MODERATION", "rekognition")
+    monkeypatch.setattr(video_tasks, "_MODERATION_RETRY_DELAYS", (0, 0))
     verdicts = {b"ok": "approved", b"bad": "rejected"}
+    flaky = {"left": 1}
 
     async def moderate(data):
         if data == b"err":
             raise s3_media.MediaError("down")
+        if data == b"flaky":
+            if flaky["left"]:
+                flaky["left"] -= 1
+                raise s3_media.MediaError("blip")
+            return "approved"
         return verdicts[data]
 
     monkeypatch.setattr(s3_media, "moderate", moderate)
     frames = [(f"f{i}", b"ok") for i in range(9)]
-    assert asyncio.run(video_tasks._frames_rejected(frames)) is False
-    assert asyncio.run(video_tasks._frames_rejected(frames + [("f9", b"bad")])) is True
-    # An unanswered frame doesn't reject on its own.
-    assert asyncio.run(video_tasks._frames_rejected(frames + [("f9", b"err")])) is False
+    assert asyncio.run(video_tasks._frames_verdict(frames)) == "ok"
+    assert asyncio.run(video_tasks._frames_verdict(frames + [("f9", b"bad")])) == "rejected"
+    # A frame that never gets an answer refuses the clip instead of passing it (D13).
+    assert asyncio.run(video_tasks._frames_verdict(frames + [("f9", b"err")])) == "unchecked"
+    # One that answers on a retry is fine.
+    assert asyncio.run(video_tasks._frames_verdict(frames + [("f9", b"flaky")])) == "ok"
+    # No frames at all is not a pass.
+    assert asyncio.run(video_tasks._frames_verdict([])) == "unchecked"
 
 
 def test_polling_backs_off():

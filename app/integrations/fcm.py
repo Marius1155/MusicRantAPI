@@ -56,9 +56,15 @@ def send_to_tokens(
         # FCM data values must be strings.
         data={k: str(v) for k, v in (data or {}).items()},
     )
-    response = messaging.send_each_for_multicast(message)
+    try:
+        response = messaging.send_each_for_multicast(message)
+    except Exception:
+        # Alarm markers (M22, infra/ALARMS.md): one line per send, counted by metric filters.
+        logger.error("PUSH_RESULT_FAILED tokens=%d error=send_call", len(tokens), exc_info=True)
+        raise
 
     dead: list[str] = []
+    failed = 0
     for token, result in zip(tokens, response.responses):
         if result.success:
             continue
@@ -66,5 +72,11 @@ def send_to_tokens(
         if isinstance(exc, messaging.UnregisteredError):
             dead.append(token)  # app uninstalled or token rotated
         else:
+            failed += 1
             logger.warning("FCM send failed for a token: %s", exc)
+    # A dead token is normal churn, not a failure; anything else counts against FCM.
+    if failed:
+        logger.warning("PUSH_RESULT_FAILED tokens=%d failed=%d dead=%d", len(tokens), failed, len(dead))
+    else:
+        logger.info("PUSH_RESULT_OK tokens=%d dead=%d", len(tokens), len(dead))
     return dead

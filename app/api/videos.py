@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_premium
 from app.core.cache import cache_detail
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations.youtube import (
@@ -37,6 +38,7 @@ from app.models.media import (
 from app.models.mixins import build_search_text
 from app.models.music import Song, SongArtist
 from app.models.user import User
+from app.services import youtube_budget
 from app.schemas.video import (
     MusicVideoCreateRequest,
     MusicVideoResponse,
@@ -106,25 +108,57 @@ async def _check_video_dupe(db: AsyncSession, youtube_id: str, *, this_model, ot
 )
 async def resolve_youtube(
     data: YoutubeResolveRequest,
-    _user: User = Depends(require_premium),
+    user: User = Depends(require_premium),
     db: AsyncSession = Depends(get_db),
 ):
-    """Fetch import-preview metadata for a pasted YouTube link (1 quota unit)."""
+    """Preview metadata for a pasted YouTube link. Costs 1 quota unit only when the video is
+    neither in the catalog nor resolved in the last day (D9)."""
     try:
         video_id = extract_video_id(data.url)
-        meta = await fetch_video_metadata(video_id)
     except YoutubeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    existing_type = existing_id = None
-    mv_id = await db.scalar(select(MusicVideo.id).where(MusicVideo.youtube_id == video_id))
-    if mv_id is not None:
-        existing_type, existing_id = "music_video", mv_id
-    else:
-        pv_id = await db.scalar(select(PerformanceVideo.id).where(PerformanceVideo.youtube_id == video_id))
-        if pv_id is not None:
-            existing_type, existing_id = "performance", pv_id
-    return YoutubeResolveResponse(**meta, existing_type=existing_type, existing_id=existing_id)
+    # Already in the catalog: answer from our row, no YouTube call.
+    for model, kind in ((MusicVideo, "music_video"), (PerformanceVideo, "performance")):
+        row = await db.scalar(select(model).where(model.youtube_id == video_id))
+        if row is not None:
+            return YoutubeResolveResponse(
+                youtube_id=video_id,
+                youtube_url=row.youtube or watch_url(video_id),
+                title=row.title,
+                channel_name="",  # never stored (YouTube ToS)
+                release_date=row.release_date,
+                duration_ms=row.length,
+                thumbnail_url=row.thumbnail or thumbnail_url(video_id),
+                existing_type=kind,
+                existing_id=row.id,
+            )
+
+    meta = await youtube_budget.cached_metadata(video_id)
+    if meta is None:
+        try:
+            mine, everyone = await youtube_budget.reserve(user)
+        except youtube_budget.ResolveRefused as exc:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+        try:
+            meta = await fetch_video_metadata(video_id)
+        except YoutubeError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        await youtube_budget.cache_metadata(video_id, meta)
+        await _after_reserve(db, user, mine, everyone)
+    return YoutubeResolveResponse(**meta)
+
+
+async def _after_reserve(db: AsyncSession, user: User, mine: int, everyone: int) -> None:
+    """Exact-count crossings fire once each, however many requests race (INCR is atomic)."""
+    from app.workers.notification_tasks import (
+        enqueue_contributor_review_alert, enqueue_quota_warning,
+    )
+    if mine == settings.YT_RESOLVE_SOFT_LIMIT and not user.trusted_contributor_at:
+        if await youtube_budget.flag_for_review(db, user.id):
+            enqueue_contributor_review_alert(user.id, mine)
+    if everyone == settings.YT_RESOLVE_GLOBAL_WARN:
+        enqueue_quota_warning(everyone)
 
 
 @router.post(

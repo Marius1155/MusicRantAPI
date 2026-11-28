@@ -1,8 +1,9 @@
-"""Daily job (Celery Beat): expire time-boxed admin comps.
+"""Daily jobs (Celery Beat): expire time-boxed admin comps, and paid subs whose expiry
+webhook never came.
 
 Lifetime comps have subscription_expires_at = NULL and are never swept; only
 comps with a past expiry are downgraded back to free. Store-driven subs are
-handled by the RevenueCat webhook, not here.
+handled by the RevenueCat webhook; the lapsed-paid sweep is only its safety net.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.redis import mark_once
 from app.integrations.email import send_trial_ending_email
@@ -62,6 +64,41 @@ async def _expire_comped_subscriptions() -> None:
                 except Exception:  # pragma: no cover - fire-and-forget
                     logger.warning("comp-expiry push failed for user %s", user.id)
             logger.info("Expired %d comped subscription(s)", len(users))
+
+
+@celery_app.task(name="app.workers.subscription_tasks.expire_lapsed_paid_subscriptions")
+def expire_lapsed_paid_subscriptions() -> None:
+    run_async(_expire_lapsed_paid_subscriptions())
+
+
+async def _expire_lapsed_paid_subscriptions(now: datetime | None = None, session=None) -> list[int]:
+    """Safety net for a lost RevenueCat EXPIRATION webhook (D8): a paid or trial sub whose
+    period ended more than SUBSCRIPTION_EXPIRY_GRACE_DAYS ago drops to free. A renewal
+    always moves subscription_expires_at forward, so a live sub never matches."""
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=settings.SUBSCRIPTION_EXPIRY_GRACE_DAYS)
+    query = select(User).where(
+        User.subscription_status.in_((SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING)),
+        User.subscription_expires_at.is_not(None),
+        User.subscription_expires_at < cutoff,
+    )
+    if session is None:
+        async with async_session_factory() as session:
+            return await _drop_lapsed(session, query)
+    return await _drop_lapsed(session, query)
+
+
+async def _drop_lapsed(session, query) -> list[int]:
+    users = (await session.execute(query)).scalars().all()
+    for user in users:
+        user.subscription_tier = SubscriptionTier.FREE
+        user.subscription_status = SubscriptionStatus.NONE
+        user.subscription_expires_at = None
+    if users:
+        await session.commit()
+        # Each one means a webhook never arrived: worth noticing.
+        logger.warning("Dropped %d paid subscription(s) past expiry with no EXPIRATION webhook: %s",
+                       len(users), [u.id for u in users])
+    return [u.id for u in users]
 
 
 @celery_app.task(name="app.workers.subscription_tasks.notify_expiring_trials")

@@ -120,6 +120,17 @@ def trial_ending_email(days_left: int) -> tuple[str, str, str]:
     return subject, _shell(body, preheader=f"Your free trial ends {when}"), text
 
 
+def staff_alert_email(title: str, detail: str) -> tuple[str, str, str]:
+    """Return (subject, html, text) for an alert to staff (the app's own notice can be missed)."""
+    subject = f"{BRAND_NAME} staff: {title}"
+    body = f"""\
+<h1 style="margin:0 0 12px;font-family:{_FONT_TITLE};font-size:24px;color:{_TEXT};">{escape(title)}</h1>
+<p style="margin:0 0 20px;color:{_TEXT};font-family:{_FONT_BODY};">{escape(detail)}</p>
+<p style="margin:0;color:{_MUTED};font-size:14px;font-family:{_FONT_BODY};">Open the app's Admin section, then Contributors, to review it.</p>"""
+    text = f"{title}\n\n{detail}\n\nOpen the app's Admin section, then Contributors, to review it."
+    return subject, _shell(body, preheader=title), text
+
+
 def security_alert_email(title: str, detail: str) -> tuple[str, str, str]:
     """Return (subject, html, text) for a security-alert notification."""
     subject = f"{BRAND_NAME} security alert: {title}"

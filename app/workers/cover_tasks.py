@@ -30,10 +30,10 @@ def enqueue_cover_upload(
     project_id: int, checked_at: datetime | None = None, force: bool = False
 ) -> None:
     if force or cover_upload_due(checked_at):
-        if settings.JOBS_VIA_CELERY:
-            upload_album_cover.delay(project_id)
-        else:
+        if settings.ENRICHMENT_VIA_LAMBDA:
             send_enrichment("upload_album_cover", project_id)
+        else:
+            upload_album_cover.delay(project_id)
 
 
 @celery_app.task(
