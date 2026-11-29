@@ -85,4 +85,4 @@ def test_crons_switch_empties_beat_but_keeps_the_jobs():
     out = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr[-1500:]
     jobs, scheduled = json.loads(out.stdout.strip().splitlines()[-1])
-    assert jobs == 11 and scheduled == 0
+    assert jobs == 12 and scheduled == 0

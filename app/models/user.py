@@ -301,7 +301,7 @@ class User(SearchableMixin, Base):
 class Device(Base):
     """One row per active session (a logged-in device).
 
-    Identity and FCM token live here; refresh-token validity stays in Valkey by
+    Identity and FCM token live here; refresh-token validity is in refresh_tokens by
     jti. device_id is the client's stable install ID, falling back to the jti.
     """
     __tablename__ = "devices"
@@ -324,6 +324,22 @@ class Device(Base):
     last_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class RefreshToken(Base):
+    """One refresh token. A refresh claims the row and inserts the next one of its family
+    (the chain of rotations that started at one sign-in); claimed rows are pruned daily."""
+    __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        Index("ix_refresh_tokens_live_family", "family", postgresql_where=text("claimed_at IS NULL")),
+    )
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    family: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class SearchHistory(Base):

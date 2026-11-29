@@ -71,3 +71,86 @@ aws iam put-role-policy --role-name musicrant-github-actions --policy-name ecs-d
 `iam:PassRole` is scoped to the two ECS roles with a `PassedToService` condition rather than
 `Resource: "*"`, because PassRole is the one grant here that could otherwise be used to run a
 task as an arbitrary role.
+
+# Private network (fck-nat)
+
+`cloudformation/network.yaml` adds three private subnets to the default VPC, a fck-nat
+instance (t4g.micro in an auto-scaling group of one) with a fixed Elastic IP for their
+outbound traffic, a free S3 gateway endpoint, and an SSM-only bastion for database access.
+Creating the stack moves nothing; the steps below do.
+
+Cost: ~$6/month NAT instance + ~$3.60 Elastic IP + ~$3 bastion. Tasks in private subnets no
+longer need a public IPv4 each ($3.60/month per running task), which pays for most of it.
+
+1. Create the stack:
+   ```
+   aws cloudformation deploy --region eu-central-1 --stack-name musicrant-network \
+     --template-file infra/cloudformation/network.yaml --capabilities CAPABILITY_IAM
+   aws cloudformation describe-stacks --region eu-central-1 --stack-name musicrant-network \
+     --query 'Stacks[0].Outputs' --output table
+   ```
+2. Check the NAT works, from the bastion (`brew install --cask session-manager-plugin` first):
+   ```
+   aws ssm start-session --region eu-central-1 --target <BastionInstanceId>
+   curl -s https://checkip.amazonaws.com    # must print NatPublicIp
+   ```
+3. Move the ECS services (repeat for musicrant-api, musicrant-worker, musicrant-beat):
+   ```
+   aws ecs update-service --region eu-central-1 --cluster musicrant --service musicrant-api \
+     --network-configuration 'awsvpcConfiguration={subnets=[<PrivateSubnetIds>],securityGroups=[sg-037d6d0775124c979],assignPublicIp=DISABLED}'
+   ```
+   The setting sticks: deploys only change the task definition. Scale up one service and
+   check it starts (image pull, secrets, logs all go through the NAT or the S3 endpoint).
+4. Take the databases off the internet:
+   ```
+   aws rds modify-db-instance --region eu-central-1 --db-instance-identifier musicrant-app \
+     --no-publicly-accessible --apply-immediately
+   aws rds modify-db-instance --region eu-central-1 --db-instance-identifier mb-mirror \
+     --no-publicly-accessible --apply-immediately
+   ```
+   Their hostnames stay the same and now resolve to private addresses. They remain in the
+   default subnets, which is fine with no public IP; moving them into the private subnets
+   happens with the Multi-AZ change (M21 point 2).
+5. Laptop access from now on, through the bastion:
+   ```
+   aws ssm start-session --region eu-central-1 --target <BastionInstanceId> \
+     --document-name AWS-StartPortForwardingSessionToRemoteHost \
+     --parameters 'host=<db endpoint>,portNumber=5432,localPortNumber=5433'
+   ```
+   then connect to `localhost:5433`.
+
+Rollback: step 3 with the three default subnets and `assignPublicIp=ENABLED`; step 4 with
+`--publicly-accessible`. Deleting the stack removes everything it created.
+
+Alarms for the NAT are in `ALARMS.md` section 8.
+
+# Dev on/off (scripts/dev.sh)
+
+Before launch nothing needs to run between tests, so the backend is switched on only while
+testing. The load balancer and Valkey are the `musicrant-dev` stack
+(`cloudformation/dev-runtime.yaml`): created on `up`, deleted on `down`. Their target group,
+security groups and cache subnet group stay, so ECS and the network keep the same IDs.
+
+```bash
+scripts/dev.sh up            # ~10-15 min: DBs, NAT, stack, DNS, 1 Spot task per service
+scripts/dev.sh up --search   # the same plus Meilisearch
+scripts/dev.sh search on|off
+scripts/dev.sh down          # everything off, search included; safe to repeat
+scripts/dev.sh status
+```
+
+`up` starts the databases, the NAT and the stack in parallel, checks `REDIS_URL` in
+`musicrant/app` against the new Valkey endpoint, points `api.musicrant.app` at the new load
+balancer through the Cloudflare API, puts every service on one FARGATE_SPOT task and waits for
+`/health`. Everything it touches is checked first, so running it twice is harmless.
+
+Settings live in `~/.config/musicrant/dev.env` (mode 600, never in the repo):
+`CLOUDFLARE_API_TOKEN` (Zone > DNS > Edit, musicrant.app only), `CLOUDFLARE_ZONE_ID`,
+`ORIGIN_AUTH_HEADER` (the X-Origin-Auth value Cloudflare adds; the load balancer refuses
+requests without it).
+
+- The bastion needs the NAT to reach SSM, so laptop DB access works only while dev is up.
+- RDS starts a stopped database again after 7 days; run `down` again to stop it.
+- Not for production: at launch the stack stays up and the API's first task moves to
+  regular FARGATE (`base=1`).
+

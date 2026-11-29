@@ -12,7 +12,7 @@ from sqlalchemy import func, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import realtime
-from app.core.redis import revoke_all_refresh_tokens
+from app.core.refresh_tokens import revoke_all_refresh_tokens
 from app.core.security import ACCESS_TOKEN_EXPIRE_MINUTES
 from app.models.user import User
 

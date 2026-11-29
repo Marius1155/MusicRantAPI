@@ -26,19 +26,21 @@ from app.core.redis import (
     claim_password_reset_attempt,
     claim_verification_attempt,
     is_email_suppressed,
+    record_outbound_email,
+    suppress_email,
+    start_cooldown,
+    store_password_reset_code,
+    store_verification_code,
+)
+from app.core.refresh_tokens import (
     REFRESH_PENDING,
     claim_refresh_token,
     publish_refresh_result,
     read_refresh_result,
     release_refresh_claim,
     revoke_refresh_family,
-    record_outbound_email,
-    suppress_email,
     revoke_refresh_token,
-    start_cooldown,
-    store_password_reset_code,
     store_refresh_token,
-    store_verification_code,
 )
 from app.core.security import (
     create_access_token,
@@ -911,7 +913,6 @@ async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
         user_id = int(payload["sub"])
         # Tokens from before families existed are the root of their own family.
         family = str(payload.get("fam") or jti)
-        ttl = int(payload["exp"] - time.time())
     except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         raise exc
 
@@ -955,7 +956,7 @@ async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
         await store_refresh_token(new_jti, user_id, family)
         await rotate_device(db, jti, new_jti, data.device)
     except BaseException:
-        await release_refresh_claim(jti, user_id, family, ttl)
+        await release_refresh_claim(jti, user_id, family)
         raise
     await publish_refresh_result(
         jti, json.dumps({"access_token": access_token, "refresh_token": new_refresh})

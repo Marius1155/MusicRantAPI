@@ -224,6 +224,12 @@ Resources:
             ScheduleExpression: cron(0 16 * * ? *)
             ScheduleExpressionTimezone: UTC
             Input: '{"job": "notify-expiring-trials"}'
+        PruneRefreshTokens:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(20 3 * * ? *)
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job": "prune-refresh-tokens"}'
         PruneUnverifiedAccounts:
           Type: ScheduleV2
           Properties:

@@ -84,6 +84,10 @@ celery_app.conf.update(
                 "task": "app.workers.account_tasks.prune_unverified_accounts",
                 "schedule": crontab(hour=3, minute=15),
             },
+            "prune-refresh-tokens": {
+                "task": "app.workers.account_tasks.prune_refresh_tokens",
+                "schedule": crontab(hour=3, minute=20),
+            },
             "replay-failed-project-writes": {
                 "task": "app.workers.import_tasks.replay_failed_project_writes",
                 "schedule": crontab(hour=5, minute=0),

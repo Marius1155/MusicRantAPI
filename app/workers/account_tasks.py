@@ -7,6 +7,7 @@ the safety net.
 (staff closures stay reversible for that long), keeping the row as a tombstone.
 `prune_unverified_accounts` hard-deletes signups that were never verified, freeing the
 username and email they were holding.
+`prune_refresh_tokens` drops expired refresh tokens and claimed ones past their grace window.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core import refresh_tokens
 from app.search import indexing
 from app.integrations import s3_media
 from app.models.messaging import Message, MessageType
@@ -189,3 +191,13 @@ async def _prune_unverified_accounts() -> None:
     if total:
         logger.info("Pruned %d unverified account(s) older than %dh",
                     total, settings.UNVERIFIED_ACCOUNT_GRACE_HOURS)
+
+
+@celery_app.task(name="app.workers.account_tasks.prune_refresh_tokens")
+def prune_refresh_tokens() -> None:
+    run_async(_prune_refresh_tokens())
+
+
+async def _prune_refresh_tokens() -> None:
+    removed = await refresh_tokens.prune_refresh_tokens()
+    logger.info("pruned %d refresh tokens", removed)

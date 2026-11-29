@@ -80,6 +80,7 @@ One metric filter per job on `/ecs/musicrant`: pattern `"CRON_OK job=<name>"`, m
 | [ ] lift-expired-suspensions | every 30 min | 2 h, warn |
 | [ ] drain-sync-ledger | every 5 min | 30 min, warn |
 | [ ] prune-unverified-accounts | daily 03:15 | 26 h, warn |
+| [ ] prune-refresh-tokens | daily 03:20 | 26 h, warn |
 | [ ] purge-deleted-accounts | daily 03:30 | 26 h, warn |
 | [ ] expire-comped-subscriptions | daily 03:45 | 26 h, warn |
 | [ ] expire-lapsed-paid-subscriptions | daily 03:50 | 26 h, warn |

@@ -4,6 +4,9 @@ infra/sam/samconfig.toml
 # Local file used to seed the Secrets Manager secret (holds prod env values)
 aws-secrets.json
 
+# Personal notes (dev on/off instructions)
+DEV_NOTES.md
+
 # macOS
 .DS_Store
 

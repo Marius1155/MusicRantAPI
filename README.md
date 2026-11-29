@@ -18,6 +18,7 @@
 </p>
 
 <p align="center">
+  <a href="https://musicrant.app"><b>Website & screenshots</b></a> ·
   <a href="https://github.com/Marius1155/MusicRantApp"><b>Mobile app</b></a> ·
   <a href="https://github.com/Marius1155/MusicRantAPI"><b>Backend API</b></a>
 </p>
@@ -78,6 +79,8 @@ flowchart TB
             MC["<b>MediaConvert</b><br/>video transcoding"]
             MED[("<b>S3 media</b><br/>private origin")]
         end
+
+        NAT["<b>fck-nat</b><br/>outbound NAT · fixed IP"]
     end
 
     subgraph Ext["Third-party services"]
@@ -103,7 +106,8 @@ flowchart TB
 
     MB -. "loaded from dumps" .-> Mirror
     PG -. "indexed from" .-> MS
-    Workers --> CAA & AM & YT & FCM
+    API & Workers --> NAT
+    NAT --> CAA & AM & YT & FCM
     FCM -.-> App
     RC -. "webhooks" .-> API
 
@@ -114,20 +118,28 @@ flowchart TB
     classDef ext fill:#eeeeee,stroke:#8a8a8a,color:#1d1d1d
     class App client
     class CF,CDN edge
-    class ALB,API,Beat,Workers,SQS,MC compute
+    class ALB,API,Beat,Workers,SQS,MC,NAT compute
     class PG,VK,MS,Mirror,UP,MED store
     class MB,CAA,AM,YT,FCM,RC ext
 ```
 
-## Engineering highlights
+### How it fits together
 
-- **Catalog pipeline** — turns MusicBrainz dumps (~39M recordings) into the app's schema, with deduplication and incremental syncs that can't skip a failed chunk.
-- **Search at scale** — moved from Postgres full-text search (>30s on common words) to self-hosted Meilisearch across 32M documents.
-- **Feed ranking** — a three-stage recommender with time-decayed affinity scores and a mix of push-on-write and pull-on-read.
-- **Real-time messaging** — one async app serves REST and WebSockets, scaled horizontally through Redis pub/sub.
-- **Media** — direct-to-S3 uploads, server-side image renditions, video transcoding with MediaConvert, signed CloudFront delivery.
-- **Shared mobile code** — ~90% of the client is shared Kotlin; camera, video, secure storage, push and sign-in use native APIs on each platform.
-- **Delivery** — tests and deploys run in GitHub Actions on every push to `main`, using AWS OIDC (no stored keys).
+- **One async app** serves REST and WebSockets. Each instance holds only its own sockets; events reach the right one through per-user Valkey pub/sub channels, so there are no sticky sessions.
+- **Postgres is the source of truth.** Valkey (feeds, caches, rate limits) and Meilisearch (search) are derived from it and can be rebuilt from scratch.
+- **Background work** runs on Celery over four SQS queues, so slow jobs (catalog imports, enrichment) never delay chat or notifications.
+- **Locked-down network.** The load balancer only accepts requests that come through Cloudflare; the app and databases sit in private subnets, with outbound traffic through a NAT instance on one fixed IP.
+- **Infrastructure as code** (CloudFormation). Deploys go through GitHub Actions with AWS OIDC, and schema migrations run as each new task starts, so a failed migration stops the deploy instead of breaking production.
+
+## The hard parts
+
+- **Building the catalog.** MusicBrainz publishes raw database dumps (~39M recordings). A pipeline loads them into a mirror and derives the app's schema: albums, songs, artists and links, with junk filtered out (one filter alone removed 223k junk compilation albums and their 3.6M songs). Incremental syncs track every chunk in a ledger, so a failed chunk is retried and can never be skipped.
+- **Search across 32M documents.** Postgres full-text search took over 30s on common words. Trigram matching brought it to about 1s; moving to self-hosted Meilisearch made it instant and typo-tolerant, on a small disk-backed instance.
+- **The feed.** Three stages: collect ~1,500 candidates from five sources (people you follow, accounts you interact with, what they like, reviews of artists similar to yours, and globally viral posts), rank them by popularity × time-decayed affinity × recency, then filter for variety (at most 3 posts per author) and posts already seen. Follows are pushed to feeds on write; accounts with 10k+ followers are pulled on read instead.
+- **Sessions.** Refresh tokens are single-use and rotate on every refresh. Two refreshes racing with one token get the same result, while an old token used again later signs that login out everywhere and emails the owner. Logging a device out reaches its already-issued access token on its next request.
+- **Notifications that don't spam.** In-app notifications are coalesced ("Ana and 12 others liked your review"), and pushes are throttled per post, with milestones at 10, 100 and 1k likes plus a per-user cap.
+- **Media.** Phones upload straight to S3 through presigned URLs, into a quarantine bucket. Images are checked by Rekognition and resized server-side; videos are transcoded by MediaConvert and moderated on sampled frames. Everything is served through signed CloudFront URLs.
+- **Shared mobile code.** ~90% of the client is shared Kotlin; camera, video, secure storage, push and sign-in use native APIs on each platform.
 
 ## License
 

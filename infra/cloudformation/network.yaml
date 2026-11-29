@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  MusicRant private networking (AUDIT_FINDINGS.md M21 point 1): three private subnets in the
+  existing default VPC, outbound internet for them through a fck-nat instance (an
+  auto-scaling group of one, so a dead instance is replaced in minutes) with a fixed Elastic
+  IP, a free S3 gateway endpoint so S3 traffic (media, ECR image layers) skips the NAT, and a
+  small SSM-only bastion for reaching the databases from a laptop. Creating this stack moves
+  nothing; ECS services and RDS move in separate steps (infra/README.md "Private network").
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-0bc0f5403e40df8c6
+  VpcCidr:
+    Type: String
+    Default: 172.31.0.0/16
+  NatPublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Default: subnet-07b3044f7a2bbadce
+    Description: Existing public subnet (eu-central-1a) the NAT instance lives in.
+  FckNatAmiId:
+    Type: AWS::EC2::Image::Id
+    Default: ami-02e293c9250757cfa
+    Description: >
+      fck-nat AL2023 arm64 AMI (fck-nat-al2023-hvm-1.4.0-20261109-arm64-ebs). Newer ones:
+      aws ec2 describe-images --owners 568608671756 --filters 'Name=name,Values=fck-nat-al2023-*-arm64-ebs'
+  NatInstanceType:
+    Type: String
+    Default: t4g.micro
+  BastionAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  AppDbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-0e7a442173b37869a
+    Description: musicrant-app-sg (the app database).
+  MirrorDbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-02be569464d624819
+    Description: mb-mirror-sg (the MusicBrainz mirror database).
+
+Resources:
+  # private subnets (one per AZ, no public IPs)
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      AvailabilityZone: eu-central-1a
+      CidrBlock: 172.31.48.0/20
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: musicrant-private-a }]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      AvailabilityZone: eu-central-1b
+      CidrBlock: 172.31.64.0/20
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: musicrant-private-b }]
+  PrivateSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      AvailabilityZone: eu-central-1c
+      CidrBlock: 172.31.80.0/20
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: musicrant-private-c }]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: musicrant-private }]
+  PrivateDefaultRoute:
+    # Points at the NAT's fixed network interface, not an instance, so a replaced instance
+    # needs no route change: fck-nat attaches this interface to itself at boot.
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref NatInterface
+  PrivateSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable }
+  PrivateSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable }
+  PrivateSubnetCRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetC, RouteTableId: !Ref PrivateRouteTable }
+
+  S3GatewayEndpoint:
+    # Free. S3 traffic from the private subnets (media, ECR image layers) goes straight to S3
+    # instead of through the NAT.
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  # fck-nat
+  NatSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: musicrant-fck-nat
+      GroupDescription: fck-nat - forwards outbound traffic from inside the VPC
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: "-1", CidrIp: !Ref VpcCidr, Description: everything from inside the VPC }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+
+  NatInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref NatPublicSubnetId
+      GroupSet: [!Ref NatSecurityGroup]
+      SourceDestCheck: false
+      Description: musicrant fck-nat (static, survives instance replacement)
+      Tags: [{ Key: Name, Value: musicrant-fck-nat }]
+
+  NatElasticIp:
+    # The fixed address all outbound traffic leaves from (useful if a provider ever needs an
+    # allow-list). fck-nat associates it with the interface at boot.
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: musicrant-fck-nat }]
+
+  NatRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: fck-nat-attach
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:AttachNetworkInterface
+                  - ec2:ModifyNetworkInterfaceAttribute
+                  - ec2:AssociateAddress
+                  - ec2:DisassociateAddress
+                Resource: "*"
+  NatInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref NatRole] }
+
+  NatLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: musicrant-fck-nat
+      LaunchTemplateData:
+        ImageId: !Ref FckNatAmiId
+        InstanceType: !Ref NatInstanceType
+        IamInstanceProfile: { Arn: !GetAtt NatInstanceProfile.Arn }
+        SecurityGroupIds: [!Ref NatSecurityGroup]
+        MetadataOptions: { HttpTokens: required }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: musicrant-fck-nat }]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            echo "eni_id=${NatInterface}" >> /etc/fck-nat.conf
+            echo "eip_id=${NatElasticIp.AllocationId}" >> /etc/fck-nat.conf
+            service fck-nat restart
+
+  NatAutoScalingGroup:
+    # One instance, always in the NAT interface's AZ. If it fails a health check the group
+    # launches a replacement, which re-attaches the interface and the Elastic IP. No
+    # DesiredCapacity: scripts/dev.sh sets it to 0 or 1, and a stack update must not undo that.
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: musicrant-fck-nat
+      MinSize: "0"
+      MaxSize: "1"
+      VPCZoneIdentifier: [!Ref NatPublicSubnetId]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NatLaunchTemplate
+        Version: !GetAtt NatLaunchTemplate.LatestVersionNumber
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 120
+      Tags:
+        - { Key: Name, Value: musicrant-fck-nat, PropagateAtLaunch: true }
+
+  # bastion (SSM only, no open ports)
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: musicrant-bastion
+      GroupDescription: SSM port-forwarding host for human database access; no inbound
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+
+  BastionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+  BastionInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref BastionRole] }
+
+  Bastion:
+    Type: AWS::EC2::Instance
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARoutes]   # SSM agent needs the NAT to register
+    Properties:
+      ImageId: !Ref BastionAmiId
+      InstanceType: t4g.nano
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroupIds: [!Ref BastionSecurityGroup]
+      IamInstanceProfile: !Ref BastionInstanceProfile
+      MetadataOptions: { HttpTokens: required }
+      Tags: [{ Key: Name, Value: musicrant-bastion }]
+
+  AppDbFromBastion:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppDbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref BastionSecurityGroup
+      Description: SSM bastion
+  MirrorDbFromBastion:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MirrorDbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref BastionSecurityGroup
+      Description: SSM bastion
+
+Outputs:
+  PrivateSubnetIds:
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB, !Ref PrivateSubnetC]]
+  NatPublicIp:
+    Value: !Ref NatElasticIp
+  BastionInstanceId:
+    Value: !Ref Bastion

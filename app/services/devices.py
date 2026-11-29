@@ -1,7 +1,7 @@
 """Device/session registry: one Postgres row per logged-in device.
 
 Holds device identity + FCM token, enforces the per-user session cap, and revokes
-the matching jti in Valkey whenever a row is dropped.
+the matching refresh token whenever a row is dropped.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.redis import revoke_refresh_token
+from app.core.refresh_tokens import revoke_refresh_token
 from app.services.sessions import end_session
 from app.models.user import Device
 from app.schemas.auth import DeviceInfo
@@ -94,7 +94,7 @@ async def list_devices(db: AsyncSession, user_id: int) -> list[Device]:
 
 
 async def revoke_device(db: AsyncSession, user_id: int, device_pk: int) -> bool:
-    """Revoke one session by its row id (also kills its refresh token in Valkey)."""
+    """Revoke one session by its row id (also kills its refresh token)."""
     row = await db.scalar(
         select(Device).where(Device.id == device_pk, Device.user_id == user_id)
     )

@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  MusicRant parts that cost money while idle and hold nothing that can't be rebuilt: the
+  load balancer and Valkey. scripts/dev.sh creates this stack on `up` and deletes it on
+  `down`. The target group, security groups and cache subnet group live outside it (they
+  are free), so the ECS service and the rest of the network keep pointing at the same IDs.
+
+Parameters:
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Default: subnet-00b2f78b846d4b272,subnet-07b3044f7a2bbadce,subnet-0ce46ca8874c17259
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-00843cfa9500e22e8
+    Description: musicrant-alb-sg (Cloudflare ranges only, 80/443).
+  ApiTargetGroupArn:
+    Type: String
+    Default: arn:aws:elasticloadbalancing:eu-central-1:314415809566:targetgroup/musicrant-api-tg/52a4bbee8f3733db
+  CertificateArn:
+    Type: String
+    Default: arn:aws:acm:eu-central-1:314415809566:certificate/e0bfe9ce-29b3-4beb-b537-78aea4258c91
+  OriginAuthHeader:
+    Type: String
+    NoEcho: true
+    Description: >
+      Value Cloudflare sends in X-Origin-Auth; requests without it get a 403, so the load
+      balancer only serves traffic that came through Cloudflare. Kept out of the repo.
+  CacheSubnetGroupName:
+    Type: String
+    Default: musicrant-cache
+  CacheSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-035fdf36f4179e74a
+
+Resources:
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: musicrant-alb
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups: [!Ref AlbSecurityGroupId]
+      LoadBalancerAttributes:
+        - { Key: client_keep_alive.seconds, Value: "3600" }
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: "403", ContentType: text/plain, MessageBody: Forbidden }
+
+  FromCloudflare:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig: { HttpHeaderName: X-Origin-Auth, Values: [!Ref OriginAuthHeader] }
+      Actions:
+        - { Type: forward, TargetGroupArn: !Ref ApiTargetGroupArn }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+  Valkey:
+    # Same id as before, so the endpoint (master.musicrant-valkey.<account hash>...) and
+    # REDIS_URL stay the same across rebuilds. Starts empty: feeds and caches rebuild on use.
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: musicrant-valkey
+      ReplicationGroupDescription: MusicRant Valkey
+      Engine: valkey
+      EngineVersion: "9.0"
+      CacheNodeType: cache.t4g.micro
+      CacheParameterGroupName: default.valkey9
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      CacheSubnetGroupName: !Ref CacheSubnetGroupName
+      SecurityGroupIds: [!Ref CacheSecurityGroupId]
+      TransitEncryptionEnabled: true
+      TransitEncryptionMode: required
+      AtRestEncryptionEnabled: true
+      SnapshotRetentionLimit: 0
+
+Outputs:
+  LoadBalancerDns:
+    Value: !GetAtt LoadBalancer.DNSName
+  RedisHost:
+    Value: !GetAtt Valkey.PrimaryEndPoint.Address
