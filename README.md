@@ -34,7 +34,7 @@ A solo-built, full-stack product: one Kotlin codebase for iOS and Android, and a
 
 ## Features
 
-- **Reviews** — half-star ratings and written reviews for albums, songs, music videos, performances and events, with per-category ratings for premium users.
+- **Reviews** — star ratings and written reviews for albums, songs, music videos, performances and events, with per-category ratings for premium users.
 - **Social** — posts, replies, reposts, mentions and photo/video/GIF media.
 - **Personalised feed** — a ranked mix of people you follow, accounts you interact with, and reviews of artists similar to the ones you like.
 - **Messaging** — real-time DMs and group chats with reactions, read receipts and push notifications.
@@ -131,13 +131,13 @@ flowchart TB
 - **Locked-down network.** The load balancer only accepts requests that come through Cloudflare; the app and databases sit in private subnets, with outbound traffic through a NAT instance on one fixed IP.
 - **Infrastructure as code** (CloudFormation). Deploys go through GitHub Actions with AWS OIDC, and schema migrations run as each new task starts, so a failed migration stops the deploy instead of breaking production.
 
-## The hard parts
+## Highlights
 
-- **Building the catalog.** MusicBrainz publishes raw database dumps (~39M recordings). A pipeline loads them into a mirror and derives the app's schema: albums, songs, artists and links, with junk filtered out (one filter alone removed 223k junk compilation albums and their 3.6M songs). Incremental syncs track every chunk in a ledger, so a failed chunk is retried and can never be skipped.
+- **Building the catalog.** MusicBrainz publishes raw database dumps (~39M recordings). A pipeline loads them into a mirror and derives the app's schema: albums, songs, artists and links, with junk filtered out. Incremental syncs track every chunk in a ledger, so a failed chunk is retried and can never be skipped.
 - **Search across 32M documents.** Postgres full-text search took over 30s on common words. Trigram matching brought it to about 1s; moving to self-hosted Meilisearch made it instant and typo-tolerant, on a small disk-backed instance.
 - **The feed.** Three stages: collect ~1,500 candidates from five sources (people you follow, accounts you interact with, what they like, reviews of artists similar to yours, and globally viral posts), rank them by popularity × time-decayed affinity × recency, then filter for variety (at most 3 posts per author) and posts already seen. Follows are pushed to feeds on write; accounts with 10k+ followers are pulled on read instead.
-- **Sessions.** Refresh tokens are single-use and rotate on every refresh. Two refreshes racing with one token get the same result, while an old token used again later signs that login out everywhere and emails the owner. Logging a device out reaches its already-issued access token on its next request.
-- **Notifications that don't spam.** In-app notifications are coalesced ("Ana and 12 others liked your review"), and pushes are throttled per post, with milestones at 10, 100 and 1k likes plus a per-user cap.
+- **Real-time messaging.** DMs and group chats run over WebSockets on the same app as the REST API. A message is saved to Postgres first, then published to each recipient's Valkey channel, and whichever server instance holds their socket delivers it; recipients who aren't connected get a push instead. Client-generated message IDs make retries safe, so a resend over a flaky connection never creates a duplicate. Typing indicators, delivery and read receipts travel the same way.
+- **Server architecture.** The API, workers and scheduler are separate Fargate services that scale independently, and the API keeps no state of its own, so any instance can take any request or WebSocket. Catalog enrichment is lazy: the first time someone opens an album, a worker fetches its Apple Music previews, links and cover art, throttled by a token bucket in Valkey that all workers share, so 3.6M albums never need enriching up front and external rate limits hold however many workers run. Scheduled jobs are defined once and run either from Celery Beat or from EventBridge Scheduler and Lambda, switched by configuration.
 - **Media.** Phones upload straight to S3 through presigned URLs, into a quarantine bucket. Images are checked by Rekognition and resized server-side; videos are transcoded by MediaConvert and moderated on sampled frames. Everything is served through signed CloudFront URLs.
 - **Shared mobile code.** ~90% of the client is shared Kotlin; camera, video, secure storage, push and sign-in use native APIs on each platform.
 
