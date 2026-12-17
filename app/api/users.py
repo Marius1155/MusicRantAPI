@@ -48,7 +48,7 @@ from dataclasses import asdict
 from app.core.config import settings
 from app.integrations import s3_media
 from app.models.social import Review
-from app.models.user import PinnedReview, User, SubscriptionTier, SubscriptionStatus
+from app.models.user import PinnedReview, User, SubscriptionTier, SubscriptionStatus, UserRole
 from app.schemas.common import Colors12
 from app.schemas.profile import (
     ChangeEmailRequest,
@@ -664,7 +664,8 @@ async def _public_profile(db: AsyncSession, user: User, viewer: User | None) -> 
         id=user.id, username=user.username, display_name=user.display_name,
         bio=user.bio, pronouns=user.pronouns,
         profile_picture=user.profile_picture, banner_picture=user.banner_picture,
-        subscription_tier=user.subscription_tier.value, is_founder=user.is_founder,
+        subscription_tier=user.subscription_tier.value, subscription_tier_since=user.subscription_tier_since,
+        is_founder=user.is_founder,
         colors=Colors12(**effective_theme_colors(user)),
         banner_colors=_colors12(user, "banner_picture_"),
         followers_count=user.followers_count, following_count=user.following_count,
@@ -786,13 +787,20 @@ async def dev_set_tier(
         current_user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db),
 ):
-    """Testing-only: switch your own tier. Guarded by ALLOW_SELF_TIER_SWITCH."""
-    if not settings.ALLOW_SELF_TIER_SWITCH:
+    """Testing-only: switch your own tier. Open to staff (who can already comp anyone,
+    themselves included, from the admin tools), or to everyone when ALLOW_SELF_TIER_SWITCH is on."""
+    is_staff = current_user.role in (UserRole.ADMIN, UserRole.SUPERUSER)
+    if not (settings.ALLOW_SELF_TIER_SWITCH or is_staff):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
     current_user.subscription_tier = data.tier
     current_user.subscription_status = (
         SubscriptionStatus.NONE if data.tier == SubscriptionTier.FREE else SubscriptionStatus.COMPED
     )
     current_user.subscription_expires_at = None
+    # Back to free also ends any comp, so the admin tools stop listing it as comped.
+    if data.tier == SubscriptionTier.FREE:
+        current_user.comped_by_id = None
+        current_user.comped_at = None
+        current_user.comp_reason = None
     await db.commit()
     return current_user

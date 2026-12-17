@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.models.user import SubscriptionTier
 from app.utils.links import require_giphy_url
 
 from app.schemas.common import (
@@ -94,6 +95,7 @@ class UserMini(BaseModel):
     username: str
     display_name: str | None
     profile_picture: str | None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
 
 
 class ReactionOut(BaseModel):

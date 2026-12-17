@@ -276,7 +276,7 @@ async def _conversation_detail(db: AsyncSession, conv: Conversation, viewer_id: 
     participants = [
         ParticipantOut(
             user=UserMini(id=u.id, username=u.username, display_name=u.display_name,
-                          profile_picture=u.profile_picture),
+                          profile_picture=u.profile_picture, subscription_tier=u.subscription_tier),
             role=p.role.value, accepted=p.accepted,
             last_read_message_id=p.last_read_message_id,
             last_delivered_message_id=p.last_delivered_message_id,

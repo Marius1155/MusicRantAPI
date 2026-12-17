@@ -70,7 +70,7 @@ async def entity_exists(db: AsyncSession, content_type: str, object_id: int) -> 
 
 def _user_mini(u: User) -> dict:
     return {"id": u.id, "username": u.username, "display_name": u.display_name,
-            "profile_picture": u.profile_picture}
+            "profile_picture": u.profile_picture, "subscription_tier": u.subscription_tier.value}
 
 
 async def _catalog_summaries(db: AsyncSession, content_type: str, rows: list):

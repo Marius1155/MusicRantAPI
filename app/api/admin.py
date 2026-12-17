@@ -352,11 +352,20 @@ async def audit_log(
         .limit(limit).offset(offset)
     )).scalars().all()
     names = await moderation.usernames(db, {r.admin_id for r in rows})
+    user_ids = {r.target_id for r in rows if r.target_type == "users"}
+    targets = {
+        uid: (username, display_name)
+        for uid, username, display_name in (await db.execute(
+            select(User.id, User.username, User.display_name).where(User.id.in_(user_ids))
+        )).all()
+    } if user_ids else {}
     return AdminActionListResponse(
         items=[
             AdminActionResponse(
                 id=r.id, admin_id=r.admin_id, admin_username=names.get(r.admin_id),
                 action=r.action, target_type=r.target_type, target_id=r.target_id,
+                target_username=targets.get(r.target_id, (None, None))[0] if r.target_type == "users" else None,
+                target_display_name=targets.get(r.target_id, (None, None))[1] if r.target_type == "users" else None,
                 detail=r.detail, created_at=r.created_at,
             )
             for r in rows

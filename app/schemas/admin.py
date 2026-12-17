@@ -95,6 +95,9 @@ class AdminActionResponse(BaseModel):
     action: str
     target_type: str
     target_id: int
+    # Filled in when the target is a user, so the log can show who rather than an id.
+    target_username: str | None = None
+    target_display_name: str | None = None
     detail: str | None
     created_at: datetime
 

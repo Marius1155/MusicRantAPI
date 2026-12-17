@@ -594,6 +594,9 @@ async def create_review(
         if not can_rereview(current_user):
             raise HTTPException(status.HTTP_409_CONFLICT,
                                 "You've already reviewed this. Delete that review to write a new one.")
+        if float(previous.stars) == float(body.stars):
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "That's the same rating as your last review. Pick a different one.")
         prev_pairs = await ratings.subreview_pairs(db, previous.id)
         await ratings.retract_contributions(
             db, body.content_type, body.object_id, current_user, float(previous.stars), prev_pairs

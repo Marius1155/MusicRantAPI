@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.social import NotificationType
+from app.models.user import SubscriptionTier
 
 
 class NotificationActor(BaseModel):
@@ -12,6 +13,7 @@ class NotificationActor(BaseModel):
     username: str
     display_name: str | None = None
     profile_picture: str | None = None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
 
 
 class NotificationResponse(BaseModel):
@@ -49,6 +51,7 @@ class UserSummary(BaseModel):
     id: int
     username: str
     display_name: str | None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
 
 
 class RelationshipListResponse(BaseModel):

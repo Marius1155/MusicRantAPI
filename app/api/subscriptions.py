@@ -94,19 +94,13 @@ async def revoke_comp(
     admin: User = Depends(require_staff),
     db: AsyncSession = Depends(get_db),
 ):
-    """Revoke a comped subscription. Allowed for the granting admin or any superuser."""
+    """Revoke a comped subscription. Any staff member can, not only the one who granted it."""
     user = await _get_target(user_id, db)
     if user.subscription_status != SubscriptionStatus.COMPED:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="User is not on a comped subscription.",
         )
-    if admin.role != UserRole.SUPERUSER and user.comped_by_id != admin.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the granting admin or a superuser can revoke this comp.",
-        )
-
     _clear_comp(user)
     moderation.log_action(db, admin.id, "comp.revoke", "users", user.id)
     await db.commit()

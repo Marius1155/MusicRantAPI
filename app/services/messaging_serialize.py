@@ -106,7 +106,7 @@ def _user_mini(u: User | None) -> dict | None:
     if u is None:
         return None
     return {"id": u.id, "username": u.username, "display_name": u.display_name,
-            "profile_picture": u.profile_picture}
+            "profile_picture": u.profile_picture, "subscription_tier": u.subscription_tier.value}
 
 
 async def serialize_conversations(

@@ -152,6 +152,7 @@ async def _notify_out(push_ok, actor_id, recipient_id, ntype, target_id, count, 
                 "actor": None if actor is None else {
                     "id": actor.id, "username": actor.username,
                     "display_name": actor.display_name, "profile_picture": actor.profile_picture,
+                    "subscription_tier": actor.subscription_tier.value,
                 },
             })
     except Exception:
@@ -441,6 +442,7 @@ async def _staff_out(staff: list[int], ntype: NotificationType, title: str, body
                     "actor": None if actor is None else {
                         "id": actor.id, "username": actor.username,
                         "display_name": actor_name, "profile_picture": actor.profile_picture,
+                        "subscription_tier": actor.subscription_tier.value,
                     },
                 })
             else:

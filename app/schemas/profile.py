@@ -4,7 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
-from app.models.user import MentionPolicy
+from app.models.user import MentionPolicy, SubscriptionTier
 from app.schemas.auth import _normalize_display_name, _normalize_username
 from app.schemas.common import Colors12, OrderingObject
 from app.schemas.review import ReviewResponse
@@ -235,6 +235,7 @@ class PublicProfileResponse(BaseModel):
     profile_picture: str | None
     banner_picture: str | None
     subscription_tier: str
+    subscription_tier_since: datetime | None = None
     is_founder: bool
     colors: Colors12
     banner_colors: Colors12
@@ -318,6 +319,7 @@ class ConnectionUser(BaseModel):
     username: str
     display_name: str | None
     profile_picture: str | None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
     is_following: bool = False  # does the viewer follow this person
 
 

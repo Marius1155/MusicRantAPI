@@ -108,7 +108,8 @@ async def _connections(
     items = [
         ConnectionUser(
             id=u.id, username=u.username, display_name=u.display_name,
-            profile_picture=u.profile_picture, is_following=bool(isf),
+            profile_picture=u.profile_picture, subscription_tier=u.subscription_tier,
+            is_following=bool(isf),
         )
         for u, isf in rows[:limit]
     ]

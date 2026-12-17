@@ -3,6 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.models.user import SubscriptionTier
 from app.models.social import MediaKind, SubReviewTopic
 from app.schemas.common import Colors12, OrderingObject
 from app.utils.links import require_giphy_url
@@ -82,6 +83,7 @@ class MentionSuggestion(BaseModel):
     username: str
     display_name: str | None
     profile_picture: str | None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
 
 
 class MentionSuggestionsResponse(BaseModel):

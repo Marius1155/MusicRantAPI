@@ -1,8 +1,9 @@
 import enum
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy import event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -117,6 +118,8 @@ class User(SearchableMixin, Base):
     subscription_tier: Mapped[SubscriptionTier] = mapped_column(
         SQLEnum(SubscriptionTier, name="subscriptiontier"), default=SubscriptionTier.FREE
     )
+    # when the current paid tier began ("DEAFENING since ..."); null on free
+    subscription_tier_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # how the current entitlement is sourced (orthogonal to tier); RevenueCat-driven via webhooks
     subscription_status: Mapped[SubscriptionStatus] = mapped_column(
         SQLEnum(SubscriptionStatus, name="subscriptionstatus"), default=SubscriptionStatus.NONE
@@ -419,3 +422,12 @@ class UserSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+@event.listens_for(User.subscription_tier, "set", active_history=True)
+def _stamp_tier_since(target, value, oldvalue, initiator):
+    """Every path that changes a tier (webhook, comp, sweeper, dev switch) goes through here."""
+    if value == oldvalue:
+        return
+    paid = value not in (None, SubscriptionTier.FREE)
+    target.subscription_tier_since = datetime.now(timezone.utc) if paid else None

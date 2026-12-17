@@ -82,6 +82,13 @@ class SongCore(ReviewDistribution):
 class SongDetailResponse(SongCore):
     """A song's own page. It has no artwork of its own, so it borrows the cover of the project
     it's best known from — that's also where its colors come from."""
+    spotify: str | None = None
+    apple_music: str | None = None
+    youtube_music: str | None = None
+    tidal: str | None = None
+    deezer: str | None = None
+    soundcloud: str | None = None
+    bandcamp: str | None = None
     artists: list[ArtistCredit] = []
     genres: list[GenreRef] = []
     cover: CoverRef | None = None

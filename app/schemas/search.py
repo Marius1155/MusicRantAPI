@@ -9,6 +9,7 @@ from typing import Generic, TypeVar
 
 from pydantic import BaseModel
 
+from app.models.user import SubscriptionTier
 from app.schemas.common import (
     ArtistSummary,
     EventSeriesSummary,
@@ -47,5 +48,6 @@ class UserSearchResult(BaseModel):
     username: str
     display_name: str | None
     profile_picture: str | None
+    subscription_tier: SubscriptionTier = SubscriptionTier.FREE
     bio: str
     followers_count: int
