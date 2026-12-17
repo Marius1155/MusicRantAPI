@@ -80,7 +80,9 @@ def test_every_production_key_name_unpacks():
     if not shown:
         pytest.skip("no committed taskdef to read key names from")
     names = [s["name"] for s in json.loads(shown)["containerDefinitions"][0]["secrets"]
-             if s["name"] not in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")]
+             if s["name"] not in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "MUSICRANT_APP_SECRET")]
+    if not names:
+        pytest.skip("the taskdef passes only the bundled secret; no per-key names left to check")
 
     def dummy(name):
         field = Settings.model_fields.get(name)

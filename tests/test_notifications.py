@@ -82,6 +82,8 @@ def test_bump_dedupes_actor_and_unreads():
 def _run_out(monkeypatch, present: bool):
     import asyncio
     from types import SimpleNamespace
+
+    from app.models.user import SubscriptionTier
     from app.models.social import NotificationType
     from app.workers import notification_tasks as nt
     published, pushed = [], []
@@ -101,7 +103,8 @@ def _run_out(monkeypatch, present: bool):
         async def __aexit__(self, *a):
             return False
         async def get(self, _m, key):
-            return SimpleNamespace(id=key, username="ana", display_name="Ana", profile_picture=None)
+            return SimpleNamespace(id=key, username="ana", display_name="Ana", profile_picture=None,
+                                   subscription_tier=SubscriptionTier.PRO)
 
     monkeypatch.setattr(nt.realtime, "get_presence", presence)
     monkeypatch.setattr(nt.realtime, "publish", publish)
