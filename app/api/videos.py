@@ -349,6 +349,20 @@ async def music_video_related(
     return await detail_svc.list_mv_related_music_videos(db, mv_id, limit=limit, offset=offset)
 
 
+@router.get(
+    "/music-videos/{mv_id}/performances",
+    response_model=Paginated[PerformanceSummary],
+    dependencies=_cache,
+)
+async def music_video_performances(
+    mv_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=5000),
+    db: AsyncSession = Depends(get_db),
+):
+    return await detail_svc.list_mv_performances(db, mv_id, limit=limit, offset=offset)
+
+
 @router.get("/performances/{pv_id}", response_model=PerformanceDetailResponse, dependencies=_cache)
 async def performance_detail(pv_id: int, db: AsyncSession = Depends(get_db)):
     pv = await detail_svc.get_performance_detail(db, pv_id)
@@ -383,3 +397,17 @@ async def performance_related(
     db: AsyncSession = Depends(get_db),
 ):
     return await detail_svc.list_perf_related_performances(db, pv_id, limit=limit, offset=offset)
+
+
+@router.get(
+    "/performances/{pv_id}/music-videos",
+    response_model=Paginated[MusicVideoSummary],
+    dependencies=_cache,
+)
+async def performance_music_videos(
+    pv_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=5000),
+    db: AsyncSession = Depends(get_db),
+):
+    return await detail_svc.list_perf_music_videos(db, pv_id, limit=limit, offset=offset)

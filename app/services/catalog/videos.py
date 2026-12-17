@@ -94,17 +94,21 @@ async def get_performance_detail(db: AsyncSession, pv_id: int) -> PerformanceDet
 async def _projects_for_songs(
     db: AsyncSession, junction, junction_id_col, owner_id: int, *, limit: int, offset: int
 ) -> Paginated[ProjectSummary]:
-    """Projects whose tracklist includes a song from this video, each once, in song order."""
-    base = (
-        select(Project)
-        .join(ProjectSong, ProjectSong.project_id == Project.id)
+    """Projects whose tracklist includes a song from this video, each once, in song order.
+
+    Grouped on ids in a subquery: Project eager-loads its label with a join, and grouping the
+    entity itself would drag those columns into the GROUP BY (Postgres refuses)."""
+    hits = (
+        select(ProjectSong.project_id.label("pid"), func.min(junction.c.song_id).label("first_song"))
         .join(junction, junction.c.song_id == ProjectSong.song_id)
         .where(junction_id_col == owner_id)
-        .group_by(Project.id)
+        .group_by(ProjectSong.project_id)
+        .subquery()
     )
+    base = select(Project).join(hits, hits.c.pid == Project.id)
     return await paged(
         db, base, limit=limit, offset=offset,
-        order_by=(func.min(junction.c.song_id),),
+        order_by=(hits.c.first_song, Project.id),
         build=lambda page: project_summaries(db, page),
     )
 
@@ -171,4 +175,42 @@ async def list_perf_related_performances(
         db, base, limit=limit, offset=offset,
         order_by=_POPULAR(PerformanceVideo),
         build=lambda page: performance_summaries(page),
+    )
+
+
+async def list_mv_performances(
+    db: AsyncSession, mv_id: int, *, limit: int, offset: int
+) -> Paginated[PerformanceSummary]:
+    """Live performances of any song in this music video, by popularity."""
+    songs = select(music_video_songs.c.song_id).where(music_video_songs.c.music_video_id == mv_id)
+    hits = (
+        select(performance_video_songs.c.performance_video_id.label("pid"))
+        .where(performance_video_songs.c.song_id.in_(songs))
+        .distinct()
+        .subquery()
+    )
+    base = select(PerformanceVideo).join(hits, hits.c.pid == PerformanceVideo.id)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_POPULAR(PerformanceVideo),
+        build=lambda page: performance_summaries(page),
+    )
+
+
+async def list_perf_music_videos(
+    db: AsyncSession, pv_id: int, *, limit: int, offset: int
+) -> Paginated[MusicVideoSummary]:
+    """Music videos of any song in this performance, by popularity."""
+    songs = select(performance_video_songs.c.song_id).where(performance_video_songs.c.performance_video_id == pv_id)
+    hits = (
+        select(music_video_songs.c.music_video_id.label("mid"))
+        .where(music_video_songs.c.song_id.in_(songs))
+        .distinct()
+        .subquery()
+    )
+    base = select(MusicVideo).join(hits, hits.c.mid == MusicVideo.id)
+    return await paged(
+        db, base, limit=limit, offset=offset,
+        order_by=_POPULAR(MusicVideo),
+        build=lambda page: music_video_summaries(page),
     )
