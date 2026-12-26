@@ -850,7 +850,8 @@ async def set_theme_background(
     current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     """Set the background (already cropped to a phone screen by the app). Its colors become
-    the chat's, replacing any picked by hand. Moderated: everyone in the chat sees it."""
+    the chat's, replacing any picked by hand. Not moderated, like the media sent in a chat:
+    it's private to the conversation and reportable there."""
     conv = await _theme_conversation(conv_id, current_user.id, db)
     confirmed = await media_uploads.confirm(
         role="banner",
@@ -858,6 +859,7 @@ async def set_theme_background(
         user_id=current_user.id,
         token=body.media_token,
         current_url=conv.theme_background,
+        moderate=False,
     )
     conv.theme_background = confirmed.url
     conv.theme_colors = dict(confirmed.colors)
