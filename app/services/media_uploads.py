@@ -68,7 +68,7 @@ def _unavailable() -> HTTPException:
 
 async def presign(
     user_id: int, content_type: str, size: int, *,
-    video: bool = False, digest: str | None = None,
+    video: bool = False, audio: bool = False, digest: str | None = None,
 ) -> UploadTicket:
     """A one-shot URL the client PUTs raw bytes to. The token identifies it at confirm.
 
@@ -93,7 +93,7 @@ async def presign(
     # Validate before signing so a rejection is cheap, and log it: a 422 the client cannot
     # explain is undiagnosable from the access log alone.
     try:
-        s3_media.validate_upload(content_type, size, video=video)
+        s3_media.validate_upload(content_type, size, video=video, audio=audio)
     except s3_media.MediaError as exc:
         logger.info("upload refused for user %s: %s (declared %s, %d bytes)",
                     user_id, exc, content_type, size)
@@ -102,7 +102,7 @@ async def presign(
     token = secrets.token_urlsafe(16)
     try:
         signed = await s3_media.build_upload_url(
-            s3_media.upload_key(user_id, token), content_type, size, video=video
+            s3_media.upload_key(user_id, token), content_type, size, video=video, audio=audio,
         )
     except s3_media.MediaError as exc:
         logger.warning("presign failed for user %s: %s", user_id, exc)
@@ -198,6 +198,34 @@ async def confirm(
     await s3_media.delete_upload(key)
     return ConfirmedMedia(url=url, version=version, width=result.width,
                           height=result.height, colors=result.colors)
+
+async def confirm_audio(*, prefix: str, user_id: int, token: str) -> str:
+    """Read a voice message back, check it's an MP4/M4A file, store it as is. Returns its URL.
+    DM-only, so not scanned (reportable like other DM media)."""
+    check_token(token)
+    key = s3_media.upload_key(user_id, token)
+    try:
+        data = await s3_media.read_upload(key, max_bytes=settings.MEDIA_MAX_AUDIO_BYTES)
+    except s3_media.UploadTooLarge as exc:
+        await s3_media.delete_upload(key)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That recording is too large.") from exc
+    except s3_media.MediaError as exc:
+        logger.warning("could not read upload %s: %s", key, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the recording.") from exc
+    if data is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No recording found; upload it first.")
+    # Every MP4-family file has an "ftyp" box straight after its 4-byte size.
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        await s3_media.delete_upload(key)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That isn't an audio recording.")
+    try:
+        url = await s3_media.store_audio(prefix, data)
+    except s3_media.MediaError as exc:
+        logger.warning("could not store voice message %s: %s", prefix, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not store the recording.") from exc
+    await s3_media.delete_upload(key)
+    return url
+
 
 class RemoteFetchError(Exception):
     """Transient failure fetching a remote source image; the caller should retry."""

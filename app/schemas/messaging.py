@@ -28,7 +28,7 @@ class CreateGroupRequest(BaseModel):
 
 
 class SendMessageRequest(BaseModel):
-    type: Literal["TEXT", "IMAGE", "VIDEO", "GIF"] = "TEXT"
+    type: Literal["TEXT", "IMAGE", "VIDEO", "GIF", "AUDIO"] = "TEXT"
     text: str | None = None
     media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
     video_job: int | None = None          # VIDEO: a finished job from POST /videos (preferred)
@@ -36,6 +36,7 @@ class SendMessageRequest(BaseModel):
     gif_url: str | None = Field(default=None, max_length=500)  # Giphy URL (hot-linked, nothing stored)
     width: int = Field(default=0, ge=0, le=10000)
     height: int = Field(default=0, ge=0, le=10000)
+    duration_ms: int | None = Field(default=None, ge=0, le=305_000)  # AUDIO: the clip's length
 
     @field_validator("gif_url")
     @classmethod
@@ -56,7 +57,7 @@ class ReactionRequest(BaseModel):
 
 
 class MediaUploadRequest(BaseModel):
-    kind: Literal["image", "video"]
+    kind: Literal["image", "video", "audio"]
     content_type: str = Field(default="image/jpeg", max_length=100)
     size: int = Field(default=1, gt=0)
     # Lets the server skip the upload entirely when this sender already stored these bytes.
@@ -149,6 +150,7 @@ class MessageResponse(BaseModel):
     poster_url: str | None = None
     width: int
     height: int
+    duration_ms: int | None = None
     time: datetime
     edited_at: datetime | None
     is_deleted: bool

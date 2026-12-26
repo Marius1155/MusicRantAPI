@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -45,6 +48,11 @@ class DeriveResult:
     project_ids: list[int] = field(default_factory=list)
     song_ids: list[int] = field(default_factory=list)
     rg_to_project_id: dict[str, int] = field(default_factory=dict)
+    # The subset that was really inserted or updated (row, artists, tracks or genres). Most of
+    # a refresh is unchanged; only these need pushing to the search index.
+    changed_artist_ids: set[int] = field(default_factory=set)
+    changed_project_ids: set[int] = field(default_factory=set)
+    changed_song_ids: set[int] = field(default_factory=set)
 
 
 # Genre vocabulary is process-stable; fetch once per worker.
@@ -76,6 +84,52 @@ def _genre_tags(rows: list[dict], genre_names: set[str]) -> list[tuple[str, int]
 
 def _link_rows(rows: list[dict]) -> list[tuple[str | None, str | None]]:
     return [(r["url"], r["link_type"]) for r in rows]
+
+
+# Bump when derivation or the importers change what they write from the same mirror rows,
+# so every album is derived again once instead of being skipped on an old fingerprint.
+FINGERPRINT_VERSION = 1
+
+
+def _rg_fingerprint(rg, rel, secondary, first_iso, earliest, expected, label, tracks,
+                    recording_detail, rec_isrc, rec_release_date, rec_works, credit_artists,
+                    artist_detail, rg_tag_rows, rel_link_rows, rg_link_rows, rec_tags, rec_links,
+                    art_tags, art_links, genre_names) -> str:
+    """Hash of every mirror value the writes for one release group depend on."""
+    def tags(rows):
+        return sorted(_genre_tags(rows, genre_names))
+
+    def links(rows):
+        return sorted(_link_rows(rows), key=lambda x: (x[0] or "", x[1] or ""))
+
+    def credit(cid):
+        return [
+            (a, artist_detail[a]["gid"], artist_detail[a]["name"],
+             # artist_credit/position come from whichever credit was seen first in the batch
+             sorted((k, str(v)) for k, v in artist_detail[a].items()
+                    if k not in ("artist_credit", "position")),
+             tags(art_tags.get(a, [])), links(art_links.get(a, [])))
+            for a in credit_artists.get(cid, []) if a in artist_detail
+        ]
+
+    recs = []
+    for vt in sorted(tracks, key=lambda x: (x["disc"], x["position"])):
+        r = vt["recording"]
+        d = recording_detail[r]
+        recs.append((
+            vt["position"], vt["disc"], vt["name"], vt["length"],
+            d["gid"], d["name"], d["length"], rec_isrc.get(r), rec_release_date.get(r),
+            rec_works.get(r), tags(rec_tags.get(r, [])), links(rec_links.get(r, [])),
+            credit(d["artist_credit"]),
+        ))
+    doc = (
+        FINGERPRINT_VERSION,
+        rg["gid"], rg["name"], rg["primary_type"], sorted(secondary), first_iso,
+        rel["gid"], rel.get("barcode"), earliest, expected, label,
+        tags(rg_tag_rows), links(rel_link_rows + rg_link_rows),
+        credit(rg["artist_credit"]), recs,
+    )
+    return hashlib.blake2b(json.dumps(doc, default=str).encode(), digest_size=16).hexdigest()
 
 
 def _credit_names(credit_id: int, credit_artists: dict, artist_detail: dict) -> list[str]:
@@ -363,6 +417,42 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                      for r in await mq.fetch_recording_works(mdb, recording_ids)}
         art_links = _group(await mq.fetch_artist_url_links(mdb, artist_ids), "entity_id")
 
+    # Fingerprint each album's mirror input; skip the ones that match what we derived last
+    # time, so an unchanged album costs one indexed read instead of reading all its rows.
+    rec_isrc = {r: (canonical_isrc.get(r), all_isrcs.get(r, [])) for r in recording_ids}
+    fingerprints = {
+        rg_id: _rg_fingerprint(
+            rg_by_id[rg_id], rel, rg_secondary.get(rg_id, []), rg_first_iso.get(rg_id),
+            earliest_date.get(rel["id"]), expected_by_release.get(rel["id"]),
+            label_by_release.get(rel["id"]), valid_tracks_by_release.get(rel["id"], []),
+            recording_detail, rec_isrc, rec_release_date, rec_works, credit_artists,
+            artist_detail, rg_tags.get(rg_id, []), rel_links.get(rel["id"], []),
+            rg_links.get(rg_id, []), rec_tags, rec_links, art_tags, art_links, genre_names,
+        )
+        for rg_id, rel in chosen.items()
+    }
+    if os.environ.get("DERIVE_IGNORE_FINGERPRINT") != "1":
+        async with async_session_factory() as session:
+            stored = dict((await session.execute(
+                select(Project.release_group_mbid, Project.derive_fingerprint).where(
+                    Project.release_group_mbid.in_([rg_by_id[i]["gid"] for i in chosen]))
+            )).all())
+        unchanged = [i for i in chosen if stored.get(rg_by_id[i]["gid"]) == fingerprints[i]]
+        if unchanged:
+            for i in unchanged:
+                del chosen[i]
+            if not chosen:
+                return result
+            # Only the recordings and artists the remaining albums still use.
+            kept_recs: set[int] = set()
+            for rel in chosen.values():
+                kept_recs.update(vt["recording"] for vt in valid_tracks_by_release.get(rel["id"], []))
+            recording_ids = [r for r in recording_ids if r in kept_recs]
+            kept_credits = {rg_by_id[i]["artist_credit"] for i in chosen}
+            kept_credits.update(recording_detail[r]["artist_credit"] for r in recording_ids)
+            kept_artists = {a for c in kept_credits for a in credit_artists.get(c, [])}
+            artist_detail = {a: d for a, d in artist_detail.items() if a in kept_artists}
+
     # Write into the app DB. Three short transactions (artists, then songs, then
     # projects) instead of one big one, so each releases its exclusive row locks
     # quickly - holding artist locks for a whole batch is what serialized workers.
@@ -382,14 +472,17 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     origin=row["area_name"] or "",
                     links=classify_artist_links(_link_rows(art_links.get(aid, []))),
                 )
-                db_id = await upsert_artist(session, parsed)
-                if db_id is None:
+                upserted = await upsert_artist(session, parsed)
+                if upserted is None:
                     continue
+                db_id, changed = upserted
                 artist_int_to_db[aid] = db_id
                 result.artist_ids.append(db_id)
                 tags = _genre_tags(art_tags.get(aid, []), genre_names)
-                if tags:
-                    await upsert_entity_genres(session, "artist", db_id, tags, genre_cache)
+                if tags and await upsert_entity_genres(session, "artist", db_id, tags, genre_cache):
+                    changed = True
+                if changed:
+                    result.changed_artist_ids.add(db_id)
 
     # Songs
     async with async_session_factory() as session:
@@ -420,7 +513,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 if parsed_rec.isrc and parsed_rec.isrc in batch_isrc_to_db:
                     rec_to_db[rec_id] = batch_isrc_to_db[parsed_rec.isrc]
                     continue
-                db_id = await upsert_song(session, parsed_rec, existing_isrc_map)
+                db_id, changed = await upsert_song(session, parsed_rec, existing_isrc_map)
                 rec_to_db[rec_id] = db_id
                 if parsed_rec.isrc:
                     batch_isrc_to_db[parsed_rec.isrc] = db_id
@@ -430,11 +523,13 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     for a in credit_artists.get(d["artist_credit"], [])
                     if a in artist_int_to_db
                 ]
-                if song_artist_dbids:
-                    await upsert_song_artists(session, db_id, song_artist_dbids)
+                if song_artist_dbids and await upsert_song_artists(session, db_id, song_artist_dbids):
+                    changed = True
                 tags = _genre_tags(rec_tags.get(rec_id, []), genre_names)
-                if tags:
-                    await upsert_entity_genres(session, "song", db_id, tags, genre_cache)
+                if tags and await upsert_entity_genres(session, "song", db_id, tags, genre_cache):
+                    changed = True
+                if changed:
+                    result.changed_song_ids.add(db_id)
 
     # Projects. Songs committed in the transaction above (the 3-way split is deliberate -
     # see CLAUDE.md, it keeps batches from serialising on the artist rows), so a failure
@@ -494,7 +589,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                                 rg["name"], *_credit_names(rg["artist_credit"], credit_artists, artist_detail)
                             ),
                         )
-                        project_db_id = await upsert_project(session, parsed_project, label_cache)
+                        project_db_id, changed = await upsert_project(session, parsed_project, label_cache)
                         result.project_ids.append(project_db_id)
                         result.rg_to_project_id[rg["gid"]] = project_db_id
 
@@ -503,13 +598,25 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                             for a in credit_artists.get(rg["artist_credit"], [])
                             if a in artist_int_to_db
                         ]
-                        if proj_artist_dbids:
-                            await upsert_project_artists(session, project_db_id, proj_artist_dbids)
-                        if track_entries:
-                            await upsert_project_songs(session, project_db_id, track_entries)
+                        if proj_artist_dbids and await upsert_project_artists(
+                                session, project_db_id, proj_artist_dbids):
+                            changed = True
+                        if track_entries and await upsert_project_songs(
+                                session, project_db_id, track_entries):
+                            changed = True
                         tags = _genre_tags(rg_tags.get(rg_id, []), genre_names)
-                        if tags:
-                            await upsert_entity_genres(session, "project", project_db_id, tags, genre_cache)
+                        if tags and await upsert_entity_genres(
+                                session, "project", project_db_id, tags, genre_cache):
+                            changed = True
+                        if changed:
+                            result.changed_project_ids.add(project_db_id)
+                        # Not part of `changed`: storing a fingerprint changes nothing users see.
+                        await session.execute(
+                            sa_update(Project)
+                            .where(Project.id == project_db_id,
+                                   Project.derive_fingerprint.is_distinct_from(fingerprints[rg_id]))
+                            .values(derive_fingerprint=fingerprints[rg_id])
+                        )
 
             break
         except Exception as exc:
@@ -525,10 +632,11 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
     return result
 
 
-async def derive_artists(artist_mbids: list[str]) -> list[int]:
+async def derive_artists(artist_mbids: list[str], only_changed: bool = False) -> list[int]:
     """
     Artist-only re-derivation (for incremental artist edits that don't touch their
-    release groups). Refreshes core fields, links, and genres. Returns app artist ids.
+    release groups). Refreshes core fields, links, and genres. Returns app artist ids -
+    with only_changed, just the ones whose row or genres really changed.
     """
     db_ids: list[int] = []
     if not artist_mbids:
@@ -555,12 +663,14 @@ async def derive_artists(artist_mbids: list[str]) -> list[int]:
                     type_name=r["artist_type"], gender=r["gender"], origin=r["area_name"] or "",
                     links=classify_artist_links(_link_rows(links.get(aid, []))),
                 )
-                db_id = await upsert_artist(session, parsed)
-                if db_id is None:
+                upserted = await upsert_artist(session, parsed)
+                if upserted is None:
                     continue
-                db_ids.append(db_id)
+                db_id, changed = upserted
                 gtags = _genre_tags(tags.get(aid, []), genre_names)
-                if gtags:
-                    await upsert_entity_genres(session, "artist", db_id, gtags, genre_cache)
+                if gtags and await upsert_entity_genres(session, "artist", db_id, gtags, genre_cache):
+                    changed = True
+                if changed or not only_changed:
+                    db_ids.append(db_id)
 
     return db_ids

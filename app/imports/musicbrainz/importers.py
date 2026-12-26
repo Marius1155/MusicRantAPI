@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -78,6 +78,36 @@ class ParsedProject:
     secondary_types: list[str] = field(default_factory=list)  # MB: "Compilation", "Live", ...
 
 
+
+# Skip-unchanged writes
+#
+# A dump refresh re-derives every album any of its rows touched, and most of those albums
+# have not actually changed. Rewriting them anyway was the dominant cost of a refresh: every
+# rewrite is a new tuple, a dead one for autovacuum, and an update of every index on the row
+# (measured: ~10% dead tuples on songs/projects after one run). These helpers make a no-op
+# cost a lookup instead of a write.
+
+
+def _only_if_changed(stmt, table, keys):
+    """WHERE clause for ON CONFLICT DO UPDATE: true only if some column would change.
+
+    When it is false Postgres skips the update entirely - no new tuple, no index writes - and
+    RETURNING yields no row, which the callers treat as "unchanged".
+    """
+    return or_(*[table.c[k].is_distinct_from(stmt.excluded[k]) for k in keys])
+
+
+async def _upsert_returning(session, model, stmt, key_col, key_val) -> tuple[int, bool]:
+    """Run an insert ... on conflict do update ... where changed; return (id, changed)."""
+    row_id = (await session.execute(stmt.returning(model.id))).scalar_one_or_none()
+    if row_id is not None:
+        return row_id, True
+    row_id = (await session.execute(
+        select(model.id).where(key_col == key_val)
+    )).scalar_one()
+    return row_id, False
+
+
 # Genre upsert
 
 async def upsert_label(
@@ -92,13 +122,12 @@ async def upsert_label(
     if mbid in cache:
         return cache[mbid]
 
-    stmt = (
-        pg_insert(Label)
-        .values(musicbrainz_id=mbid, name=name)
-        .on_conflict_do_update(index_elements=["musicbrainz_id"], set_={"name": name})
-        .returning(Label.id)
+    stmt = pg_insert(Label).values(musicbrainz_id=mbid, name=name)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["musicbrainz_id"], set_={"name": name},
+        where=_only_if_changed(stmt, Label.__table__, ["name"]),
     )
-    label_id = (await session.execute(stmt)).scalar_one()
+    label_id, _ = await _upsert_returning(session, Label, stmt, Label.musicbrainz_id, mbid)
     cache[mbid] = label_id
     return label_id
 
@@ -127,8 +156,12 @@ async def upsert_entity_genres(
     entity_id: int,
     tags: list[tuple[str, int]],   # [(tag_name, vote_count), ...]
     genre_cache: dict[str, int],
-) -> None:
-    """Replace an entity's genres with its top-voted tags."""
+) -> bool:
+    """Replace an entity's genres with its top-voted tags. Returns True if they changed.
+
+    Compares first: rewriting an identical list deletes and reinserts every junction row and
+    its indexes, which on a refresh was almost always the case.
+    """
     qualified = sorted(
         [(name, cnt) for name, cnt in tags if cnt >= MIN_TAG_VOTE_COUNT],
         key=lambda x: -x[1],
@@ -139,22 +172,28 @@ async def upsert_entity_genres(
         "project": (ProjectGenresOrdered, "project_id"),
         "song":    (SongGenresOrdered, "song_id"),
     }[entity_type]
+    fk = getattr(JunctionModel, fk_field)
 
-    await session.execute(
-        delete(JunctionModel).where(getattr(JunctionModel, fk_field) == entity_id)
-    )
-    for pos, (name, _) in enumerate(qualified, start=1):
-        genre_id = await upsert_genre(session, name, genre_cache)
+    wanted = [await upsert_genre(session, name, genre_cache) for name, _ in qualified]
+    current = list((await session.execute(
+        select(JunctionModel.genre_id).where(fk == entity_id).order_by(JunctionModel.position)
+    )).scalars())
+    if current == wanted:
+        return False
+
+    await session.execute(delete(JunctionModel).where(fk == entity_id))
+    for pos, genre_id in enumerate(wanted, start=1):
         session.add(JunctionModel(**{fk_field: entity_id, "genre_id": genre_id, "position": pos}))
     # Fresh link rows start at 0; a re-imported entity may already carry a score.
     await session.flush()
     await sync_link_rows(session, f"{entity_type}s", entity_id)
+    return True
 
 
 # Artist upsert
 
-async def upsert_artist(session: AsyncSession, parsed: ParsedArtist) -> int | None:
-    """Upsert an artist by MBID. Returns None for skipped artist types."""
+async def upsert_artist(session: AsyncSession, parsed: ParsedArtist) -> tuple[int, bool] | None:
+    """Upsert an artist by MBID. Returns (id, changed), or None for skipped artist types."""
     if parsed.type_name in SKIP_ARTIST_TYPE_NAMES:
         return None
 
@@ -181,14 +220,12 @@ async def upsert_artist(session: AsyncSession, parsed: ParsedArtist) -> int | No
             values[col] = url
             set_[col] = url
 
-    stmt = (
-        pg_insert(Artist)
-        .values(**values)
-        .on_conflict_do_update(index_elements=["musicbrainz_id"], set_=set_)
-        .returning(Artist.id)
+    stmt = pg_insert(Artist).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["musicbrainz_id"], set_=set_,
+        where=_only_if_changed(stmt, Artist.__table__, set_),
     )
-    result = await session.execute(stmt)
-    return result.scalar_one()
+    return await _upsert_returning(session, Artist, stmt, Artist.musicbrainz_id, parsed.mbid)
 
 
 # Song upsert
@@ -197,10 +234,10 @@ async def upsert_song(
     session: AsyncSession,
     parsed: ParsedRecording,
     existing_isrc_map: dict[str, int],  # isrc -> song.id, pre-fetched for the batch
-) -> int:
+) -> tuple[int, bool]:
     """Upsert a song, deduping by merged-away MBID, then ISRC, then MBID.
 
-    Logs genuine ISRC collisions.
+    Returns (id, changed). Logs genuine ISRC collisions, once per pair.
     """
     from sqlalchemy import update as sa_update
     from app.services.song_merge import merged_song_for_recording
@@ -210,7 +247,7 @@ async def upsert_song(
     # loser and silently undo every merge. Checked first: it outranks ISRC and MBID.
     merged_into = await merged_song_for_recording(session, parsed.mbid)
     if merged_into is not None:
-        return merged_into
+        return merged_into, False
 
     if parsed.isrc and parsed.isrc in existing_isrc_map:
         existing_id = existing_isrc_map[parsed.isrc]
@@ -220,21 +257,32 @@ async def upsert_song(
         existing_mbid = existing_mbid_row.scalar_one_or_none()
 
         if existing_mbid and existing_mbid != parsed.mbid:
-            # ISRC collision: reuse the existing row, log it for review
-            session.add(UnresolvedImportTask(
-                task_type=ImportTaskType.DEDUPLICATION,
-                external_id=parsed.isrc,
-                resolution_payload={
-                    "new_recording_mbid": parsed.mbid,
-                    "new_recording_title": parsed.name,
-                    "existing_song_id": existing_id,
-                    "existing_mbid": existing_mbid,
-                    "isrc": parsed.isrc,
-                },
-                status=ImportTaskStatus.PENDING_ADMIN,
-                admin_note="ISRC collision detected during MusicBrainz import",
-            ))
-            return existing_id
+            # ISRC collision: reuse the existing row, log it for review. Once per pair: every
+            # refresh re-derives the same albums, and logging again each time filled the
+            # admin queue with duplicates of one collision.
+            already = await session.scalar(
+                select(UnresolvedImportTask.id).where(
+                    UnresolvedImportTask.task_type == ImportTaskType.DEDUPLICATION,
+                    UnresolvedImportTask.external_id == parsed.isrc,
+                    UnresolvedImportTask.resolution_payload["new_recording_mbid"].as_string()
+                    == parsed.mbid,
+                ).limit(1)
+            )
+            if already is None:
+                session.add(UnresolvedImportTask(
+                    task_type=ImportTaskType.DEDUPLICATION,
+                    external_id=parsed.isrc,
+                    resolution_payload={
+                        "new_recording_mbid": parsed.mbid,
+                        "new_recording_title": parsed.name,
+                        "existing_song_id": existing_id,
+                        "existing_mbid": existing_mbid,
+                        "isrc": parsed.isrc,
+                    },
+                    status=ImportTaskStatus.PENDING_ADMIN,
+                    admin_note="ISRC collision detected during MusicBrainz import",
+                ))
+            return existing_id, False
 
         # same song by ISRC: update fields, link the MBID if it has none yet
         update_values: dict = {"title": parsed.name, "length": parsed.length or 0}
@@ -251,12 +299,17 @@ async def upsert_song(
         for col, url in parsed.links.items():  # links only when present
             if url:
                 update_values[col] = url
-        await session.execute(
-            sa_update(Song).where(Song.id == existing_id).values(**update_values)
+        cols = Song.__table__.c
+        res = await session.execute(
+            sa_update(Song)
+            .where(Song.id == existing_id,
+                   or_(*[cols[k].is_distinct_from(v) for k, v in update_values.items()]))
+            .values(**update_values)
         )
-        if "release_date" in update_values:
+        changed = bool(res.rowcount)
+        if changed and "release_date" in update_values:
             await sync_link_rows(session, "songs", existing_id)
-        return existing_id
+        return existing_id, changed
 
     # ISRC not in DB (or recording has no ISRC) - upsert by MBID.
     values: dict = {
@@ -290,25 +343,20 @@ async def upsert_song(
             values[col] = url
             conflict_set[col] = url
 
-    stmt = (
-        pg_insert(Song)
-        .values(**values)
-        .on_conflict_do_update(
-            index_elements=["musicbrainz_id"],
-            set_=conflict_set,
-        )
-        .returning(Song.id)
+    stmt = pg_insert(Song).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["musicbrainz_id"], set_=conflict_set,
+        where=_only_if_changed(stmt, Song.__table__, conflict_set),
     )
-    result = await session.execute(stmt)
-    return result.scalar_one()
+    return await _upsert_returning(session, Song, stmt, Song.musicbrainz_id, parsed.mbid)
 
 
 # Project upsert
 
 async def upsert_project(
     session: AsyncSession, parsed: ParsedProject, label_cache: dict[str, int] | None = None
-) -> int:
-    """Upsert an album/EP/single, keyed on release_group_mbid."""
+) -> tuple[int, bool]:
+    """Upsert an album/EP/single, keyed on release_group_mbid. Returns (id, changed)."""
     valid_tracks = [t for t in parsed.tracks]
     total_length = sum(t.length or 0 for t in valid_tracks)
 
@@ -341,6 +389,9 @@ async def upsert_project(
         "length": total_length,
         "label_id": label_id,
         "search_text": parsed.search_text,
+        # Was missing, so an album MusicBrainz later marked "Compilation" or "Live" kept the
+        # types it was first imported with.
+        "secondary_types": parsed.secondary_types,
     }
     if parsed.barcode:
         values["barcode"] = parsed.barcode
@@ -353,17 +404,27 @@ async def upsert_project(
             values[col] = url
             set_[col] = url
 
-    stmt = (
-        pg_insert(Project)
-        .values(**values)
-        .on_conflict_do_update(index_elements=["release_group_mbid"], set_=set_)
-        .returning(Project.id)
+    # MusicBrainz moved this release out of the group we first derived it for. Free it on that
+    # album or the unique index fails the whole batch; that album takes another release when
+    # its own group is next derived.
+    await session.execute(
+        update(Project)
+        .where(Project.musicbrainz_id == parsed.release_mbid,
+               Project.release_group_mbid != parsed.release_group_mbid)
+        .values(musicbrainz_id=None)
     )
-    result = await session.execute(stmt)
-    project_id = result.scalar_one()
+    stmt = pg_insert(Project).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["release_group_mbid"], set_=set_,
+        where=_only_if_changed(stmt, Project.__table__, set_),
+    )
+    project_id, changed = await _upsert_returning(
+        session, Project, stmt, Project.release_group_mbid, parsed.release_group_mbid
+    )
     # The artist link rows mirror release_date for the "newest first" lists.
-    await sync_link_rows(session, "projects", project_id)
-    return project_id
+    if changed:
+        await sync_link_rows(session, "projects", project_id)
+    return project_id, changed
 
 
 # Cover upsert
@@ -413,35 +474,60 @@ async def upsert_project_artists(
     session: AsyncSession,
     project_id: int,
     artist_ids_ordered: list[int],
-) -> None:
+) -> bool:
+    """Set an album's ordered artists. Returns True if they changed (compares first)."""
+    wanted = _dedupe_ordered(artist_ids_ordered)
+    current = list((await session.execute(
+        select(ProjectArtist.artist_id).where(ProjectArtist.project_id == project_id)
+        .order_by(ProjectArtist.position)
+    )).scalars())
+    if current == wanted:
+        return False
     await session.execute(
         delete(ProjectArtist).where(ProjectArtist.project_id == project_id)
     )
-    for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
+    for pos, artist_id in enumerate(wanted, start=1):
         session.add(ProjectArtist(project_id=project_id, artist_id=artist_id, position=pos))
     await session.flush()
     await sync_link_rows(session, "projects", project_id)
+    return True
 
 
 async def upsert_song_artists(
     session: AsyncSession,
     song_id: int,
     artist_ids_ordered: list[int],
-) -> None:
+) -> bool:
+    """Set a song's ordered artists. Returns True if they changed (compares first)."""
+    wanted = _dedupe_ordered(artist_ids_ordered)
+    current = list((await session.execute(
+        select(SongArtist.artist_id).where(SongArtist.song_id == song_id)
+        .order_by(SongArtist.position)
+    )).scalars())
+    if current == wanted:
+        return False
     await session.execute(
         delete(SongArtist).where(SongArtist.song_id == song_id)
     )
-    for pos, artist_id in enumerate(_dedupe_ordered(artist_ids_ordered), start=1):
+    for pos, artist_id in enumerate(wanted, start=1):
         session.add(SongArtist(song_id=song_id, artist_id=artist_id, position=pos))
     await session.flush()
     await sync_link_rows(session, "songs", song_id)
+    return True
 
 
 async def upsert_project_songs(
     session: AsyncSession,
     project_id: int,
     entries: list[tuple[int, int, int]],  # [(song_id, position, disc_number)]
-) -> None:
+) -> bool:
+    """Set an album's tracklist. Returns True if it changed (compares first)."""
+    current = sorted(tuple(r) for r in (await session.execute(
+        select(ProjectSong.song_id, ProjectSong.position, ProjectSong.disc_number)
+        .where(ProjectSong.project_id == project_id)
+    )).all())
+    if current == sorted(entries):
+        return False
     await session.execute(
         delete(ProjectSong).where(ProjectSong.project_id == project_id)
     )
@@ -452,6 +538,7 @@ async def upsert_project_songs(
             position=position,
             disc_number=disc_number,
         ))
+    return True
 
 
 # ImportState helpers

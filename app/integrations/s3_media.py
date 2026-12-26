@@ -33,6 +33,7 @@ IMAGE_CONTENT_TYPES = frozenset({
     "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif",
 })
 VIDEO_CONTENT_TYPES = frozenset({"video/mp4", "video/quicktime"})
+AUDIO_CONTENT_TYPES = frozenset({"audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac"})
 
 # The Darwin/iOS Ktor engine has already cost us one upload mechanism (it drops multipart
 # text parts, hence the base64 workaround in CloudinaryUploader.kt). Signing Content-Length
@@ -236,21 +237,24 @@ def next_version(current_url: str | None) -> int:
     return parsed[1] + 1 if parsed else 1
 
 
-def validate_upload(content_type: str, size: int, *, video: bool = False) -> None:
-    allowed = VIDEO_CONTENT_TYPES if video else IMAGE_CONTENT_TYPES
+def validate_upload(content_type: str, size: int, *, video: bool = False, audio: bool = False) -> None:
+    allowed = AUDIO_CONTENT_TYPES if audio else VIDEO_CONTENT_TYPES if video else IMAGE_CONTENT_TYPES
     if content_type not in allowed:
         raise MediaError(f"unsupported content type {content_type!r}")
-    limit = settings.MEDIA_MAX_VIDEO_BYTES if video else settings.MEDIA_MAX_UPLOAD_BYTES
+    limit = (settings.MEDIA_MAX_AUDIO_BYTES if audio
+             else settings.MEDIA_MAX_VIDEO_BYTES if video else settings.MEDIA_MAX_UPLOAD_BYTES)
     if size <= 0 or size > limit:
         raise MediaError(f"size {size} outside 1..{limit}")
 
 
-async def build_upload_url(key: str, content_type: str, size: int, *, video: bool = False) -> dict:
+async def build_upload_url(
+    key: str, content_type: str, size: int, *, video: bool = False, audio: bool = False,
+) -> dict:
     """Presigned PUT the client sends raw bytes to. No form fields, so the Darwin engine's
     multipart bug cannot apply."""
     if not settings.S3_UPLOADS_BUCKET:
         raise MediaError("media uploads are not configured")
-    validate_upload(content_type, size, video=video)
+    validate_upload(content_type, size, video=video, audio=audio)
     params = {
         "Bucket": settings.S3_UPLOADS_BUCKET,
         "Key": key,
@@ -379,6 +383,13 @@ async def store_renditions(prefix: str, version: int, result: RenditionSet) -> s
         for r in result.renditions
     ))
     return media_url(prefix, version, result.ceiling)
+
+
+async def store_audio(prefix: str, data: bytes) -> str:
+    """A voice message, stored as sent (it's already small AAC). Returns its URL."""
+    key = f"{prefix}/v1/voice.m4a"
+    await _put(settings.S3_MEDIA_BUCKET, key, data, "audio/mp4", "public, max-age=31536000, immutable")
+    return f"https://{settings.MEDIA_CDN_DOMAIN}/{key}"
 
 
 async def store_original(prefix: str, version: int, data: bytes, content_type: str) -> None:

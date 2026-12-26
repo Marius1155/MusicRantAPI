@@ -34,10 +34,6 @@ Parameters:
     Type: AWS::EC2::SecurityGroup::Id
     Default: sg-0e7a442173b37869a
     Description: musicrant-app-sg (the app database).
-  MirrorDbSecurityGroupId:
-    Type: AWS::EC2::SecurityGroup::Id
-    Default: sg-02be569464d624819
-    Description: mb-mirror-sg (the MusicBrainz mirror database).
 
 Resources:
   # private subnets (one per AZ, no public IPs)
@@ -230,15 +226,6 @@ Resources:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
       GroupId: !Ref AppDbSecurityGroupId
-      IpProtocol: tcp
-      FromPort: 5432
-      ToPort: 5432
-      SourceSecurityGroupId: !Ref BastionSecurityGroup
-      Description: SSM bastion
-  MirrorDbFromBastion:
-    Type: AWS::EC2::SecurityGroupIngress
-    Properties:
-      GroupId: !Ref MirrorDbSecurityGroupId
       IpProtocol: tcp
       FromPort: 5432
       ToPort: 5432

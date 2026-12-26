@@ -279,7 +279,7 @@ def test_presign_still_mints_a_url_for_bytes_it_has_not_seen(monkeypatch):
     async def nothing(prefix, version):
         return None
 
-    async def build(key, content_type, size, video=False):
+    async def build(key, content_type, size, video=False, audio=False):
         return {"upload_url": "https://s3/put", "key": key,
                 "headers": {"Content-Type": content_type}, "expires_in": 900}
 

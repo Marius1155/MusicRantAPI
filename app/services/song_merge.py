@@ -301,7 +301,7 @@ async def merged_song_for_recording(db: AsyncSession, recording_mbid: str) -> in
         select(SongMergeRequest.winner_song_id)
         .where(
             SongMergeRequest.status == MergeStatus.APPROVED,
-            SongMergeRequest.absorbed["musicbrainz_id"].astext == recording_mbid,
+            SongMergeRequest.absorbed["musicbrainz_id"].as_string() == recording_mbid,
         )
         .limit(1)
     )

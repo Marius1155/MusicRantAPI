@@ -18,7 +18,7 @@ def _msg(**kw):
         media_url=None, poster_url=None, width=0, height=0, time=NOW, edited_at=None, is_deleted=False,
         replying_to_id=None, client_msg_id=None,
         shared_content_type=None, shared_object_id=None, forwarded=False, system_event=None,
-        view_limit=None,
+        view_limit=None, duration_ms=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -269,3 +269,12 @@ def test_clear_for_hides_history_so_far():
     # an empty chat still records the clear, so it stays out of the inbox
     clear_for(p, SimpleNamespace(latest_message_id=None))
     assert p.cleared_up_to_message_id == 0
+
+
+def test_voice_message_carries_its_length_and_preview():
+
+    m = _msg(message_type=MessageType.AUDIO, text=None, media_url="https://cdn/dm/7/t/v1/voice.m4a",
+             duration_ms=42_000)
+    d = _message_dict(m, [], None, None)
+    assert d["type"] == "AUDIO" and d["duration_ms"] == 42_000 and d["media_url"].endswith("voice.m4a")
+    assert message_preview(m) == "🎤 Voice message"

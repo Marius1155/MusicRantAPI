@@ -23,9 +23,10 @@ that are in the middle of something more important.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.artist import Artist
@@ -48,6 +49,44 @@ CATALOG_TARGETS: dict[str, tuple] = {
     "events": (Event, None, None),
     "event_series": (EventSeries, None, None),
 }
+
+
+# Deferred indexing for a bulk catalog refresh.
+#
+# A refresh drains for hours to days, and keeping the search box running for all of it costs
+# more than the rest of the refresh. With SEARCH_INDEX_BACKLOG=1 and no MEILISEARCH_URL, the
+# catalog ids that would have been pushed are recorded in this table instead, and
+# scripts/reindex_backlog.py pushes them in one pass once the search box is back on. The table
+# is created on first use and dropped by that script when it is empty - it only exists while
+# a refresh is in flight.
+BACKLOG_TABLE = "search_reindex_backlog"
+
+
+def backlog_enabled() -> bool:
+    return os.getenv("SEARCH_INDEX_BACKLOG") == "1" and not meili.enabled()
+
+
+_backlog_ready = False
+
+
+async def _record_backlog(content_type: str, ids: list[int]) -> None:
+    global _backlog_ready
+    from app.core.database import async_session_factory
+
+    async with async_session_factory() as db:
+        async with db.begin():
+            if not _backlog_ready:
+                await db.execute(text(
+                    f"CREATE TABLE IF NOT EXISTS {BACKLOG_TABLE} ("
+                    " content_type text NOT NULL, object_id bigint NOT NULL,"
+                    " PRIMARY KEY (content_type, object_id))"
+                ))
+            await db.execute(
+                text(f"INSERT INTO {BACKLOG_TABLE} (content_type, object_id)"
+                     " SELECT :ct, unnest(CAST(:ids AS bigint[])) ON CONFLICT DO NOTHING"),
+                {"ct": content_type, "ids": ids},
+            )
+    _backlog_ready = True
 
 
 def title_column(model):
@@ -85,6 +124,9 @@ async def sync_catalog(db: AsyncSession, content_type: str, ids: Iterable[int]) 
     merged-away song (services.song_merge deletes the loser row) from lingering as a hit.
     """
     ids = list(dict.fromkeys(ids))
+    if ids and backlog_enabled():
+        await _record_backlog(content_type, ids)
+        return (0, 0)
     if not ids or not meili.enabled():
         return (0, 0)
     model, junction, fk = CATALOG_TARGETS[content_type]
@@ -155,7 +197,7 @@ async def best_effort(coro) -> None:
     not. Do NOT use this on the deletion paths, where a dropped call leaves deleted content
     searchable: those go through Celery tasks that retry.
     """
-    if not meili.enabled():
+    if not meili.enabled() and not backlog_enabled():
         coro.close()   # never awaited, so close it rather than leak a pending coroutine
         return
     try:

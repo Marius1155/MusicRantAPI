@@ -56,10 +56,10 @@ async def fetch_release_groups(session: AsyncSession, rg_mbids: list[str]) -> li
         SELECT rg.id, rg.gid::text AS gid, rg.name, rg.artist_credit, pt.name AS primary_type
         FROM release_group rg
         JOIN release_group_primary_type pt ON pt.id = rg.type
-        WHERE rg.gid::text IN :rg_mbids AND rg.type IN :type_ids{_NOT_VARIOUS_ARTISTS}
+        WHERE rg.gid = ANY(CAST(:rg_mbids AS uuid[])) AND rg.type IN :type_ids{_NOT_VARIOUS_ARTISTS}
         """,
-        expanding=["rg_mbids", "type_ids"],
-        rg_mbids=rg_mbids,
+        expanding=["type_ids"],
+        rg_mbids=list(rg_mbids),
         type_ids=_ALLOWED_TYPE_IDS,
         va_gid=VARIOUS_ARTISTS_GID,
     )
@@ -255,12 +255,12 @@ async def fetch_release_expected_tracks(
         FROM release r
         JOIN medium m ON m.release = r.id
         LEFT JOIN medium_format mf ON mf.id = m.format
-        WHERE r.gid::text IN :gids
+        WHERE r.gid = ANY(CAST(:gids AS uuid[]))
           AND (mf.name IS NULL OR mf.name NOT IN :video_formats)
         GROUP BY r.gid
         """,
-        expanding=["gids", "video_formats"],
-        gids=release_gids,
+        expanding=["video_formats"],
+        gids=list(release_gids),
         video_formats=_VIDEO_FORMATS,
     )
     return {r["gid"]: int(r["expected"]) for r in rows}
@@ -355,10 +355,9 @@ async def fetch_artists_by_mbid(session: AsyncSession, artist_mbids: list[str]) 
         LEFT JOIN artist_type at ON at.id = a.type
         LEFT JOIN gender g ON g.id = a.gender
         LEFT JOIN area ar ON ar.id = a.area
-        WHERE a.gid::text IN :mbids
+        WHERE a.gid = ANY(CAST(:mbids AS uuid[]))
         """,
-        expanding=["mbids"],
-        mbids=artist_mbids,
+        mbids=list(artist_mbids),
     )
 
 
@@ -706,9 +705,8 @@ async def fetch_release_group_redirects(
         SELECT r.gid::text AS old_gid, rg.gid::text AS new_gid
         FROM release_group_gid_redirect r
         JOIN release_group rg ON rg.id = r.new_id
-        WHERE rg.gid::text IN :gids
+        WHERE rg.gid = ANY(CAST(:gids AS uuid[]))
         """,
-        expanding=["gids"],
         gids=list(gids),
     )
     return {r["old_gid"]: r["new_gid"] for r in rows}
@@ -727,9 +725,8 @@ async def fetch_recording_redirects(
         SELECT r.gid::text AS old_gid, rec.gid::text AS new_gid
         FROM recording_gid_redirect r
         JOIN recording rec ON rec.id = r.new_id
-        WHERE rec.gid::text IN :gids
+        WHERE rec.gid = ANY(CAST(:gids AS uuid[]))
         """,
-        expanding=["gids"],
         gids=list(gids),
     )
     return {r["old_gid"]: r["new_gid"] for r in rows}

@@ -42,7 +42,7 @@ def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shar
         "view_limit": m.view_limit,
         # recipient user id -> times opened, so the sender sees "Opened" and a recipient what's left
         "views": {str(uid): n for uid, n in (views or {}).items()},
-        "width": m.width, "height": m.height,
+        "width": m.width, "height": m.height, "duration_ms": m.duration_ms,
         "time": m.time, "edited_at": m.edited_at, "is_deleted": deleted,
         "replying_to_id": m.replying_to_id, "reply_preview": _reply_preview(reply),
         "shared": shared,

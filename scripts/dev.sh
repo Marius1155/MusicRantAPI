@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turn the dev backend on and off, so it only costs money while you're testing.
 #
-#   scripts/dev.sh up            databases, NAT, load balancer, Valkey, 1 Spot task per service
+#   scripts/dev.sh up            app DB, NAT, load balancer, Valkey, 1 Spot task per service
 #   scripts/dev.sh up --search   the same plus Meilisearch
 #   scripts/dev.sh search [on|off]
 #   scripts/dev.sh down          everything off, search included (safe to run twice)
@@ -26,7 +26,7 @@ CONFIG="${MUSICRANT_DEV_ENV:-$HOME/.config/musicrant/dev.env}"
 STACK=musicrant-dev
 CLUSTER=musicrant
 SERVICES=(musicrant-api musicrant-worker musicrant-beat)
-DATABASES=(musicrant-app mb-mirror)
+DATABASES=(musicrant-app)
 NAT_ASG=musicrant-fck-nat
 MEILI_INSTANCE=i-08a2d796879cc39a6
 SECRET=musicrant/app
@@ -34,6 +34,8 @@ API_HOST=api.musicrant.app
 
 log() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
+# Background jobs in a script ignore Ctrl+C, so take the whole process group down with us.
+trap 'trap - INT TERM; kill 0' INT TERM
 
 load_config() {
   [[ -f "$CONFIG" ]] || die "missing $CONFIG (see the top of this script)"
@@ -45,7 +47,8 @@ load_config() {
   done
 }
 
-# Runs the given functions in parallel; fails if any of them failed.
+# Runs the given functions in parallel; fails if any of them failed. set -e is off inside
+# them (they run under `parallel ... || die`), so each one returns 1 on its own failures.
 parallel() {
   local pids=() fn rc=0
   for fn in "$@"; do "$fn" & pids+=($!); done
@@ -60,7 +63,7 @@ db_state() { aws rds describe-db-instances --db-instance-identifier "$1" --query
 db_on() {
   local db=$1 s
   while true; do
-    s=$(db_state "$db")
+    s=$(db_state "$db") || die "$db: not found"
     case $s in
       available) log "$db: available"; return ;;
       stopped) log "$db: starting"; aws rds start-db-instance --db-instance-identifier "$db" >/dev/null || true ;;
@@ -72,7 +75,7 @@ db_on() {
 db_off() {
   local db=$1 s
   while true; do
-    s=$(db_state "$db")
+    s=$(db_state "$db") || die "$db: not found"
     case $s in
       stopped|stopping) log "$db: off"; return ;;
       available) log "$db: stopping"; aws rds stop-db-instance --db-instance-identifier "$db" >/dev/null || true ;;
@@ -89,7 +92,7 @@ wait_all() { local rc=0 pid; for pid in $(jobs -p); do wait "$pid" || rc=1; done
 
 nat_on() {
   aws autoscaling update-auto-scaling-group --auto-scaling-group-name "$NAT_ASG" \
-    --min-size 1 --max-size 1 --desired-capacity 1
+    --min-size 1 --max-size 1 --desired-capacity 1 || return 1
   log "nat: waiting for the instance"
   until [[ $(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$NAT_ASG" \
       --query 'length(AutoScalingGroups[0].Instances[?LifecycleState==`InService`])' --output text) -ge 1 ]]; do
@@ -111,13 +114,23 @@ stack_status() {
 }
 
 stack_output() {
-  aws cloudformation describe-stacks --stack-name "$STACK" \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+  local v
+  v=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text)
+  # The CLI prints "None" for a missing output; never let that reach the secret or DNS.
+  [[ -n $v && $v != None ]] || die "stack output $1 is missing (stack status: $(stack_status))"
+  echo "$v"
 }
 
 stack_on() {
   local s; s=$(stack_status)
   case $s in
+    CREATE_IN_PROGRESS)
+      log "stack: waiting for an earlier create to finish"
+      aws cloudformation wait stack-create-complete --stack-name "$STACK" || return 1 ;;
+    UPDATE_IN_PROGRESS|UPDATE_COMPLETE_CLEANUP_IN_PROGRESS)
+      log "stack: waiting for an earlier update to finish"
+      aws cloudformation wait stack-update-complete --stack-name "$STACK" || return 1 ;;
     DELETE_IN_PROGRESS)
       log "stack: waiting for the previous delete"
       aws cloudformation wait stack-delete-complete --stack-name "$STACK" ;;
@@ -129,7 +142,7 @@ stack_on() {
   log "stack: creating the load balancer and Valkey (about 10 minutes)"
   aws cloudformation deploy --stack-name "$STACK" --template-file "$TEMPLATE" \
     --parameter-overrides "OriginAuthHeader=$ORIGIN_AUTH_HEADER" \
-    --no-fail-on-empty-changeset >/dev/null
+    --no-fail-on-empty-changeset >/dev/null || return 1
   log "stack: on"
 }
 

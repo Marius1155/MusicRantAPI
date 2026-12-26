@@ -151,13 +151,14 @@ async def derive_labels(mbids: list[str]) -> int:
 
     async with async_session_factory() as session:
         async with session.begin():
-            await session.execute(
-                pg_insert(Label)
-                .values([{"musicbrainz_id": r["gid"], "name": r["name"]} for r in rows])
-                .on_conflict_do_update(
-                    index_elements=["musicbrainz_id"],
-                    set_={"name": pg_insert(Label).excluded.name},
-                )
+            stmt = pg_insert(Label).values(
+                [{"musicbrainz_id": r["gid"], "name": r["name"]} for r in rows]
             )
+            await session.execute(stmt.on_conflict_do_update(
+                index_elements=["musicbrainz_id"],
+                set_={"name": stmt.excluded.name},
+                # skip identical rows: no new tuple, no index writes
+                where=Label.__table__.c.name.is_distinct_from(stmt.excluded.name),
+            ))
     logger.info("labels: %d updated", len(rows))
     return len(rows)

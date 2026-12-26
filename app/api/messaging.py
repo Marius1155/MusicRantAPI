@@ -66,6 +66,16 @@ async def _resolve_media(db: AsyncSession, conv: Conversation, sender: User, bod
         job = await video_jobs.take_ready(db, body.video_job, sender.id, "dm", conv.id)
         return {"message_type": mtype, "media_url": job.url, "public_id": job.prefix,
                 "width": job.width, "height": job.height, "poster_url": job.poster_url}
+    if mtype == MessageType.AUDIO:
+        if not body.media_token:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "A voice message needs a media_token.")
+        if not body.duration_ms or body.duration_ms > settings.VOICE_MESSAGE_MAX_SECONDS * 1000 + 5000:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"Voice messages can be up to {settings.VOICE_MESSAGE_MAX_SECONDS // 60} minutes.")
+        prefix = s3_media.dm_prefix(conv.id, body.media_token)
+        url = await media_uploads.confirm_audio(prefix=prefix, user_id=sender.id, token=body.media_token)
+        return {"message_type": mtype, "media_url": url, "public_id": prefix,
+                "duration_ms": body.duration_ms}
     # IMAGE / VIDEO: read the upload back for the real url + dimensions, never trusting the client
     if not body.media_token:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Media messages need a media_token.")
@@ -522,7 +532,9 @@ async def message_upload_url(
     await svc.require_member(db, conv_id, current_user.id)
     ticket = await media_uploads.presign(
         current_user.id, body.content_type, body.size,
-        video=body.kind == "video", digest=body.sha256,
+        video=body.kind == "video", audio=body.kind == "audio",
+        # voice messages are recorded fresh each time: nothing to dedupe
+        digest=None if body.kind == "audio" else body.sha256,
     )
     return {"media_token": ticket.media_token, "upload_url": ticket.upload_url,
             "headers": ticket.headers, "expires_in": ticket.expires_in,
@@ -793,7 +805,8 @@ async def delete_conversation_picture(
 
 # Sharing (post/review, profile, or catalog object into one or more conversations)
 
-FORWARDABLE_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF, MessageType.SHARE)
+FORWARDABLE_TYPES = (MessageType.TEXT, MessageType.IMAGE, MessageType.VIDEO, MessageType.GIF,
+                     MessageType.SHARE, MessageType.AUDIO)
 
 
 async def _forward_one(db: AsyncSession, conv: Conversation, user: User, source: Message) -> Message:
@@ -814,6 +827,7 @@ async def _forward_one(db: AsyncSession, conv: Conversation, user: User, source:
         shared_content_type=source.shared_content_type,
         shared_object_id=source.shared_object_id,
         forwarded=True,
+        duration_ms=source.duration_ms,
     )
     message.poster_url = source.poster_url
     await db.commit()

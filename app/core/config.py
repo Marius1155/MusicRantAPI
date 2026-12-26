@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     # bucket empties itself daily, so a generous cap costs nothing.
     MEDIA_MAX_UPLOAD_BYTES: int = 40 * 1024 * 1024
     MEDIA_MAX_VIDEO_BYTES: int = 200 * 1024 * 1024
+    # A 5-minute voice message is ~2.5MB at the app's 64kbps AAC; the cap leaves room.
+    MEDIA_MAX_AUDIO_BYTES: int = 20 * 1024 * 1024
+    VOICE_MESSAGE_MAX_SECONDS: int = 300
     # Rekognition moderation: "" = off. Labels at or above the confidence threshold reject.
     MEDIA_MODERATION: str = ""             # e.g. "rekognition"
     # 90, not Rekognition's suggested 80: a featureless skin-tone image scored 84.8% for

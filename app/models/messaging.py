@@ -18,6 +18,7 @@ class MessageType(str, enum.Enum):
     GIF = "GIF"
     SHARE = "SHARE"  # a shared post/review, user, or catalog object (polymorphic ref)
     SYSTEM = "SYSTEM"  # a group event line ("Ana added Bob"); the event is in system_event
+    AUDIO = "AUDIO"  # a voice message (AAC in an MP4 container), length in duration_ms
 
 
 class ParticipantRole(str, enum.Enum):
@@ -113,6 +114,7 @@ class Message(Base):
     poster_url: Mapped[str | None] = mapped_column(String(500))  # video only, set after transcode
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)  # voice messages only
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)  # unsend / report takedown

@@ -182,6 +182,9 @@ class Project(SearchableMixin, Base):
     secondary_types: Mapped[list[str]] = mapped_column(
         ARRAY(String(32)), default=list, server_default="{}"
     )
+    # Hash of the mirror rows this album was last derived from; a dump sync skips the album
+    # when it still matches (see derive._rg_fingerprint).
+    derive_fingerprint: Mapped[str | None] = mapped_column(String(32))
 
     # Denormalized review distribution
     reviews_count: Mapped[int] = mapped_column(Integer, default=0)

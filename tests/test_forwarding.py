@@ -23,7 +23,7 @@ def _message(**kw):
     base = dict(id=1, public_id="dm/u7/abcdef", message_type=MessageType.IMAGE,
                 is_deleted=False, text="hi", media_url="u", shared_content_type=None,
                 shared_object_id=None, conversation_id=3, width=0, height=0, poster_url=None,
-                view_limit=None)
+                view_limit=None, duration_ms=None)
     base.update(kw)
     return SimpleNamespace(**base)
 

@@ -198,10 +198,18 @@ async def plan_run() -> PlanResult:
         db.add(run)
         await db.flush()
 
+        # Release groups we don't hold yet go first. Items are claimed in id order, so a run
+        # that is stopped early (a cost cap, a broken box) has already landed the new music,
+        # which is what a refresh is for; re-deriving albums we already have can wait.
+        new_rgs = await _not_yet_imported(db, rg_mbids)
+        logger.info("plan: %d of %d release groups are new", len(new_rgs), len(rg_mbids))
         for kind, mbids in ((SyncItemKind.RELEASE_GROUP, rg_mbids),
                             (SyncItemKind.ARTIST, artist_mbids),
                             (SyncItemKind.LABEL, label_mbids)):
-            ordered = sorted(mbids)
+            if kind is SyncItemKind.RELEASE_GROUP:
+                ordered = sorted(new_rgs) + sorted(mbids - new_rgs)
+            else:
+                ordered = sorted(mbids)
             for i in range(0, len(ordered), _INSERT_CHUNK):
                 await db.execute(
                     pg_insert(SyncItem)
@@ -215,6 +223,20 @@ async def plan_run() -> PlanResult:
                     run.id, run.rg_count, run.artist_count, carried_n)
         return PlanResult(run.id, run.rg_count, run.artist_count, len(label_mbids),
                           carried_n, high_water)
+
+
+async def _not_yet_imported(db: AsyncSession, rg_mbids: set[str]) -> set[str]:
+    """The release groups in this set that have no project yet."""
+    from app.models.music import Project
+
+    ordered = sorted(rg_mbids)
+    have: set[str] = set()
+    for i in range(0, len(ordered), _INSERT_CHUNK):
+        have.update((await db.execute(
+            select(Project.release_group_mbid)
+            .where(Project.release_group_mbid.in_(ordered[i:i + _INSERT_CHUNK]))
+        )).scalars())
+    return rg_mbids - have
 
 
 # Draining

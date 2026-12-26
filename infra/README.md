@@ -105,10 +105,9 @@ longer need a public IPv4 each ($3.60/month per running task), which pays for mo
    ```
    aws rds modify-db-instance --region eu-central-1 --db-instance-identifier musicrant-app \
      --no-publicly-accessible --apply-immediately
-   aws rds modify-db-instance --region eu-central-1 --db-instance-identifier mb-mirror \
-     --no-publicly-accessible --apply-immediately
    ```
-   Their hostnames stay the same and now resolve to private addresses. They remain in the
+   (The `mb-mirror` RDS was deleted 2026-12-20; the mirror now lives on the dump-refresh box,
+   see `scripts/dump_refresh/README.md`.) Their hostnames stay the same and now resolve to private addresses. They remain in the
    default subnets, which is fine with no public IP; moving them into the private subnets
    happens with the Multi-AZ change (M21 point 2).
 5. Laptop access from now on, through the bastion:
@@ -132,7 +131,7 @@ testing. The load balancer and Valkey are the `musicrant-dev` stack
 security groups and cache subnet group stay, so ECS and the network keep the same IDs.
 
 ```bash
-scripts/dev.sh up            # ~10-15 min: DBs, NAT, stack, DNS, 1 Spot task per service
+scripts/dev.sh up            # ~10-15 min: app DB, NAT, stack, DNS, 1 Spot task per service
 scripts/dev.sh up --search   # the same plus Meilisearch
 scripts/dev.sh search on|off
 scripts/dev.sh down          # everything off, search included; safe to repeat

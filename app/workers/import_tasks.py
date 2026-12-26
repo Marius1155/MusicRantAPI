@@ -83,13 +83,15 @@ async def _index_derived(result) -> None:
     derived from Postgres and rebuildable, so a Meilisearch outage must not fail derivation
     or send the batch round the retry loop again.
     """
-    if not meili.enabled():
+    if not meili.enabled() and not indexing.backlog_enabled():
         return
+    # Only what really changed: on a refresh most re-derived rows are identical, and their
+    # documents are already correct.
     async with async_session_factory() as db:
         for content_type, ids in (
-            ("artists", result.artist_ids),
-            ("projects", result.project_ids),
-            ("songs", result.song_ids),
+            ("artists", result.changed_artist_ids),
+            ("projects", result.changed_project_ids),
+            ("songs", result.changed_song_ids),
         ):
             await indexing.best_effort(indexing.sync_catalog(db, content_type, ids))
 
@@ -213,7 +215,7 @@ async def _derive_artists_only(mbids: list[str]) -> None:
     while making each batch independently resumable.
     """
     before = await get_artist_names(mbids)
-    artist_ids = await derive_artists(mbids)
+    artist_ids = await derive_artists(mbids, only_changed=True)
     after = await get_artist_names(mbids)
 
     renamed = [g for g in mbids if g in before and before[g] != after.get(g)]
@@ -222,7 +224,7 @@ async def _derive_artists_only(mbids: list[str]) -> None:
         logger.info("%d artist rename(s): refreshed %d project(s), %d song(s)",
                     len(renamed), projects, songs)
 
-    if artist_ids and meili.enabled():
+    if artist_ids and (meili.enabled() or indexing.backlog_enabled()):
         async with async_session_factory() as db:
             await indexing.best_effort(indexing.sync_catalog(db, "artists", artist_ids))
 
