@@ -34,7 +34,7 @@ from app.schemas.messaging import (
     CreateGroupRequest, EditMessageRequest, MarkReadRequest, MediaUploadRequest, MuteRequest,
     MessageHistoryResponse, MessageResponse, ParticipantOut, ReactionRequest,
     SendMessageRequest, ShareRequest, ShareResponse, ShareResult, StartDMRequest,
-    UpdateGroupRequest, UserMini,
+    ThemeColorsRequest, UpdateGroupRequest, UserMini,
 )
 from app.schemas.profile import ConfirmImageRequest, ImageUploadRequest, ImageUploadTicket
 from app.services import messaging as svc
@@ -112,9 +112,10 @@ async def dispatch_message(db: AsyncSession, conv: Conversation, sender: User, m
 
 
 async def _post_system(db: AsyncSession, conv: Conversation, actor: User, action: str,
-                       target_ids=(), name: str | None = None) -> None:
-    """Put a group event line in the chat and send it to the members live (never pushed)."""
-    if not conv.is_group:
+                       target_ids=(), name: str | None = None, any_chat: bool = False) -> None:
+    """Put a group event line in the chat and send it to the members live (never pushed).
+    [any_chat] also posts it in a DM (theme changes, which both people see)."""
+    if not conv.is_group and not any_chat:
         return
     try:
         message = await svc.add_system_message(db, conv, actor, action, list(target_ids), name)
@@ -293,7 +294,8 @@ async def _conversation_detail(db: AsyncSession, conv: Conversation, viewer_id: 
         )
         for p, u in rows
     ]
-    return ConversationDetail(**summary, participants=participants)
+    return ConversationDetail(**summary, participants=participants,
+                              theme_background=conv.theme_background, theme_colors=conv.theme_colors)
 
 
 @router.get("/conversations/{conv_id}", response_model=ConversationDetail)
@@ -801,6 +803,92 @@ async def delete_conversation_picture(
     await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id},
                       current_user)
     return await _conversation_detail(db, conv, current_user.id)
+
+
+# Chat theme (any member, DM or group; everyone sees it)
+
+async def _theme_conversation(conv_id: int, user_id: int, db: AsyncSession) -> Conversation:
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    me = await svc.require_member(db, conv.id, user_id)
+    if me.left_at is not None or not me.accepted:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Join the conversation to change its theme.")
+    if not conv.is_group:
+        other = await db.scalar(
+            select(ConversationParticipant.user_id).where(
+                ConversationParticipant.conversation_id == conv.id,
+                ConversationParticipant.user_id != user_id,
+            )
+        )
+        if other is not None and await is_blocked_either(db, user_id, other):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't change this conversation.")
+    return conv
+
+
+async def _theme_changed(db: AsyncSession, conv: Conversation, actor: User, action: str) -> ConversationDetail:
+    await db.commit()
+    await _post_system(db, conv, actor, action, any_chat=True)
+    await svc.deliver(db, conv, {"type": realtime.EV_CONVERSATION_UPDATE, "conversation_id": conv.id}, actor)
+    return await _conversation_detail(db, conv, actor.id)
+
+
+@router.post("/conversations/{conv_id}/theme/background/upload-url", response_model=ImageUploadTicket,
+             dependencies=[Depends(rate_limit(20, 300, "convtheme"))])
+async def theme_background_upload_url(
+    conv_id: int, body: ImageUploadRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    await _theme_conversation(conv_id, current_user.id, db)
+    ticket = await media_uploads.presign(current_user.id, body.content_type, body.size)
+    return ImageUploadTicket(**asdict(ticket))
+
+
+@router.put("/conversations/{conv_id}/theme/background", response_model=ConversationDetail)
+async def set_theme_background(
+    conv_id: int, body: ConfirmImageRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Set the background (already cropped to a phone screen by the app). Its colors become
+    the chat's, replacing any picked by hand. Moderated: everyone in the chat sees it."""
+    conv = await _theme_conversation(conv_id, current_user.id, db)
+    confirmed = await media_uploads.confirm(
+        role="banner",
+        prefix=s3_media.conversation_theme_prefix(conv_id),
+        user_id=current_user.id,
+        token=body.media_token,
+        current_url=conv.theme_background,
+    )
+    conv.theme_background = confirmed.url
+    conv.theme_colors = dict(confirmed.colors)
+    return await _theme_changed(db, conv, current_user, "theme_changed")
+
+
+@router.put("/conversations/{conv_id}/theme/colors", response_model=ConversationDetail)
+async def set_theme_colors(
+    conv_id: int, body: ThemeColorsRequest,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Use hand-picked colors instead of the background's (or with no background at all)."""
+    from app.utils.colors import palette_from_picks
+
+    conv = await _theme_conversation(conv_id, current_user.id, db)
+    conv.theme_colors = palette_from_picks(body.primary, body.secondary)
+    return await _theme_changed(db, conv, current_user, "theme_changed")
+
+
+@router.delete("/conversations/{conv_id}/theme", response_model=ConversationDetail)
+async def clear_theme(
+    conv_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    conv = await _theme_conversation(conv_id, current_user.id, db)
+    if conv.theme_background is None and conv.theme_colors is None:
+        return await _conversation_detail(db, conv, current_user.id)
+    if conv.theme_background:
+        await s3_media.delete_media(s3_media.conversation_theme_prefix(conv_id))
+    conv.theme_background = None
+    conv.theme_colors = None
+    return await _theme_changed(db, conv, current_user, "theme_removed")
 
 
 # Sharing (post/review, profile, or catalog object into one or more conversations)

@@ -164,6 +164,10 @@ def conversation_prefix(conversation_id: int) -> str:
     return f"conversations/{conversation_id}/picture"
 
 
+def conversation_theme_prefix(conversation_id: int) -> str:
+    return f"conversations/{conversation_id}/theme"
+
+
 def event_prefix(entity: str, entity_id: int) -> str:
     return f"events/{entity}_{entity_id}"
 
@@ -194,7 +198,8 @@ def role_for_prefix(prefix: str) -> str | None:
     if prefix.startswith("dm/"):
         return "dm"
     if prefix.startswith("conversations/"):
-        return "avatar"
+        # A chat background fills the screen, so it gets the banner's large rungs.
+        return "banner" if prefix.endswith("/theme") else "avatar"
     if prefix.startswith("events/"):
         return "event"
     return None

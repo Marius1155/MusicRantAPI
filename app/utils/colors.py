@@ -181,3 +181,13 @@ def colors_from_rgb_palette(palette: list[tuple[int, int, int]]) -> dict[str, st
     uses hue/lightness and list order, so a placeholder weight is fine."""
     weighted = [[_rgb_to_hex(r / 255.0, g / 255.0, b / 255.0), 0.0] for r, g, b in palette]
     return process_album_colors(weighted)
+
+
+def palette_from_picks(primary: str, secondary: str) -> dict[str, str]:
+    """The 12 COLOR_FIELDS from two hand-picked colors, the same in light and dark mode."""
+    out: dict[str, str] = {}
+    for bg in _BG_FIELDS:
+        hex_ = (primary if bg.startswith("primary") else secondary).lower()
+        text, star = companions_for(hex_)
+        out[bg], out[f"{bg}_text"], out[f"{bg}_star"] = hex_, text, star
+    return out

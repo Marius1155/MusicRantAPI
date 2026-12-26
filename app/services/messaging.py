@@ -345,6 +345,8 @@ def system_text(event: dict) -> str:
         "renamed": f"{actor} renamed the group to \"{event.get('name', '')}\"",
         "photo_changed": f"{actor} changed the group photo",
         "photo_removed": f"{actor} removed the group photo",
+        "theme_changed": f"{actor} changed the chat theme",
+        "theme_removed": f"{actor} removed the chat theme",
     }.get(event.get("action", ""), f"{actor} updated the group")
 
 

@@ -38,6 +38,12 @@ class Conversation(AdaptiveColorsMixin, Base):
     name: Mapped[str | None] = mapped_column(String(255))
     picture: Mapped[str | None] = mapped_column(String(500))
 
+    # Chat theme, shared by everyone in the conversation (DM or group): a background image and
+    # the 12 colors (COLOR_FIELDS) the chat uses instead of the picture's. Colors come from the
+    # image unless someone picked their own; either can be set without the other.
+    theme_background: Mapped[str | None] = mapped_column(String(500))
+    theme_colors: Mapped[dict | None] = mapped_column(JSONB)
+
     # Denormalized for fast inbox rendering. latest_message_* tracks the actual last message;
     # last_activity_at also moves on reactions, and is what the inbox is sorted by.
     latest_message_id: Mapped[int | None] = mapped_column(

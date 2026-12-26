@@ -226,6 +226,15 @@ class ParticipantOut(BaseModel):
 
 class ConversationDetail(ConversationSummary):
     participants: list[ParticipantOut] = []
+    # The shared chat theme; null = none set. theme_colors holds the 12 COLOR_FIELDS.
+    theme_background: str | None = None
+    theme_colors: dict[str, str] | None = None
+
+
+class ThemeColorsRequest(BaseModel):
+    """Colors someone picked for the chat: their bubbles (primary) and the second accent."""
+    primary: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    secondary: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
 
 
 class MediaAccessResponse(BaseModel):
