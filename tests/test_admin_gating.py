@@ -52,6 +52,7 @@ def test_account_state_endpoints_are_staff_only():
         "/admin/users/{user_id}/reopen",
         "/admin/users/{user_id}/role",
         "/admin/users/{user_id}/comp",
+        "/admin/users/{user_id}/password",
     }
     found = {r.path for r in _admin_routes()} & critical
     assert found == critical, f"missing admin routes: {critical - found}"

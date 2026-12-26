@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.security import validate_password_strength
 
 from app.models.social import ReportStatus
 from app.models.user import SubscriptionStatus, SubscriptionTier, UserRole
@@ -84,6 +86,23 @@ class CloseAccountRequest(BaseModel):
 
 class RoleChangeRequest(BaseModel):
     role: UserRole
+
+
+class AdminPasswordResetRequest(BaseModel):
+    """A new password for someone's account; null = generate one."""
+    password: str | None = Field(default=None, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _strong(cls, v: str | None) -> str | None:
+        if v is not None:
+            validate_password_strength(v)
+        return v
+
+
+class AdminPasswordResetResponse(BaseModel):
+    """The password now set, shown to the admin once (it isn't stored anywhere readable)."""
+    password: str
 
 
 class AdminActionResponse(BaseModel):

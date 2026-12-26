@@ -12,7 +12,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import require_staff
+from app.api.auth import _safe_security_email, require_staff
+from app.core.ratelimit import rate_limit
+from app.core.security import hash_password_async
 from app.core.database import get_db
 from app.services.sessions import end_all_sessions
 from app.models.media import Cover, CoverStatus
@@ -23,6 +25,8 @@ from app.schemas.admin import (
     AdminActionListResponse,
     AdminActionResponse,
     AdminOverviewResponse,
+    AdminPasswordResetRequest,
+    AdminPasswordResetResponse,
     AdminUserListResponse,
     AdminUserResponse,
     CloseAccountRequest,
@@ -322,6 +326,56 @@ async def set_role(
     await db.commit()
     await db.refresh(user)
     return await _respond(user, db)
+
+
+def _generated_password() -> str:
+    """16 characters from letters and digits, with at least one of each (the strength rule)."""
+    import secrets
+    import string
+
+    alphabet = string.ascii_letters + string.digits
+    while True:
+        pw = "".join(secrets.choice(alphabet) for _ in range(16))
+        if any(c.isalpha() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+@router.post("/admin/users/{user_id}/password", response_model=AdminPasswordResetResponse,
+             dependencies=[Depends(rate_limit(10, 300, "adminpw"))])
+async def reset_user_password(
+    user_id: int,
+    body: AdminPasswordResetRequest,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Set a new password on someone's account (one given, or generated), for support when they
+    can't use the emailed reset. Superuser-only: whoever knows the password can sign in as them.
+    Signs them out everywhere and emails them that it happened; the audit log records who did it."""
+    if admin.role != UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a superuser can reset passwords.")
+    user = await _get_user(user_id, db)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Change your own password from Settings.")
+    if user.role == UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Superusers' passwords can't be reset here.")
+    if user.deleted_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That account is closed.")
+
+    password = body.password or _generated_password()
+    user.hashed_password = await hash_password_async(password)
+    moderation.log_action(
+        db, admin.id, "user.password_reset", "users", user.id,
+        "generated" if body.password is None else "chosen by staff",
+    )
+    await db.commit()
+    await end_all_sessions(db, user.id)
+    await remove_all_devices(db, user.id)
+    await _safe_security_email(
+        user.email, "Your password was reset",
+        "A MusicRANT team member reset your password at your request and signed out all your "
+        "devices. If you didn't ask for this, reply to this email.",
+    )
+    return AdminPasswordResetResponse(password=password)
 
 
 # Audit log
