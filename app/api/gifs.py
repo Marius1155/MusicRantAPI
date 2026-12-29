@@ -1,11 +1,12 @@
-"""Saved GIFs: a user's favourite Giphy GIFs, organised into lists they name.
+"""Saved GIFs: a user's favourite GIPHY and KLIPY GIFs, organised into lists they name.
 
-A GIF is saved once (per Giphy id) and can be in several lists, like bookmarks and their
+A GIF is saved once (per provider id) and can be in several lists, like bookmarks and their
 folders. Everything here is private to its owner.
 """
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, select
@@ -60,16 +61,27 @@ async def _lists_of(db: AsyncSession, gif_ids: list[int]) -> dict[int, list[int]
     return out
 
 
+# KLIPY's terms don't allow its GIFs in the same grid as another provider's, so the app asks for
+# the ones of the provider it is using. Omitted = everything.
+Provider = Literal["giphy", "klipy"]
+
+
+def _from_provider(provider: str):
+    is_klipy = SavedGif.giphy_id.startswith("klipy:")
+    return is_klipy if provider == "klipy" else ~is_klipy
+
+
 def _out(gif: SavedGif, list_ids: list[int]) -> SavedGifResponse:
     return SavedGifResponse(id=gif.id, giphy_id=gif.giphy_id, url=gif.url,
-                            width=gif.width, height=gif.height, list_ids=list_ids)
+                            preview_url=gif.preview_url, width=gif.width, height=gif.height, list_ids=list_ids)
 
 
 @router.get("/saved", response_model=SavedGifsResponse)
 async def saved_gifs(
     list_id: int | None = Query(None, description="only this list; omit for everything saved"),
     cursor: int | None = Query(None, ge=1, description="last id of the previous page"),
-    giphy_id: str | None = Query(None, max_length=64, description="just this GIF, if saved (0 or 1 items)"),
+    giphy_id: str | None = Query(None, max_length=255, description="just this GIF, if saved (0 or 1 items)"),
+    provider: Provider | None = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -80,6 +92,8 @@ async def saved_gifs(
         stmt = stmt.join(GifListItem, GifListItem.saved_gif_id == SavedGif.id).where(GifListItem.list_id == list_id)
     if giphy_id is not None:
         stmt = stmt.where(SavedGif.giphy_id == giphy_id)
+    if provider is not None:
+        stmt = stmt.where(_from_provider(provider))
     if cursor is not None:
         stmt = stmt.where(SavedGif.id < cursor)
     rows = (await db.execute(stmt.order_by(SavedGif.id.desc()).limit(PAGE + 1))).scalars().all()
@@ -96,7 +110,7 @@ async def saved_gifs(
 async def save_gif(
     body: SaveGifRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    """Save a GIF (idempotent per Giphy id). With list_ids, it's put in exactly those lists."""
+    """Save a GIF (idempotent per provider id). With list_ids, it's put in exactly those lists."""
     gif = await db.scalar(
         select(SavedGif).where(SavedGif.user_id == current_user.id, SavedGif.giphy_id == body.giphy_id)
     )
@@ -105,7 +119,7 @@ async def save_gif(
         if (count or 0) >= MAX_SAVED:
             raise HTTPException(status.HTTP_409_CONFLICT, f"You can save up to {MAX_SAVED} GIFs. Remove some first.")
         gif = SavedGif(user_id=current_user.id, giphy_id=body.giphy_id, url=body.url,
-                       width=body.width, height=body.height)
+                       preview_url=body.preview_url, width=body.width, height=body.height)
         db.add(gif)
         await db.flush()
     if body.list_ids is not None:
@@ -139,8 +153,12 @@ async def unsave_gif(
 
 
 @router.get("/lists", response_model=GifListsResponse)
-async def gif_lists(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """The user's lists, oldest first (the order they made them), with counts and a preview."""
+async def gif_lists(
+    provider: Provider | None = Query(None),
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """The user's lists, oldest first (the order they made them), with counts and a preview.
+    With [provider], only its GIFs are counted and previewed."""
     lists = (await db.execute(
         select(GifList).where(GifList.user_id == current_user.id).order_by(GifList.id)
     )).scalars().all()
@@ -148,13 +166,18 @@ async def gif_lists(current_user: User = Depends(get_current_user), db: AsyncSes
     counts: dict[int, int] = {}
     previews: dict[int, list[str]] = defaultdict(list)
     if ids:
+        wanted = [GifListItem.list_id.in_(ids)]
+        if provider is not None:
+            wanted.append(_from_provider(provider))
         counts = dict((await db.execute(
-            select(GifListItem.list_id, func.count()).where(GifListItem.list_id.in_(ids)).group_by(GifListItem.list_id)
+            select(GifListItem.list_id, func.count())
+            .join(SavedGif, SavedGif.id == GifListItem.saved_gif_id)
+            .where(*wanted).group_by(GifListItem.list_id)
         )).all())
         for list_id, url in (await db.execute(
-            select(GifListItem.list_id, SavedGif.url)
+            select(GifListItem.list_id, func.coalesce(SavedGif.preview_url, SavedGif.url))
             .join(SavedGif, SavedGif.id == GifListItem.saved_gif_id)
-            .where(GifListItem.list_id.in_(ids))
+            .where(*wanted)
             .order_by(GifListItem.added_at.desc())
         )).all():
             if len(previews[list_id]) < 4:

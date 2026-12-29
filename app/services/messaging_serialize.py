@@ -24,6 +24,7 @@ def _reply_preview(reply: Message | None) -> dict | None:
     return {
         "id": reply.id, "sender_id": reply.sender_id, "type": reply.message_type.value,
         "text": None if reply.is_deleted else (reply.text or ""), "is_deleted": reply.is_deleted,
+        "gif_id": None if reply.is_deleted else reply.gif_id,
     }
 
 
@@ -39,6 +40,7 @@ def _message_dict(m: Message, reactions: list[dict], reply: Message | None, shar
         "text": None if deleted else m.text,
         "media_url": None if hidden else m.media_url,
         "poster_url": None if hidden else m.poster_url,
+        "gif_id": None if hidden else m.gif_id,
         "view_limit": m.view_limit,
         # recipient user id -> times opened, so the sender sees "Opened" and a recipient what's left
         "views": {str(uid): n for uid, n in (views or {}).items()},

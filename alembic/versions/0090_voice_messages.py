@@ -3,7 +3,6 @@
 Revision ID: 0090
 Revises: 0089
 """
-import sqlalchemy as sa
 from alembic import op
 
 revision = "0090"
@@ -13,7 +12,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("messages", sa.Column("duration_ms", sa.Integer, nullable=True))
+    # IF NOT EXISTS: the autocommit block below commits this first, so a retry must not fail on it.
+    op.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms integer")
     # ADD VALUE can't run inside the migration's transaction; use an autocommit block.
     with op.get_context().autocommit_block():
         op.execute("ALTER TYPE messagetype ADD VALUE IF NOT EXISTS 'AUDIO'")

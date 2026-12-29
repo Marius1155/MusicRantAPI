@@ -25,6 +25,7 @@ from app.models.messaging import (
 )
 from app.models.user import User, UserSettings
 from app.services.relationships import follows, is_blocked_either
+from app.utils.links import gif_kind
 from app.workers.notification_tasks import enqueue_push
 
 logger = logging.getLogger(__name__)
@@ -397,6 +398,10 @@ async def use_view(db: AsyncSession, message: Message, user_id: int) -> int:
     return (message.view_limit or 0) - (used + 1)
 
 
+# Inbox preview of a chat whose latest message was deleted.
+DELETED_PREVIEW = "Message deleted"
+
+
 def message_preview(message: Message) -> str:
     if message.view_limit is not None:
         kind = "🎥 Video" if message.message_type == MessageType.VIDEO else "📷 Photo"
@@ -407,8 +412,10 @@ def message_preview(message: Message) -> str:
         return (message.text or "")[:140]
     if message.message_type == MessageType.SHARE:
         return f"Shared {_SHARE_NOUNS.get(message.shared_content_type or '', 'something')}"
+    if message.message_type == MessageType.GIF:
+        return {"sticker": "Sticker", "clip": "Clip", "meme": "Meme"}.get(gif_kind(message.gif_id), "GIF")
     return {MessageType.IMAGE: "📷 Photo", MessageType.VIDEO: "🎥 Video",
-            MessageType.GIF: "GIF", MessageType.AUDIO: "🎤 Voice message"}.get(message.message_type, "")
+            MessageType.AUDIO: "🎤 Voice message"}.get(message.message_type, "")
 
 
 def media_resource_type(message_type: MessageType) -> str | None:
@@ -427,7 +434,7 @@ async def send_message(
     public_id: str | None = None, width: int = 0, height: int = 0,
     shared_content_type: str | None = None, shared_object_id: int | None = None,
     replying_to_id: int | None = None, client_msg_id: str | None = None,
-    forwarded: bool = False, duration_ms: int | None = None,
+    forwarded: bool = False, duration_ms: int | None = None, gif_id: str | None = None,
 ) -> tuple[Message, bool]:
     """Persist a message, bump the conversation, and adjust unread counts. Returns
     (message, created); created is False for an idempotent retry."""
@@ -467,7 +474,7 @@ async def send_message(
         text=text, media_url=media_url, public_id=public_id, width=width, height=height,
         shared_content_type=shared_content_type, shared_object_id=shared_object_id,
         replying_to_id=replying_to_id, client_msg_id=client_msg_id, forwarded=forwarded,
-        duration_ms=duration_ms,
+        duration_ms=duration_ms, gif_id=gif_id,
     )
     db.add(message)
     await db.flush()
@@ -543,11 +550,13 @@ async def delete_message(db: AsyncSession, message: Message) -> tuple[str, str] 
     message.text = None
     message.media_url = None
     message.public_id = None
+    message.poster_url = None
+    message.gif_id = None
     message.shared_content_type = None
     message.shared_object_id = None
     conv = await db.get(Conversation, message.conversation_id)
     if conv is not None and conv.latest_message_id == message.id:
-        conv.latest_message_text = "Message deleted"
+        conv.latest_message_text = DELETED_PREVIEW
     return to_destroy
 
 

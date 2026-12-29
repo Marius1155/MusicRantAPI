@@ -117,7 +117,11 @@ class Message(Base):
     # Storage key prefix for an image/video message (null for text/gif), so the asset can
     # be destroyed when the message is deleted / the sender is purged.
     public_id: Mapped[str | None] = mapped_column(String(255))
-    poster_url: Mapped[str | None] = mapped_column(String(500))  # video only, set after transcode
+    # Video (set after transcode), or a KLIPY clip's animated preview.
+    poster_url: Mapped[str | None] = mapped_column(String(500))
+    # GIF messages from KLIPY: "klipy:<gif|sticker|clip|meme>:<slug>". Null for GIPHY, whose
+    # URLs contain the id.
+    gif_id: Mapped[str | None] = mapped_column(String(255))
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
     duration_ms: Mapped[int | None] = mapped_column(Integer)  # voice messages only

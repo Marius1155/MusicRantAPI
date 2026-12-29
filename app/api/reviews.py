@@ -35,7 +35,7 @@ from app.models.social import (
 from app.models.user import SubscriptionTier, User, user_follows
 from app.schemas.common import Colors12
 from app.schemas.review import (
-    CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest, LikedBy,
+    CreatePostRequest, CreateReviewRequest, EditPostRequest, EditReviewRequest, GifRef, LikedBy,
     MediaResponse, MentionOut, MediaUploadRequest, MediaUploadResponse, ObjectReviewsResponse,
     MyReviewResponse, OrderingItemResponse, PostAuthor, PostMediaIn, RepliesResponse, ReplyItem,
     ReviewHistoryResponse, ReviewResponse, ReviewVersionsResponse,
@@ -51,6 +51,7 @@ from app.services.mentions import sync_review_mentions
 from app.services.counters import bump_review_counter
 from app.services.popularity import hot_score
 from app.services.relationships import hidden_user_ids_select, is_blocked_either
+from app.utils.links import gif_kind
 from app.workers.feed_tasks import (
     enqueue_affinity_cache_sync, enqueue_artist_affinity_update,
     enqueue_fanout_network_like, enqueue_fanout_post,
@@ -314,7 +315,7 @@ async def build_review_responses(
             date_created=review.date_created,
             date_updated=review.date_updated,
             media=[MediaResponse(id=m.id, kind=m.kind, url=m.url, width=m.width, height=m.height,
-                                 poster_url=m.poster_url) for m in media.get(review.id, [])],
+                                 poster_url=m.poster_url, gif_id=m.gif_id) for m in media.get(review.id, [])],
             ordering=ordering,
             subreviews=[
                 SubReviewResponse(topic=s.topic, stars=float(s.stars), text=s.text, position=s.position)
@@ -391,6 +392,12 @@ async def _resolve_items(
     return media
 
 
+def _gif_media(gif: GifRef) -> dict:
+    return {"kind": MediaKind.GIF, "url": gif.url, "public_id": None, "width": gif.width,
+            "height": gif.height, "gif_id": gif.gif_id,
+            "poster_url": gif.still_url if gif_kind(gif.gif_id) == "clip" else None}
+
+
 async def _resolve_media(db: AsyncSession, user: User, body: CreatePostRequest) -> list[dict]:
     """Turn the uploaded tokens into stored renditions. Anything already written is removed
     if a later item fails, so a rejected post leaves nothing behind."""
@@ -401,9 +408,8 @@ async def _resolve_media(db: AsyncSession, user: User, body: CreatePostRequest) 
 
     try:
         if body.gif is not None:
-            # Giphy is hot-linked, nothing of ours to store.
-            media.append({"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
-                          "width": body.gif.width, "height": body.gif.height})
+            # Hot-linked from GIPHY/KLIPY, nothing of ours to store.
+            media.append(_gif_media(body.gif))
         elif body.video_job is not None:
             # Transcoded and frame-moderated already (POST /videos), so it goes up playable.
             job = await video_jobs.take_ready(db, body.video_job, user.id, "post")
@@ -508,7 +514,7 @@ async def create_post(
     for pos, m in enumerate(media):
         db.add(ReviewMedia(review_id=review.id, position=m.get("position", pos), kind=m["kind"],
                            url=m["url"], public_id=m["public_id"], width=m["width"], height=m["height"],
-                           poster_url=m.get("poster_url")))
+                           poster_url=m.get("poster_url"), gif_id=m.get("gif_id")))
     if parent is not None:
         await bump_review_counter(db, parent.id, Review.comments_count, 1)
         # A reply is the strongest engagement signal toward the parent's author.
@@ -727,8 +733,7 @@ async def edit_post(
         rows = (await db.execute(select(ReviewMedia).where(ReviewMedia.review_id == review.id))).scalars().all()
         existing = {m.id: m for m in rows}
         if body.gif is not None:
-            new_media = [{"kind": MediaKind.GIF, "url": body.gif.url, "public_id": None,
-                          "width": body.gif.width, "height": body.gif.height, "position": 0}]
+            new_media = [{**_gif_media(body.gif), "position": 0}]
         else:
             new_media = await _resolve_items(db, current_user, body.media or [], existing)
         kept = {m["keep"].id for m in new_media if "keep" in m}
@@ -743,7 +748,7 @@ async def edit_post(
             else:
                 db.add(ReviewMedia(review_id=review.id, position=m["position"], kind=m["kind"], url=m["url"],
                                    public_id=m["public_id"], width=m["width"], height=m["height"],
-                                   poster_url=m.get("poster_url")))
+                                   poster_url=m.get("poster_url"), gif_id=m.get("gif_id")))
     elif not body.text.strip():
         has_media = await db.scalar(select(ReviewMedia.id).where(ReviewMedia.review_id == review.id).limit(1))
         if has_media is None and review.ranked_list_id is None:

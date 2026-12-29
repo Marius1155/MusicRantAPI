@@ -50,20 +50,23 @@ def test_socket_auth_takes_access_tokens_only_and_reports_expiry():
     assert _authenticate("garbage") is None and _authenticate(None) is None
 
 
-def test_only_real_giphy_hosts_pass_as_a_gif():
+def test_only_real_provider_hosts_pass_as_a_gif():
     import pytest
-    from app.utils.links import require_giphy_url
+    from app.utils.links import require_gif_url
 
-    for good in ("https://media2.giphy.com/media/abc/giphy.gif?cid=1", "https://giphy.com/x.gif"):
-        assert require_giphy_url(good) == good
+    for good in ("https://media2.giphy.com/media/abc/giphy.gif?cid=1", "https://giphy.com/x.gif",
+                 "https://static.klipy.com/ii/ab/14/af/x.webp", "https://static2.klipy.com/ii/x.mp4"):
+        assert require_gif_url(good) == good
     for bad in (
         "https://evil.example/x.gif", "http://media.giphy.com/x.gif",
         "https://evil.example?.giphy.com", "https://evil.example#.giphy.com",
         "https://media.giphy.com@evil.example/x.gif", "https://evilgiphy.com/x.gif",
+        "https://klipy.com/gifs/x", "https://static.klipy.com.evil.io/x.webp", "https://static.klipy.com:8443/x",
+        "http://static.klipy.com/x.webp", "https://static.klipy.com:notaport/x",
         "javascript:alert(1)", "https://evil.example\\@media.giphy.com/x",
     ):
         with pytest.raises(ValueError):
-            require_giphy_url(bad)
+            require_gif_url(bad)
 
 
 def test_upload_tokens_are_held_to_the_shapes_we_issue():

@@ -18,7 +18,7 @@ def _msg(**kw):
         media_url=None, poster_url=None, width=0, height=0, time=NOW, edited_at=None, is_deleted=False,
         replying_to_id=None, client_msg_id=None,
         shared_content_type=None, shared_object_id=None, forwarded=False, system_event=None,
-        view_limit=None, duration_ms=None,
+        view_limit=None, duration_ms=None, gif_id=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -113,7 +113,7 @@ def test_views_are_counted_and_refused_once_used_up():
 def test_reply_preview_scrubs_deleted_parent():
     parent = _msg(id=5, text="gone", is_deleted=True)
     assert _reply_preview(parent) == {
-        "id": 5, "sender_id": 3, "type": "TEXT", "text": None, "is_deleted": True,
+        "id": 5, "sender_id": 3, "type": "TEXT", "text": None, "is_deleted": True, "gif_id": None,
     }
     assert _reply_preview(None) is None
 

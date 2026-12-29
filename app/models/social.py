@@ -235,13 +235,16 @@ class ReviewMedia(Base):
     position: Mapped[int] = mapped_column(Integer, default=0)
     kind: Mapped[MediaKind] = mapped_column(SQLEnum(MediaKind, name="mediakind"))
     url: Mapped[str] = mapped_column(String(500))
-    # Storage key prefix for image/video (null for a Giphy gif); lets a delete remove the asset.
+    # Storage key prefix for image/video (null for a hot-linked gif); lets a delete remove the asset.
     public_id: Mapped[str | None] = mapped_column(String(255), index=True)
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
     # Video only, and set after the transcode: the poster's ceiling rendition depends on the
     # captured frame's orientation, so the client cannot derive it from the video URL.
+    # A KLIPY clip has one too: its animated preview.
     poster_url: Mapped[str | None] = mapped_column(String(500))
+    # Same as Message.gif_id: set for KLIPY items only.
+    gif_id: Mapped[str | None] = mapped_column(String(255))
 
 
 class ReviewArtist(Base):

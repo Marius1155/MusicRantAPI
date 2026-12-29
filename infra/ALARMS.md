@@ -134,7 +134,7 @@ One metric filter per job on `/ecs/musicrant`: pattern `"CRON_OK job=<name>"`, m
 - [ ] Deploy failures: GitHub Actions emails (on by default)
 
 ## Also to set when creating these
-- [ ] `/ecs/musicrant` log group retention: 30 days (default is never expire)
+- [x] `/ecs/musicrant` log group retention: 30 days (set 2026-12-28)
 - [ ] Performance Insights on the app DB (free 7-day retention)
 - [ ] Thresholds marked "baseline" are set after a week of real traffic
 

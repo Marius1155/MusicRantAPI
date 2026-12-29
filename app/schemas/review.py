@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.models.user import SubscriptionTier
 from app.models.social import MediaKind, SubReviewTopic
 from app.schemas.common import Colors12, OrderingObject
-from app.utils.links import require_giphy_url
+from app.utils.links import check_gif, require_gif_url
 from app.services.ratings import ORDERABLE_TYPES, REVIEWABLE_TYPES, VALID_STARS
 
 # absolute ceilings; the endpoint enforces the tier-specific limit on top
@@ -61,11 +61,18 @@ class GifRef(BaseModel):
     url: str = Field(max_length=500)
     width: int = Field(ge=1, le=10000)
     height: int = Field(ge=1, le=10000)
+    gif_id: str | None = Field(default=None, max_length=255)  # KLIPY only: "klipy:<kind>:<slug>"
+    still_url: str | None = Field(default=None, max_length=500)  # a clip's animated preview
 
     @field_validator("url")
     @classmethod
-    def _giphy_only(cls, v: str) -> str:
-        return require_giphy_url(v)
+    def _provider_only(cls, v: str) -> str:
+        return require_gif_url(v)
+
+    @model_validator(mode="after")
+    def _consistent(self):
+        check_gif(self.url, self.gif_id, self.still_url)
+        return self
 
 
 class MentionRef(BaseModel):
@@ -225,8 +232,9 @@ class MediaResponse(BaseModel):
     width: int
     height: int
     # Video only, and null until the transcode finishes; the client shows its own placeholder
-    # until then rather than guessing a URL.
+    # until then rather than guessing a URL. A KLIPY clip's animated preview.
     poster_url: str | None = None
+    gif_id: str | None = None
 
 
 class SubReviewResponse(BaseModel):

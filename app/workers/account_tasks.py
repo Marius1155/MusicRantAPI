@@ -14,14 +14,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core import refresh_tokens
 from app.search import indexing
 from app.integrations import s3_media
-from app.models.messaging import Message, MessageType
 from app.models.user import ProfileFavorite, User
 from app.services.profile_colors import COMPANION_FIELDS
 from app.utils.colors import COLOR_FIELDS
@@ -73,6 +72,7 @@ def purge_deleted_accounts() -> None:
 
 
 async def _purge_deleted_accounts() -> None:
+    from app.services.account_deletion import scrub_messages
     cutoff = datetime.now(timezone.utc) - timedelta(days=settings.ACCOUNT_DELETION_GRACE_DAYS)
     async with async_session_factory() as session:
         result = await session.execute(
@@ -113,31 +113,8 @@ async def _purge_deleted_accounts() -> None:
 
         if users:
             ids = [u.id for u in users]
-            # Destroy their message media assets, then scrub the message content (kept as
-            # deleted tombstones so threads stay intact).
-            media = (await session.execute(
-                select(Message.public_id, Message.message_type)
-                .where(Message.sender_id.in_(ids), Message.public_id.is_not(None))
-            )).all()
-            for public_id, mtype in media:
-                if mtype not in (MessageType.IMAGE, MessageType.VIDEO):
-                    continue
-                # Someone may have forwarded this into a conversation of their own; the
-                # object stays until the last message referencing it is gone.
-                still_referenced = await session.scalar(
-                    select(Message.id).where(
-                        Message.public_id == public_id,
-                        Message.sender_id.notin_(ids),
-                        Message.is_deleted.is_(False),
-                    ).limit(1)
-                )
-                if still_referenced is None:
-                    await s3_media.delete_media(public_id)
+            await scrub_messages(session, ids)
             await session.execute(delete(ProfileFavorite).where(ProfileFavorite.user_id.in_(ids)))
-            await session.execute(
-                update(Message).where(Message.sender_id.in_(ids))
-                .values(is_deleted=True, text=None, media_url=None, public_id=None)
-            )
             await session.commit()
             logger.info("Purged PII from %d deleted account(s)", len(users))
 

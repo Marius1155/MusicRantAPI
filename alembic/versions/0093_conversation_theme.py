@@ -15,6 +15,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Fail the deploy rather than queue messaging queries behind a long transaction.
+    op.execute("SET LOCAL lock_timeout = '5s'")
     # Nullable, no default: no table rewrite.
     op.add_column("conversations", sa.Column("theme_background", sa.String(500), nullable=True))
     op.add_column("conversations", sa.Column("theme_colors", JSONB, nullable=True))

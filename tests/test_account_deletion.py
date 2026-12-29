@@ -7,6 +7,7 @@ three throwaway users; skipped without it.
 import asyncio
 import os
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import delete, insert, select, text
@@ -19,7 +20,7 @@ from app.models.messaging import Conversation, ConversationParticipant, Message,
 from app.models.music import Project
 from app.models.social import Review, review_likes
 from app.models.user import User, user_follows
-from app.services import ratings
+from app.services import messaging, ratings
 
 DB_URL = os.environ.get("TEST_DATABASE_URL", "postgresql+asyncpg://bench:bench@localhost:5544/musicrant_bench")
 
@@ -61,7 +62,7 @@ def test_account_and_its_data_go_others_replies_stay(stubs):
         factory = async_sessionmaker(engine, expire_on_commit=False)
         tag = uuid.uuid4().hex[:8]
         made_users: list[int] = []
-        conv_id = None
+        conv_id = other_id = group_id = None
         try:
             async with factory() as db:
                 a, b, c = (User(username=f"t{n}{tag}", email=f"t{n}{tag}@example.invalid",
@@ -96,6 +97,40 @@ def test_account_and_its_data_go_others_replies_stay(stubs):
                 db.add_all([ConversationParticipant(conversation_id=conv.id, user_id=a.id, accepted=True),
                             ConversationParticipant(conversation_id=conv.id, user_id=b.id, accepted=True)])
                 db.add(Message(conversation_id=conv.id, sender_id=a.id, message_type=MessageType.TEXT, text="hi"))
+                # One file of each stored kind, plus a voice message b forwarded (its file must stay).
+                for kind in (MessageType.IMAGE, MessageType.VIDEO, MessageType.AUDIO):
+                    db.add(Message(conversation_id=conv.id, sender_id=a.id, message_type=kind,
+                                   public_id=f"dm/{tag}/{kind.value}", media_url="https://example.invalid/m"))
+                for sender in (a.id, b.id):
+                    db.add(Message(conversation_id=conv.id, sender_id=sender, message_type=MessageType.AUDIO,
+                                   public_id=f"dm/{tag}/forwarded", media_url="https://example.invalid/m"))
+                await db.flush()
+                # The inbox preview is a copy of a's last text, b having reacted to it since.
+                last = Message(conversation_id=conv.id, sender_id=a.id, message_type=MessageType.TEXT, text="secret")
+                db.add(last)
+                await db.flush()
+                conv.latest_message_id, conv.latest_message_text = last.id, "secret"
+                conv.latest_message_sender_id = b.id
+                # A chat where b spoke last keeps its preview.
+                other = Conversation(is_group=False, created_by_id=b.id)
+                db.add(other)
+                await db.flush()
+                other_id = other.id
+                bs = Message(conversation_id=other.id, sender_id=b.id, message_type=MessageType.TEXT, text="b's")
+                db.add_all([Message(conversation_id=other.id, sender_id=a.id, message_type=MessageType.TEXT, text="x"), bs])
+                await db.flush()
+                other.latest_message_id, other.latest_message_text = bs.id, "b's"
+                # A group a was removed from: event lines name a as actor and as target.
+                group = Conversation(is_group=True, created_by_id=b.id, name="g")
+                db.add(group)
+                await db.flush()
+                group_id = group.id
+                db.add_all([ConversationParticipant(conversation_id=group.id, user_id=a.id, accepted=True,
+                                                    left_at=datetime.now(timezone.utc)),
+                            ConversationParticipant(conversation_id=group.id, user_id=b.id, accepted=True)])
+                await messaging.add_system_message(db, group, a, "added", [c.id])
+                await messaging.add_system_message(db, group, b, "added", [c.id])
+                await messaging.add_system_message(db, group, b, "removed", [a.id, c.id])
                 await db.commit()
                 ids = dict(lonely=lonely.id, replied=replied.id, theirs=theirs.id, reply_by_b=reply_by_b.id,
                            reply_by_a=reply_by_a.id, rating=rating.id, a=a.id, b=b.id, c=c.id)
@@ -117,16 +152,33 @@ def test_account_and_its_data_go_others_replies_stay(stubs):
                 assert (await db.get(User, ids["b"])).followers_count == 0
                 assert (await db.get(User, ids["c"])).following_count == 0
                 assert (await db.get(Project, project_id)).reviews_count == before
-                msg = await db.scalar(select(Message).where(Message.conversation_id == conv_id))
-                assert msg.is_deleted and msg.text is None and msg.sender_id is None
+                msgs = (await db.scalars(select(Message).where(Message.conversation_id == conv_id))).all()
+                gone = [m for m in msgs if m.sender_id is None]
+                assert len(gone) == 6
+                assert all(m.is_deleted and m.text is None and m.public_id is None for m in gone)
+                kept = [m for m in msgs if m.sender_id == ids["b"]]
+                assert len(kept) == 1 and kept[0].public_id == f"dm/{tag}/forwarded"
+                assert (await db.get(Conversation, conv_id)).latest_message_text == "Message deleted"
+                assert (await db.get(Conversation, other_id)).latest_message_text == "b's"
+                lines = (await db.scalars(select(Message).where(Message.conversation_id == group_id)
+                                          .order_by(Message.id))).all()
+                assert [messaging.system_text(m.system_event) for m in lines] == [
+                    f"Deleted account added tc{tag}",
+                    f"tb{tag} added tc{tag}",
+                    f"tb{tag} removed Deleted account and tc{tag}",
+                ]
+                assert ((await db.get(Conversation, group_id)).latest_message_text
+                        == f"tb{tag} removed Deleted account and tc{tag}")
+            for kind in ("IMAGE", "VIDEO", "AUDIO"):
+                assert f"dm/{tag}/{kind}" in stubs
+            assert f"dm/{tag}/forwarded" not in stubs
             assert f"users/{ids['a']}" in stubs
             assert "apple:sealed-token" in stubs  # Apple tokens revoked
             async with factory() as db:
                 assert await deletion.delete_account_data(db, ids["a"]) is False  # idempotent
         finally:
             async with factory() as db:
-                if conv_id:
-                    await db.execute(delete(Conversation).where(Conversation.id == conv_id))
+                await db.execute(delete(Conversation).where(Conversation.id.in_([conv_id, other_id, group_id])))
                 if made_users:
                     await db.execute(delete(Review).where(Review.user_id.in_(made_users)))
                     placeholder = await db.scalar(select(User.id).where(User.username == deletion.PLACEHOLDER_USERNAME))

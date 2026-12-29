@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import feed_keys
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # Owner of tombstones left behind by deleted accounts. Inactive, so it has no profile,
 # never shows in search, and can't sign in.
 PLACEHOLDER_USERNAME = "deleted_account"
+DELETED_NAME = "Deleted account"
 PLACEHOLDER_EMAIL = "deleted-account@deleted.invalid"
 
 
@@ -40,7 +41,7 @@ async def placeholder_user_id(db: AsyncSession) -> int:
     if uid is not None:
         return uid
     user = User(
-        username=PLACEHOLDER_USERNAME, email=PLACEHOLDER_EMAIL, display_name="Deleted account",
+        username=PLACEHOLDER_USERNAME, email=PLACEHOLDER_EMAIL, display_name=DELETED_NAME,
         hashed_password=None, is_active=False, is_verified=True, search_text="",
     )
     db.add(user)
@@ -92,7 +93,7 @@ async def delete_account_data(db: AsyncSession, user_id: int) -> bool:
         )).values(following_count=func.greatest(User.following_count - 1, 0))
     )
 
-    await _scrub_messages(db, user_id)
+    await scrub_messages(db, [user_id])
     groups = list((await db.scalars(
         select(ConversationParticipant.conversation_id)
         .join(Conversation, Conversation.id == ConversationParticipant.conversation_id)
@@ -117,28 +118,79 @@ async def delete_account_data(db: AsyncSession, user_id: int) -> bool:
     return True
 
 
-async def _scrub_messages(db: AsyncSession, user_id: int) -> None:
+async def scrub_messages(db: AsyncSession, user_ids: list[int]) -> None:
     """Their message files go unless a forwarded copy elsewhere still points at one; the
-    messages stay in others' chats as "deleted" so replies and receipts keep their place."""
+    messages stay in others' chats as "deleted" so replies and receipts keep their place.
+    Shared by a user's own deletion and the purge of staff-closed accounts."""
+    from app.services.messaging import DELETED_PREVIEW, media_resource_type
+
     media = (await db.execute(
         select(Message.public_id, Message.message_type)
-        .where(Message.sender_id == user_id, Message.public_id.is_not(None))
+        .where(Message.sender_id.in_(user_ids), Message.public_id.is_not(None))
     )).all()
     for public_id, mtype in media:
-        if mtype not in (MessageType.IMAGE, MessageType.VIDEO):
+        if media_resource_type(mtype) is None:
             continue
         still_referenced = await db.scalar(
             select(Message.id).where(
-                Message.public_id == public_id, Message.sender_id != user_id,
+                Message.public_id == public_id, Message.sender_id.notin_(user_ids),
                 Message.is_deleted.is_(False),
             ).limit(1)
         )
         if still_referenced is None:
             await s3_media.delete_media(public_id)
+    # The inbox keeps a copy of each chat's latest message. Matched on the message, not on
+    # latest_message_sender_id: a reaction changes that to whoever reacted. Group event lines
+    # stay readable instead, with the name replaced (_scrub_event_names).
     await db.execute(
-        update(Message).where(Message.sender_id == user_id)
-        .values(is_deleted=True, text=None, media_url=None, public_id=None)
+        update(Conversation)
+        .where(Conversation.latest_message_id.in_(
+            select(Message.id).where(Message.sender_id.in_(user_ids),
+                                     Message.message_type != MessageType.SYSTEM)))
+        .values(latest_message_text=DELETED_PREVIEW)
     )
+    await db.execute(
+        update(Message).where(Message.sender_id.in_(user_ids))
+        .values(is_deleted=True, text=None, media_url=None, public_id=None,
+                poster_url=None, gif_id=None)
+    )
+    await _scrub_event_names(db, user_ids)
+
+
+async def _scrub_event_names(db: AsyncSession, user_ids: list[int]) -> None:
+    """Group event lines ("Ana added Bob") store names, whoever wrote the line. Theirs become
+    "Deleted account", there and in the inbox preview. Leaving a group keeps the participant
+    row, so those rows cover every group they were ever in."""
+    from app.services.messaging import system_text
+
+    ids = set(user_ids)
+    lines = (await db.scalars(
+        select(Message).where(
+            Message.conversation_id.in_(select(ConversationParticipant.conversation_id)
+                                        .where(ConversationParticipant.user_id.in_(user_ids))),
+            Message.message_type == MessageType.SYSTEM,
+            or_(Message.system_event["actor_id"].as_integer().in_(user_ids),
+                *(Message.system_event.contains({"target_ids": [uid]}) for uid in user_ids)),
+        )
+    )).all()
+    for line in lines:
+        old = line.system_event
+        new = dict(old)
+        if old.get("actor_id") in ids:
+            new["actor_name"] = DELETED_NAME
+        new["target_names"] = [
+            DELETED_NAME if uid in ids else name
+            for uid, name in zip(old.get("target_ids") or [], old.get("target_names") or [])
+        ]
+        line.system_event = new
+        # Only where the preview still shows this line: a reaction may have replaced it.
+        await db.execute(
+            update(Conversation)
+            .where(Conversation.latest_message_id == line.id,
+                   Conversation.latest_message_text == system_text(old)[:140])
+            .values(latest_message_text=system_text(new)[:140])
+        )
+    await db.flush()
 
 
 async def _drop_redis_keys(user_id: int) -> None:

@@ -5,10 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.user import SubscriptionTier
-from app.utils.links import require_giphy_url
+from app.utils.links import check_gif, require_gif_url
 
 from app.schemas.common import (
     ArtistSummary, Colors12, CoverRef, EventSeriesSummary, EventSummary, MusicVideoSummary,
@@ -33,15 +33,23 @@ class SendMessageRequest(BaseModel):
     media_token: str | None = None        # upload token for an IMAGE/VIDEO (read back from storage)
     video_job: int | None = None          # VIDEO: a finished job from POST /videos (preferred)
     sha256: str | None = Field(default=None, max_length=64)  # content hash, for reuse
-    gif_url: str | None = Field(default=None, max_length=500)  # Giphy URL (hot-linked, nothing stored)
+    gif_url: str | None = Field(default=None, max_length=500)  # GIPHY/KLIPY URL (hot-linked, nothing stored)
+    gif_id: str | None = Field(default=None, max_length=255)  # KLIPY only: "klipy:<kind>:<slug>"
+    gif_still_url: str | None = Field(default=None, max_length=500)  # a clip's animated preview
     width: int = Field(default=0, ge=0, le=10000)
     height: int = Field(default=0, ge=0, le=10000)
     duration_ms: int | None = Field(default=None, ge=0, le=305_000)  # AUDIO: the clip's length
 
     @field_validator("gif_url")
     @classmethod
-    def _giphy_only(cls, v: str | None) -> str | None:
-        return require_giphy_url(v) if v else v
+    def _provider_only(cls, v: str | None) -> str | None:
+        return require_gif_url(v) if v else v
+
+    @model_validator(mode="after")
+    def _gif_consistent(self):
+        if self.type == "GIF" and self.gif_url:
+            check_gif(self.gif_url, self.gif_id, self.gif_still_url)
+        return self
     replying_to_id: int | None = None
     client_msg_id: str | None = Field(default=None, max_length=64)
     # IMAGE/VIDEO only: each recipient may open it this many times (1 or 2); None = keep in chat.
@@ -110,6 +118,7 @@ class ReplyPreview(BaseModel):
     type: str
     text: str | None
     is_deleted: bool
+    gif_id: str | None = None
 
 
 class SharedReviewPreview(BaseModel):
@@ -148,6 +157,7 @@ class MessageResponse(BaseModel):
     text: str | None
     media_url: str | None
     poster_url: str | None = None
+    gif_id: str | None = None
     width: int
     height: int
     duration_ms: int | None = None

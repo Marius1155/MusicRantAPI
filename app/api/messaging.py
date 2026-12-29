@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
 from app.integrations import cf_signing, s3_media
-from app.utils.links import extract_urls
+from app.utils.links import extract_urls, gif_kind
 from app.workers.notification_tasks import enqueue_push
 from app.services import media_uploads
 from app.models.messaging import (
@@ -59,7 +59,8 @@ async def _resolve_media(db: AsyncSession, conv: Conversation, sender: User, bod
     if mtype == MessageType.GIF:
         if not body.gif_url:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "A GIF message needs gif_url.")
-        return {"message_type": mtype, "media_url": body.gif_url,
+        return {"message_type": mtype, "media_url": body.gif_url, "gif_id": body.gif_id,
+                "poster_url": body.gif_still_url if gif_kind(body.gif_id) == "clip" else None,
                 "width": body.width, "height": body.height}
     if mtype == MessageType.VIDEO and body.video_job is not None:
         # Already transcoded (POST /videos): goes out playable, with its poster and size.
@@ -918,6 +919,7 @@ async def _forward_one(db: AsyncSession, conv: Conversation, user: User, source:
         shared_object_id=source.shared_object_id,
         forwarded=True,
         duration_ms=source.duration_ms,
+        gif_id=source.gif_id,
     )
     message.poster_url = source.poster_url
     await db.commit()

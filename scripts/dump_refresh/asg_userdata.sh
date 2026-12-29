@@ -29,8 +29,8 @@ max_parallel_maintenance_workers = 2
 CONF
 sudo -u postgres /usr/bin/pg_ctl -D /data/pg -l /data/pg/server.log start
 mkdir -p /data/dump && cd /data/dump
-U=https://data.metabrainz.org/pub/musicbrainz/data/fullexport/$DUMP
-nohup bash -c "curl -sSfLO $U/mbdump.tar.bz2 && curl -sSfLO $U/mbdump-derived.tar.bz2 && curl -sSfLO $U/MD5SUMS && md5sum -c MD5SUMS --ignore-missing > md5.ok 2>&1; echo exit=\$? > download.done" > download.log 2>&1 &
+aws s3 cp $BUCKET/box/download.sh /root/download.sh --quiet
+nohup bash /root/download.sh $BUCKET $DUMP > download.log 2>&1 &
 # python env
 mkdir -p /opt/app && cd /opt/app
 aws s3 cp $BUCKET/api.tgz . --quiet && tar xzf api.tgz
@@ -65,9 +65,9 @@ echo "BUCKET=$BUCKET" > /root/bucket.env
 cat > /root/auto.sh <<'X'
 #!/bin/bash
 source /root/bucket.env
-# download -> load mirror -> verify -> 3 drainers; logs to /data/auto.log
+# download -> load mirror -> verify -> wait for the app DB -> plan -> 3 drainers; logs to /data/auto.log
 exec >> /data/auto.log 2>&1
-for i in $(seq 1 360); do [ -f /data/dump/download.done ] && break; sleep 10; done
+for i in $(seq 1 4320); do [ -f /data/dump/download.done ] && break; sleep 10; done
 cat /data/dump/download.done /data/dump/md5.ok
 grep -q "exit=0" /data/dump/download.done && ! grep -q FAILED /data/dump/md5.ok || { echo "DOWNLOAD BAD"; exit 1; }
 aws s3 cp $BUCKET/box/load_tables.py /data/ --quiet
@@ -78,8 +78,17 @@ E=$(psql -U postgres -d musicbrainz_mirror -At -c "select count(*) from pg_stat_
 M=$(psql -U postgres -d musicbrainz_mirror -At -c "select max(last_updated) from musicbrainz.release_group")
 echo "empty_tables=$E max_rg=$M $(date -u)"
 [ "$E" = "0" ] || { echo "EMPTY TABLES, not draining"; exit 1; }
-while aws s3 ls $BUCKET/box/hold >/dev/null 2>&1; do sleep 30; done
 for i in $(seq 1 60); do [ -f /opt/app/setup.done ] && break; sleep 10; done; cat /opt/app/setup.done
+# the app DB stays off until the mirror is ready, so it does not bill during a slow download
+echo "MIRROR READY $(date -u)"
+until timeout 20 psql "$(cat /root/appdb.conn)" -Atc "select 1" >/dev/null 2>&1; do sleep 30; done
+aws s3 cp $BUCKET/box/plan.sh /root/plan.sh --quiet
+bash /root/plan.sh; RC=$?
+[ $RC = 3 ] && { touch /data/DRAIN_FINISHED; echo "NOTHING TO DRAIN $(date -u)"; exit 0; }
+[ $RC = 0 ] || { echo "PLAN FAILED, not draining"; exit 1; }
+echo "PLANNED $(date -u)"
+# upload box/hold to review the plan before anything is applied; delete it to start the drain
+while aws s3 ls $BUCKET/box/hold >/dev/null 2>&1; do sleep 30; done
 psql "$(cat /root/appdb.conn)" -At -c "update sync_items set status='PENDING', claimed_at=null where run_id in (select id from sync_runs where status='DRAINING') and (status='IN_PROGRESS' or (status='FAILED' and last_error like 'ConnectionRefusedError%'))"
 touch /data/DRAINING; bash /root/drain.sh 3 0; echo "DRAIN STARTED $(date -u)"
 X

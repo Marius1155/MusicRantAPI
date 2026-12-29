@@ -1,8 +1,8 @@
-"""Saved GIFs (Giphy favourites) and the user's own named lists of them.
+"""Saved GIFs (GIPHY and KLIPY favourites) and the user's own named lists of them.
 
-A GIF is saved once per user (keyed by its Giphy id) and can sit in any number of lists, the
-same shape as bookmarks and their folders. Only Giphy's URLs and sizes are stored; the files
-stay on Giphy.
+A GIF is saved once per user (keyed by its provider id) and can sit in any number of lists, the
+same shape as bookmarks and their folders. Only the provider's URLs and sizes are stored; the
+files stay there.
 """
 from __future__ import annotations
 
@@ -23,8 +23,11 @@ class SavedGif(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
-    giphy_id: Mapped[str] = mapped_column(String(64))
+    # A bare GIPHY id, or "klipy:<gif|sticker|clip|meme>:<slug>".
+    giphy_id: Mapped[str] = mapped_column(String(255))
     url: Mapped[str] = mapped_column(String(500))
+    # A lighter rendition for grids; for a clip (a video) the picture to show.
+    preview_url: Mapped[str | None] = mapped_column(String(500))
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
