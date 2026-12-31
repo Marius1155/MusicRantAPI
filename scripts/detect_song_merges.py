@@ -229,7 +229,7 @@ def _proposals_for(groups, songs, sizes):
     return out
 
 
-async def _write(proposals) -> tuple[int, int]:
+async def _write(proposals, reason: str = "same work + artist, no variant attribute") -> tuple[int, int]:
     """Queue PENDING rows, skipping pairs already proposed or already decided."""
     if not proposals:
         return 0, 0
@@ -245,7 +245,7 @@ async def _write(proposals) -> tuple[int, int]:
                 session.add(SongMergeRequest(
                     winner_song_id=winner["id"], loser_song_id=loser["id"],
                     status=MergeStatus.PENDING, source=MergeSource.DETECTED,
-                    note=f"same work + artist, no variant attribute, same title, "
+                    note=f"{reason}, same title, "
                          f"lengths {winner['length']}ms / {loser['length']}ms",
                 ))
                 written += 1

@@ -1,6 +1,6 @@
 import re
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
@@ -8,6 +8,7 @@ from app.models.user import MentionPolicy, SubscriptionTier
 from app.schemas.auth import _normalize_display_name, _normalize_username
 from app.schemas.common import Colors12, OrderingObject
 from app.schemas.review import ReviewResponse
+from app.utils.age import check_birthdate
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -24,11 +25,22 @@ def _check_hex(v: str | None) -> str | None:
 
 class ChangeUsernameRequest(BaseModel):
     username: str
+    # the reservation's password, when `username` is one staff reserved
+    claim_password: str | None = Field(default=None, max_length=64)
 
     @field_validator("username")
     @classmethod
     def _check_username(cls, v: str) -> str:
         return _normalize_username(v)
+
+
+class SetBirthdateRequest(BaseModel):
+    date_of_birth: date
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def _check(cls, v: date) -> date:
+        return check_birthdate(v)
 
 
 class ChangeEmailRequest(BaseModel):

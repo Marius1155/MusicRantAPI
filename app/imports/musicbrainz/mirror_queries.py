@@ -191,13 +191,13 @@ async def fetch_rg_first_release_dates(session: AsyncSession, rg_ids: list[int])
 # Releases / media / tracks
 
 async def fetch_official_releases(session: AsyncSession, rg_ids: list[int]) -> list[dict]:
-    """id, gid, release_group, artist_credit, barcode for Official releases."""
+    """id, gid, release_group, artist_credit, barcode, comment for Official releases."""
     if not rg_ids:
         return []
     return await _rows(
         session,
         """
-        SELECT r.id, r.gid::text AS gid, r.release_group, r.artist_credit, r.barcode
+        SELECT r.id, r.gid::text AS gid, r.release_group, r.artist_credit, r.barcode, r.comment
         FROM release r
         WHERE r.release_group IN :rg_ids AND r.status = :official
         """,
@@ -280,6 +280,7 @@ async def fetch_tracks(session: AsyncSession, medium_ids: list[int]) -> list[dic
                rec.name         AS rec_name,
                rec.length       AS rec_length,
                rec.artist_credit AS rec_artist_credit,
+               rec.comment      AS rec_comment,
                rec.video        AS rec_video
         FROM track t
         JOIN recording rec ON rec.id = t.recording

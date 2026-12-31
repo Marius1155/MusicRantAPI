@@ -84,6 +84,9 @@ class ConversationParticipant(Base):
     cleared_up_to_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
     joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # set with left_at when an admin removed them (not when they left): the group stays in
+    # their inbox, readable up to this message id
+    removed_up_to_message_id: Mapped[int | None] = mapped_column(Integer, default=None)
 
 
 class Message(Base):

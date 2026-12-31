@@ -97,6 +97,7 @@ def _run_forward(monkeypatch, sources, message_ids, note=None, targets=(10, 11))
 
     monkeypatch.setattr(api.svc, "send_message", fake_send)
     monkeypatch.setattr(api.svc, "require_member", noop)
+    monkeypatch.setattr(api.svc, "require_reader", noop)
     monkeypatch.setattr(api, "dispatch_message", noop)
     monkeypatch.setattr(api, "_forward_targets", targets_of)
     asyncio.run(api._forward(_ForwardSession(sources), SimpleNamespace(id=7), message_ids, list(targets), note))

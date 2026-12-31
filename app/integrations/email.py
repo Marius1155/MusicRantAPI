@@ -5,12 +5,16 @@ provider configured we just log the message, so signup works in local dev.
 """
 from __future__ import annotations
 
+import base64
 import logging
+from functools import lru_cache
+from pathlib import Path
 
 import httpx
 
 from app.core.config import settings
 from app.integrations.email_templates import (
+    EMAIL_HEADER_CID,
     security_alert_email,
     staff_alert_email,
     trial_ending_email,
@@ -21,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 _RESEND_ENDPOINT = "https://api.resend.com/emails"
 _SENDGRID_ENDPOINT = "https://api.sendgrid.com/v3/mail/send"
+
+
+_HEADER_IMAGE = Path(__file__).resolve().parent.parent / "assets" / "email_header.jpg"
+
+
+@lru_cache(maxsize=1)
+def _header_image() -> str:
+    """The header image as base64, sent inside every email so nothing loads from the web."""
+    return base64.b64encode(_HEADER_IMAGE.read_bytes()).decode()
 
 
 class EmailSendError(Exception):
@@ -74,6 +87,11 @@ async def _send_resend(to_email: str, subject: str, html: str, text: str) -> Non
         "subject": subject,
         "html": html,
         "text": text,
+        "attachments": [{
+            "filename": _HEADER_IMAGE.name,
+            "content": _header_image(),
+            "content_id": EMAIL_HEADER_CID,
+        }],
     }
     headers = {"Authorization": f"Bearer {settings.RESEND_API_KEY}"}
     try:
@@ -99,6 +117,13 @@ async def _send_sendgrid(to_email: str, subject: str, html: str, text: str) -> N
             {"type": "text/plain", "value": text},
             {"type": "text/html", "value": html},
         ],
+        "attachments": [{
+            "filename": _HEADER_IMAGE.name,
+            "content": _header_image(),
+            "type": "image/jpeg",
+            "disposition": "inline",
+            "content_id": EMAIL_HEADER_CID,
+        }],
     }
     headers = {"Authorization": f"Bearer {settings.SENDGRID_API_KEY}"}
     async with httpx.AsyncClient(timeout=15.0) as client:

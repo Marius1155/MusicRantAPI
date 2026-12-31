@@ -85,7 +85,8 @@ from app.services.devices import (
 )
 from app.models.mixins import build_search_text
 from app.models.user import SubscriptionTier, User, UserRole
-from app.services import moderation
+from app.services import moderation, reserved_usernames
+from app.utils.age import MIN_AGE, TOO_YOUNG, age_on
 from app.schemas.auth import (
     USERNAME_MAX,
     USERNAME_MIN,
@@ -103,6 +104,7 @@ from app.schemas.auth import (
     SocialAuthRequest,
     TokenResponse,
     UserResponse,
+    UsernameAvailabilityResponse,
     VerifyEmailRequest,
 )
 from app.schemas.auth import (
@@ -386,11 +388,11 @@ def _auto_username_base(identity: SocialIdentity) -> str:
 
 
 async def _unique_username(db: AsyncSession, base: str) -> str:
-    if not await _username_taken(db, base):
+    if not await _username_taken(db, base) and not await reserved_usernames.is_held(db, base):
         return base
     for _ in range(20):
         candidate = f"{base}{secrets.randbelow(10000):04d}"[:USERNAME_MAX]
-        if not await _username_taken(db, candidate):
+        if not await _username_taken(db, candidate) and not await reserved_usernames.is_held(db, candidate):
             return candidate
     return f"user{secrets.randbelow(10_000_000):07d}"
 
@@ -417,6 +419,8 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please sign up with a permanent email address.",
         )
+    if age_on(data.date_of_birth) < MIN_AGE:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TOO_YOUNG)
     existing = await _get_user_by_email(db, data.email)
     if existing is not None:
         if existing.is_verified:
@@ -431,6 +435,7 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists.",
             )
+        claim = await reserved_usernames.check_claim(db, data.username, data.claim_password)
         # unverified account exists: let them resume signup with new details
         if existing.username.lower() != data.username.lower() and await _username_taken(
             db, data.username
@@ -441,8 +446,10 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             )
         existing.username = data.username
         existing.display_name = data.display_name
+        existing.date_of_birth = data.date_of_birth
         existing.hashed_password = await hash_password_async(data.password)
         existing.search_text = _user_search_text(existing)
+        await reserved_usernames.hold_claim(db, existing, claim)
         try:
             await db.commit()
         except IntegrityError:
@@ -457,6 +464,7 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
             email=data.email,
         )
 
+    claim = await reserved_usernames.check_claim(db, data.username, data.claim_password)
     if await _username_taken(db, data.username):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -469,10 +477,14 @@ async def signup(request: Request, data: SignupRequest, db: AsyncSession = Depen
         display_name=data.display_name,
         hashed_password=await hash_password_async(data.password),
         is_verified=False,
+        date_of_birth=data.date_of_birth,
     )
     user.search_text = _user_search_text(user)
     db.add(user)
     try:
+        if claim is not None:
+            await db.flush()  # assigns user.id
+            claim.claimed_by_id = user.id
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -533,6 +545,7 @@ async def verify_email(data: VerifyEmailRequest, db: AsyncSession = Depends(get_
 
     await clear_verification_code(data.email)
     user.is_verified = True
+    await reserved_usernames.finish_held_claims(db, user)
     await db.commit()
     # Verification, not signup, is when a profile becomes findable - is_indexable_user
     # requires is_verified so a signup flood can't fill search with junk profiles.
@@ -641,6 +654,7 @@ async def _social_login(
                     detail="An account with this email already exists. Log in with your password.",
                 )
             _link_provider(user, identity)
+            await reserved_usernames.finish_held_claims(db, user)
             await db.commit()
 
     # 3) Brand-new account.
@@ -673,6 +687,7 @@ async def _social_login(
             if existing is None or not identity.email_verified:
                 raise
             _link_provider(existing, identity)
+            await reserved_usernames.finish_held_claims(db, existing)
             await db.commit()
             user = existing
 
@@ -784,15 +799,18 @@ async def change_password(
 
 @router.get(
     "/check-username",
-    response_model=AvailabilityResponse,
+    response_model=UsernameAvailabilityResponse,
     dependencies=[Depends(rate_limit(30, 60, "checkuser"))],
 )
 async def check_username(username: str, db: AsyncSession = Depends(get_db)):
     try:
         username = normalize_username(username)
     except ValueError:
-        return AvailabilityResponse(available=False)
-    return AvailabilityResponse(available=not await _username_taken(db, username))
+        return UsernameAvailabilityResponse(available=False)
+    if await reserved_usernames.find(db, username) is not None:
+        return UsernameAvailabilityResponse(available=False, reserved=True)
+    free = username.lower() not in reserved_usernames.PROTECTED_USERNAMES
+    return UsernameAvailabilityResponse(available=free and not await _username_taken(db, username))
 
 
 @router.get(

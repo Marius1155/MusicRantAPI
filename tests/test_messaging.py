@@ -261,7 +261,7 @@ def test_is_muted_respects_timed_mutes():
 
 
 def test_clear_for_hides_history_so_far():
-    p = SimpleNamespace(cleared_up_to_message_id=None, unread_count=4)
+    p = SimpleNamespace(cleared_up_to_message_id=None, removed_up_to_message_id=None, unread_count=4)
     assert str(visible_to(p)) == "true"
     clear_for(p, SimpleNamespace(latest_message_id=120))
     assert p.cleared_up_to_message_id == 120 and p.unread_count == 0

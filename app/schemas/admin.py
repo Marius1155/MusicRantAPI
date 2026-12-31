@@ -7,6 +7,7 @@ from app.core.security import validate_password_strength
 
 from app.models.social import ReportStatus
 from app.models.user import SubscriptionStatus, SubscriptionTier, UserRole
+from app.schemas.auth import _normalize_username
 from app.services.moderation import SUSPENSION_DURATIONS
 
 SuspensionDuration = Literal["24h", "3d", "7d", "30d", "permanent"]
@@ -103,6 +104,35 @@ class AdminPasswordResetRequest(BaseModel):
 class AdminPasswordResetResponse(BaseModel):
     """The password now set, shown to the admin once (it isn't stored anywhere readable)."""
     password: str
+
+
+class ReserveUsernameRequest(BaseModel):
+    username: str
+
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, v: str) -> str:
+        return _normalize_username(v.strip().removeprefix("@"))
+
+
+class ReservedUsernameResponse(BaseModel):
+    id: int
+    username: str
+    # only for the person who reserved it and for superusers; null = not yours to see
+    password: str | None
+    reserved_by_id: int | None
+    reserved_by_username: str | None
+    # someone signed up with it but hasn't confirmed their email yet
+    pending: bool
+    can_release: bool
+    created_at: datetime
+
+
+class ReservedUsernameListResponse(BaseModel):
+    items: list[ReservedUsernameResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 class AdminActionResponse(BaseModel):

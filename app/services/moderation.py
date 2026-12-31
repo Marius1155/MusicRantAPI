@@ -76,7 +76,7 @@ async def usernames(db: AsyncSession, ids) -> dict[int, str]:
 
 def log_action(
     db: AsyncSession,
-    admin_id: int,
+    admin_id: int | None,
     action: str,
     target_type: str,
     target_id: int,

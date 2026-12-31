@@ -250,9 +250,11 @@ async def bulk_approve_merges(
     approved = failed = 0
     for request in rows:
         try:
-            await merge_songs(db, request, reviewer_id=staff.id)
+            result = await merge_songs(db, request, reviewer_id=staff.id)
             await db.commit()
             approved += 1
+            # As in approve_merge: the merged-away song has to leave the search index too.
+            search_tasks.enqueue_song_merge_sync(result["winner_id"], result["loser_id"])
         except Exception as exc:
             await db.rollback()
             failed += 1

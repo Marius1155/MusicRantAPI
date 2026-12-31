@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import _safe_security_email, require_staff
+from app.api.auth import _safe_security_email, _username_taken, require_staff
 from app.core.ratelimit import rate_limit
 from app.core.security import hash_password_async
 from app.core.database import get_db
@@ -20,7 +21,7 @@ from app.services.sessions import end_all_sessions
 from app.models.media import Cover, CoverStatus
 from app.models.moderation import AdminAction
 from app.models.social import MergeStatus, Report, ReportStatus, SongMergeRequest
-from app.models.user import SubscriptionStatus, User, UserRole
+from app.models.user import ReservedUsername, SubscriptionStatus, User, UserRole
 from app.schemas.admin import (
     AdminActionListResponse,
     AdminActionResponse,
@@ -30,10 +31,13 @@ from app.schemas.admin import (
     AdminUserListResponse,
     AdminUserResponse,
     CloseAccountRequest,
+    ReservedUsernameListResponse,
+    ReservedUsernameResponse,
+    ReserveUsernameRequest,
     RoleChangeRequest,
     SuspendRequest,
 )
-from app.services import moderation
+from app.services import moderation, reserved_usernames
 from app.services.devices import remove_all_devices
 from app.workers import search_tasks
 from app.workers.notification_tasks import enqueue_push
@@ -376,6 +380,97 @@ async def reset_user_password(
         "devices. If you didn't ask for this, reply to this email.",
     )
     return AdminPasswordResetResponse(password=password)
+
+
+# Reserved usernames
+
+def _may_manage(admin: User, row: ReservedUsername) -> bool:
+    """Whether [admin] may see this reservation's password and release it."""
+    return admin.role == UserRole.SUPERUSER or row.reserved_by_id == admin.id
+
+
+def _reserved_row(row: ReservedUsername, admin: User, names: dict[int, str]) -> ReservedUsernameResponse:
+    mine = _may_manage(admin, row)
+    return ReservedUsernameResponse(
+        id=row.id, username=row.username,
+        password=reserved_usernames.unseal(row.password_sealed) if mine else None,
+        reserved_by_id=row.reserved_by_id, reserved_by_username=names.get(row.reserved_by_id),
+        pending=row.claimed_by_id is not None, can_release=mine, created_at=row.created_at,
+    )
+
+
+@router.get("/admin/reserved-usernames", response_model=ReservedUsernameListResponse)
+async def list_reserved_usernames(
+    q: str | None = Query(None, min_length=1, max_length=50),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reserved and not claimed yet, newest first. Passwords only on the rows [admin] may see."""
+    where = []
+    if q:
+        prefix = q.strip().removeprefix("@").lower()
+        where.append(func.lower(ReservedUsername.username).startswith(prefix, autoescape=True))
+    total = await db.scalar(select(func.count()).select_from(ReservedUsername).where(*where)) or 0
+    rows = (await db.scalars(
+        select(ReservedUsername).where(*where).order_by(ReservedUsername.id.desc())
+        .limit(limit).offset(offset)
+    )).all()
+    names = await moderation.usernames(db, {r.reserved_by_id for r in rows})
+    return ReservedUsernameListResponse(
+        items=[_reserved_row(r, admin, names) for r in rows], total=total, limit=limit, offset=offset,
+    )
+
+
+@router.post("/admin/reserved-usernames", response_model=ReservedUsernameResponse,
+             status_code=status.HTTP_201_CREATED)
+async def reserve_username(
+    body: ReserveUsernameRequest,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Hold a free username. The generated password is what claims it at sign-up."""
+    name = body.username
+    if name.lower() in reserved_usernames.PROTECTED_USERNAMES and admin.role != UserRole.SUPERUSER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a superuser can reserve that username.")
+    taken = HTTPException(status.HTTP_409_CONFLICT, "That username is already taken.")
+    already = HTTPException(status.HTTP_409_CONFLICT, "That username is already reserved.")
+    if await reserved_usernames.find(db, name) is not None:
+        raise already
+    if await _username_taken(db, name):
+        raise taken
+    row = ReservedUsername(
+        username=name, password_sealed=reserved_usernames.seal(reserved_usernames.new_password()),
+        reserved_by_id=admin.id,
+    )
+    db.add(row)
+    try:
+        await db.flush()
+        moderation.log_action(db, admin.id, "username.reserve", "reserved_usernames", row.id, f"@{name}")
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise already
+    await db.refresh(row)
+    return _reserved_row(row, admin, {admin.id: admin.username})
+
+
+@router.delete("/admin/reserved-usernames/{reservation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def release_username(
+    reservation_id: int,
+    admin: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stop holding it: anyone can take the name again."""
+    row = await db.get(ReservedUsername, reservation_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That username isn't reserved any more.")
+    if not _may_manage(admin, row):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only whoever reserved it, or a superuser, can release it.")
+    moderation.log_action(db, admin.id, "username.release", "reserved_usernames", row.id, f"@{row.username}")
+    await db.delete(row)
+    await db.commit()
 
 
 # Audit log

@@ -48,7 +48,9 @@ async def create_report(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Reported object not found.")
     # you can only report a message in a conversation you're part of
     if body.content_type == "messages":
-        if await messaging_svc.get_participant(db, target.conversation_id, current_user.id) is None:
+        try:  # someone removed from a group can still report what they were sent there
+            await messaging_svc.require_reader(db, target.conversation_id, current_user.id, target.id)
+        except HTTPException:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't report this message.")
 
     # one open report per (reporter, target)

@@ -219,6 +219,8 @@ class ConversationSummary(Colors12):
     muted_until: datetime | None = None
     accepted: bool
     role: str
+    # An admin removed the viewer: read-only, with the history up to their removal.
+    removed: bool = False
 
 
 class ConversationsResponse(BaseModel):

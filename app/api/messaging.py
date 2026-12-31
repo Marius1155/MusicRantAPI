@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -175,22 +175,27 @@ async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
         .where(other.conversation_id == Conversation.id, other.user_id != user_id)
         .exists()
     )
+    member = and_(ConversationParticipant.left_at.is_(None),
+                  ConversationParticipant.accepted.is_(not requests))
+    removed = ConversationParticipant.removed_up_to_message_id.is_not(None)
+    # A group you were removed from stays where it was when that happened.
+    activity = case((removed, ConversationParticipant.left_at), else_=Conversation.last_activity_at)
     where = [
         ConversationParticipant.user_id == user_id,
-        ConversationParticipant.left_at.is_(None),
-        ConversationParticipant.accepted.is_(not requests),
+        member if requests else or_(member, removed),
         or_(Conversation.is_group.is_(True), ~blocked_dm),
         # deleted-for-you chats stay hidden until something new arrives
         or_(
             ConversationParticipant.cleared_up_to_message_id.is_(None),
-            Conversation.latest_message_id > ConversationParticipant.cleared_up_to_message_id,
+            case((removed, ConversationParticipant.removed_up_to_message_id),
+                 else_=Conversation.latest_message_id) > ConversationParticipant.cleared_up_to_message_id,
         ),
     ]
     stmt = (
         select(ConversationParticipant, Conversation)
         .join(Conversation, Conversation.id == ConversationParticipant.conversation_id)
         .where(*where)
-        .order_by(Conversation.last_activity_at.desc().nullslast(), Conversation.id.desc())
+        .order_by(activity.desc().nullslast(), Conversation.id.desc())
         .limit(limit + 1)
     )
     if cursor:
@@ -198,12 +203,12 @@ async def _list_conversations(db, user_id, *, requests: bool, cursor, limit):
             before = datetime.fromisoformat(cursor)
         except ValueError:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Bad cursor.")
-        stmt = stmt.where(Conversation.last_activity_at < before)
+        stmt = stmt.where(activity < before)
     rows = (await db.execute(stmt)).all()
     has_more = len(rows) > limit
     rows = rows[:limit]
     items = await ser.serialize_conversations(db, [(p, c) for p, c in rows], user_id)
-    last = rows[-1][1].last_activity_at if rows and has_more else None
+    last = items[-1]["last_activity_at"] if items and has_more else None
     return items, (last.isoformat() if last else None)
 
 
@@ -277,21 +282,30 @@ async def _announce_membership(db: AsyncSession, conv: Conversation, actor: User
 # Detail
 
 async def _conversation_detail(db: AsyncSession, conv: Conversation, viewer_id: int) -> ConversationDetail:
-    mine = await svc.require_member(db, conv.id, viewer_id)
+    mine = await svc.require_reader(db, conv.id, viewer_id)
+    cutoff = mine.removed_up_to_message_id
+    # Someone who was removed sees the members as they were then, not who came or went since.
+    present = ConversationParticipant.left_at.is_(None) if cutoff is None else and_(
+        ConversationParticipant.joined_at <= mine.left_at,
+        or_(ConversationParticipant.left_at.is_(None), ConversationParticipant.left_at >= mine.left_at),
+    )
+
+    def mark(up_to: int | None) -> int | None:
+        return up_to if cutoff is None or up_to is None else min(up_to, cutoff)
+
     summary = (await ser.serialize_conversations(db, [(mine, conv)], viewer_id))[0]
     rows = (await db.execute(
         select(ConversationParticipant, User)
         .join(User, User.id == ConversationParticipant.user_id)
-        .where(ConversationParticipant.conversation_id == conv.id,
-               ConversationParticipant.left_at.is_(None))
+        .where(ConversationParticipant.conversation_id == conv.id, present)
     )).all()
     participants = [
         ParticipantOut(
             user=UserMini(id=u.id, username=u.username, display_name=u.display_name,
                           profile_picture=u.profile_picture, subscription_tier=u.subscription_tier),
             role=p.role.value, accepted=p.accepted,
-            last_read_message_id=p.last_read_message_id,
-            last_delivered_message_id=p.last_delivered_message_id,
+            last_read_message_id=mark(p.last_read_message_id),
+            last_delivered_message_id=mark(p.last_delivered_message_id),
         )
         for p, u in rows
     ]
@@ -334,7 +348,11 @@ async def delete_conversation(
     conv = await db.get(Conversation, conv_id)
     if conv is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
-    p = await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_reader(db, conv_id, current_user.id)
+    if p.removed_up_to_message_id is not None:  # already out: just drop the kept history
+        p.removed_up_to_message_id = None
+        await db.commit()
+        return
     svc.clear_for(p, conv)
     await db.commit()
     if conv.is_group:
@@ -375,7 +393,7 @@ async def message_history(
     db: AsyncSession = Depends(get_db),
 ):
     """Most-recent-first page of messages; pass the last item's id as cursor to load older."""
-    p = await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_reader(db, conv_id, current_user.id)
     stmt = (
         select(Message).where(Message.conversation_id == conv_id, svc.visible_to(p))
         .order_by(Message.id.desc()).limit(limit + 1)
@@ -406,7 +424,7 @@ async def conversation_media(
     message keeps its row but loses its media, so those are filtered out rather than shown as
     gaps in the grid.
     """
-    p = await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_reader(db, conv_id, current_user.id)
     stmt = (
         select(Message).where(
             Message.conversation_id == conv_id,
@@ -438,7 +456,7 @@ async def view_limited_media(
     message = await db.get(Message, message_id)
     if message is None or message.is_deleted or message.view_limit is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
-    await svc.require_member(db, message.conversation_id, current_user.id)
+    await svc.require_reader(db, message.conversation_id, current_user.id, message.id)
     if message.sender_id == current_user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You can't reopen media you sent to be viewed once.")
     views_left = await svc.use_view(db, message, current_user.id)
@@ -469,7 +487,7 @@ async def conversation_links(
     Matching is done in SQL so paging stays honest: filtering after the fetch would return
     short pages whenever a batch happened to contain no links.
     """
-    p = await svc.require_member(db, conv_id, current_user.id)
+    p = await svc.require_reader(db, conv_id, current_user.id)
     stmt = (
         select(Message).where(
             Message.conversation_id == conv_id,
@@ -675,12 +693,27 @@ async def remove_member(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
     if user_id != current_user.id:  # removing someone else requires admin; leaving doesn't
         await _require_admin(db, conv, current_user.id)
+    target = await svc.require_member(db, conv_id, user_id)
     heir = await svc.remove_member(db, conv_id, user_id)
-    await db.commit()
-    if user_id == current_user.id:
-        await _post_system(db, conv, current_user, "left")
+    if user_id != current_user.id and target.accepted:
+        # They keep the group, read-only, up to and including this line; so it is saved with
+        # the removal rather than after it.
+        line = await svc.add_system_message(db, conv, current_user, "removed", [user_id])
+        target.removed_up_to_message_id = line.id
+        target.unread_count = 0
+        await db.commit()
+        await db.refresh(line)
+        await dispatch_message(db, conv, current_user, line, push=False)
+        try:  # deliver only reaches members, and their open chat has to change too
+            await realtime.publish(user_id, {"type": realtime.EV_CONVERSATION_UPDATE,
+                                             "conversation_id": conv.id})
+        except Exception:
+            logger.warning("removal notify failed for user %s", user_id, exc_info=True)
     else:
-        await _post_system(db, conv, current_user, "removed", [user_id])
+        await db.commit()
+        # A cancelled invite: they never joined, so there is no history to keep.
+        await _post_system(db, conv, current_user, *(
+            ("left",) if user_id == current_user.id else ("removed", [user_id])))
     if heir is not None:
         heir_user = await db.get(User, heir)
         if heir_user is not None:
@@ -935,8 +968,8 @@ async def _forward(db: AsyncSession, user: User, message_ids: list[int], convers
         source = await db.get(Message, mid)
         if source is None or source.is_deleted:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
-        # You may only forward out of a conversation you are in.
-        await svc.require_member(db, source.conversation_id, user.id)
+        # You may only forward what you can read.
+        await svc.require_reader(db, source.conversation_id, user.id, source.id)
         if source.message_type not in FORWARDABLE_TYPES or source.view_limit is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That message can't be forwarded.")
         sources.append(source)

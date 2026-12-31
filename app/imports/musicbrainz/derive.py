@@ -34,7 +34,13 @@ from app.imports.musicbrainz.importers import (
     upsert_song_artists,
 )
 from app.imports.musicbrainz.links import classify_artist_links, classify_music_links
-from app.imports.musicbrainz.release_selector import ReleaseCandidate, select_best_release
+from app.imports.musicbrainz.release_selector import (
+    ReleaseCandidate,
+    is_alternate_edition,
+    select_best_release,
+    standard_recordings,
+    with_standard_recordings,
+)
 from app.models.mixins import build_search_text
 from app.models.music import Project, Song
 from app.models.tasks import ImportTaskStatus, ImportTaskType, UnresolvedImportTask
@@ -182,7 +188,8 @@ async def _record_project_write_failure(rg_mbids: list[str], exc: Exception) -> 
 
 
 
-async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: list[str]) -> None:
+async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: list[str],
+                                   swapped: dict[str, str] | None = None) -> None:
     """Move our rows onto the MBIDs MusicBrainz merged them into, before anything upserts.
 
     When MB merges two entities the loser's MBID becomes a redirect row. Our catalog still
@@ -196,9 +203,12 @@ async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: lis
     we already have, which keeps its id, its reviews and its history. It also repairs damage
     that already exists: the dead MBID never appears in a changed set, but the winner does,
     and deriving the winner drags our stale row forward.
+
+    [swapped] is the same for recordings we replaced ourselves (a Dolby Atmos mix by the normal
+    recording): a song imported from the Atmos edition becomes the normal one, reviews and all.
     """
     rg_redirects = await mq.fetch_release_group_redirects(mdb, rg_mbids)
-    rec_redirects = await mq.fetch_recording_redirects(mdb, recording_gids)
+    rec_redirects = {**(swapped or {}), **await mq.fetch_recording_redirects(mdb, recording_gids)}
     if not rg_redirects and not rec_redirects:
         return
 
@@ -246,7 +256,7 @@ async def _repoint_merged_entities(mdb, rg_mbids: list[str], recording_gids: lis
                     .values(musicbrainz_id=new)
                 )
                 if res.rowcount:
-                    logger.info("re-pointed song %s -> %s (MusicBrainz merge)", old, new)
+                    logger.info("re-pointed song %s -> %s", old, new)
 
 
 async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
@@ -328,12 +338,32 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                 "name": t["rec_name"],
                 "length": t["rec_length"],
                 "artist_credit": t["rec_artist_credit"],
+                "comment": t["rec_comment"],
             })
 
         # Best release per group.
         releases_by_rg: dict[int, list[dict]] = defaultdict(list)
         for r in releases:
             releases_by_rg[r["release_group"]].append(r)
+
+        # One song per song: where an album's editions hold both a normal and a Dolby Atmos /
+        # 360 / clean recording of a track, every edition uses the normal one.
+        swapped: dict[str, str] = {}
+        for rel_list in releases_by_rg.values():
+            rel_ids = [r["id"] for r in rel_list]
+            standard = standard_recordings({
+                t["recording"]: recording_detail[t["recording"]]
+                for rel_id in rel_ids for t in valid_tracks_by_release.get(rel_id, [])
+            })
+            if not standard:
+                continue
+            for rel_id in rel_ids:
+                before = valid_tracks_by_release.get(rel_id, [])
+                after = with_standard_recordings(before, standard)
+                valid_tracks_by_release[rel_id] = after
+                expected_by_release[rel_id] -= len(before) - len(after)
+            swapped.update({recording_detail[a]["gid"]: recording_detail[b]["gid"]
+                            for a, b in standard.items()})
 
         chosen: dict[int, dict] = {}
         for rg_id, rel_list in releases_by_rg.items():
@@ -345,6 +375,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
                     artist_credit_id=r["artist_credit"],
                     date_year=y, date_month=m, date_day=d,
                     valid_track_count=len(valid_tracks_by_release.get(r["id"], [])),
+                    is_alternate=is_alternate_edition(r["comment"]),
                 ))
             best = select_best_release(candidates)
             if best is not None and best.valid_track_count > 0:
@@ -374,6 +405,7 @@ async def derive_release_groups(rg_mbids: list[str]) -> DeriveResult:
             mdb,
             [rg["gid"] for rg in rgs],
             [recording_detail[r]["gid"] for r in recording_ids if r in recording_detail],
+            swapped,
         )
 
         # canonical ISRC = lexicographically smallest; keep the full set for Apple lookups

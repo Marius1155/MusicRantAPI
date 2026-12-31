@@ -1,20 +1,14 @@
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.core.security import validate_password_strength
 from app.models.user import SubscriptionTier, UserRole
+from app.utils.age import check_birthdate
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 USERNAME_MIN, USERNAME_MAX = 3, 30
-
-# Handles we never let users take (routing collisions / impersonation).
-_RESERVED_USERNAMES = frozenset(
-    {"admin", "administrator", "root", "support", "help", "api", "me",
-     "musicrant", "stars", "official", "moderator", "mod", "system", "null"}
-)
-
 
 def _normalize_username(value: str) -> str:
     value = value.strip()
@@ -22,8 +16,6 @@ def _normalize_username(value: str) -> str:
         raise ValueError(f"Username must be {USERNAME_MIN}-{USERNAME_MAX} characters.")
     if not USERNAME_RE.match(value):
         raise ValueError("Username may only contain letters, numbers, '_' and '.'.")
-    if value.lower() in _RESERVED_USERNAMES:
-        raise ValueError("That username is reserved.")
     return value
 
 
@@ -51,6 +43,9 @@ class SignupRequest(BaseModel):
     password: str
     password_confirm: str
     display_name: str | None = None  # optional
+    date_of_birth: date
+    # the reservation's password, when `username` is one staff reserved
+    claim_password: str | None = Field(default=None, max_length=64)
     # hCaptcha solve. Optional in the schema so the field can ship before the client does;
     # the endpoint rejects a missing token whenever HCAPTCHA_SECRET is configured.
     captcha_token: str | None = None
@@ -69,6 +64,11 @@ class SignupRequest(BaseModel):
     @classmethod
     def _check_display_name(cls, v: str | None) -> str | None:
         return _normalize_display_name(v)
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def _check_birthdate(cls, v: date) -> date:
+        return check_birthdate(v)
 
     @model_validator(mode="after")
     def _check_passwords(self):
@@ -206,6 +206,11 @@ class AvailabilityResponse(BaseModel):
     available: bool
 
 
+class UsernameAvailabilityResponse(AvailabilityResponse):
+    # held for someone: it can be taken with the reservation's password
+    reserved: bool = False
+
+
 # Responses
 
 class TokenResponse(BaseModel):
@@ -233,3 +238,7 @@ class UserResponse(BaseModel):
     subscription_tier: SubscriptionTier
     role: UserRole
     created_at: datetime
+    # the app asks for a date of birth before anything else (Google/Apple and older accounts)
+    needs_birthdate: bool
+    # under 18: the app must ask for non-personalized ads
+    limit_ads: bool

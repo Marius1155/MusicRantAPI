@@ -18,6 +18,10 @@ from app.services.share import hydrate_shared
 from app.utils.colors import COLOR_FIELDS
 
 
+# Inbox preview of a group the viewer was removed from.
+REMOVED_PREVIEW = "You were removed from this group"
+
+
 def _reply_preview(reply: Message | None) -> dict | None:
     if reply is None:
         return None
@@ -140,6 +144,8 @@ async def serialize_conversations(
             counts[cid] = n
     out = []
     for me, c in rows:
+        # Removed by an admin: nothing about the group after that point.
+        removed = me.removed_up_to_message_id is not None
         other = others.get(c.id) if not c.is_group else None
         # Group bubbles are themed by the group picture's colors (on the conversation);
         # DM bubbles by the other user's effective palette.
@@ -155,14 +161,14 @@ async def serialize_conversations(
             "picture": c.picture,
             **colors,
             "other_user": _user_mini(other) if not c.is_group else None,
-            "member_count": counts.get(c.id) if c.is_group else 2,
-            "latest_message_id": c.latest_message_id,
-            "latest_message_text": c.latest_message_text,
-            "latest_message_sender_id": c.latest_message_sender_id,
-            "latest_message_time": c.latest_message_time,
-            "last_activity_at": c.last_activity_at,
+            "member_count": (None if removed else counts.get(c.id)) if c.is_group else 2,
+            "latest_message_id": me.removed_up_to_message_id if removed else c.latest_message_id,
+            "latest_message_text": REMOVED_PREVIEW if removed else c.latest_message_text,
+            "latest_message_sender_id": None if removed else c.latest_message_sender_id,
+            "latest_message_time": me.left_at if removed else c.latest_message_time,
+            "last_activity_at": me.left_at if removed else c.last_activity_at,
             "unread_count": me.unread_count, "muted": is_muted(me),
             "muted_until": me.muted_until if is_muted(me) else None,
-            "accepted": me.accepted, "role": me.role.value,
+            "accepted": me.accepted, "role": me.role.value, "removed": removed,
         })
     return out

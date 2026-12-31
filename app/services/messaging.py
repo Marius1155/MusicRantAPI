@@ -12,7 +12,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, or_, select, true, update
+from sqlalchemy import and_, delete, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,10 +49,14 @@ def clear_for(p: ConversationParticipant, conv: Conversation) -> None:
 
 
 def visible_to(p: ConversationParticipant):
-    """Filter for the messages this participant hasn't cleared."""
-    if p.cleared_up_to_message_id is None:
-        return true()
-    return Message.id > p.cleared_up_to_message_id
+    """Filter for the messages this participant may read: not cleared, and for someone who was
+    removed from the group, nothing after that."""
+    bounds = []
+    if p.cleared_up_to_message_id is not None:
+        bounds.append(Message.id > p.cleared_up_to_message_id)
+    if p.removed_up_to_message_id is not None:
+        bounds.append(Message.id <= p.removed_up_to_message_id)
+    return and_(*bounds) if bounds else true()
 
 
 async def get_participant(db: AsyncSession, conv_id: int, user_id: int) -> ConversationParticipant | None:
@@ -69,6 +73,26 @@ async def require_member(db: AsyncSession, conv_id: int, user_id: int) -> Conver
     p = await get_participant(db, conv_id, user_id)
     if p is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    return p
+
+
+async def require_reader(db: AsyncSession, conv_id: int, user_id: int,
+                         message_id: int | None = None) -> ConversationParticipant:
+    """A member, or someone an admin removed, who can still read the history up to then.
+    [message_id] also checks that this message is part of what they can read."""
+    p = await db.scalar(
+        select(ConversationParticipant).where(
+            ConversationParticipant.conversation_id == conv_id,
+            ConversationParticipant.user_id == user_id,
+            or_(ConversationParticipant.left_at.is_(None),
+                ConversationParticipant.removed_up_to_message_id.is_not(None)),
+        )
+    )
+    if p is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.")
+    if (message_id is not None and p.removed_up_to_message_id is not None
+            and message_id > p.removed_up_to_message_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found.")
     return p
 
 
@@ -254,6 +278,7 @@ async def add_members(db: AsyncSession, conv: Conversation, actor: User, user_id
                                 f"A group can have at most {settings.MAX_GROUP_PARTICIPANTS} members.")
         if existing is not None:  # rejoining
             existing.left_at = None
+            existing.removed_up_to_message_id = None
             existing.role = ParticipantRole.MEMBER
             existing.accepted = not invited
         else:

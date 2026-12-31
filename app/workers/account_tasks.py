@@ -94,6 +94,7 @@ async def _purge_deleted_accounts() -> None:
             user.email = f"deleted_{user.id}@deleted.invalid"
             user.username = f"deleted_{user.id}"
             user.display_name = None
+            user.date_of_birth = None
             user.hashed_password = None
             user.google_sub = None
             user.apple_sub = None

@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -64,6 +64,7 @@ from app.schemas.profile import (
     ProfileRepliesResponse,
     ProfileResponse,
     PublicProfileResponse,
+    SetBirthdateRequest,
     SetFavoritesRequest,
     UpdateProfileRequest,
     ConfirmImageRequest,
@@ -74,13 +75,14 @@ from app.schemas.profile import (
     VerifyEmailChangeRequest,
 )
 from app.services import favorites as favorites_svc
-from app.services import media_uploads
+from app.services import media_uploads, reserved_usernames
 from app.services.profile_design import validate_design
 from app.services.notifications import get_or_create_settings
 from app.services.profile_colors import (
     COMPANION_FIELDS, build_custom_palette, effective_theme_colors,
 )
 from app.services.relationships import follows, is_blocked_either, is_muting
+from app.utils.age import MIN_AGE, TOO_YOUNG, age_on
 from app.utils.colors import COLOR_FIELDS
 from app.workers import search_tasks
 
@@ -126,12 +128,40 @@ async def update_my_profile(
     return current_user
 
 
-@router.patch("/me/username", response_model=ProfileResponse)
+@router.put(
+    "/me/birthdate",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit(10, 3600, "birthdate"))],
+)
+async def set_birthdate(
+    data: SetBirthdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Set once, for accounts made without one (Google/Apple, or from before it was asked).
+
+    Too young: nothing is stored, and an account made in the last day is deleted on the spot.
+    An older one is left alone, since a mistyped year must not erase someone's reviews."""
+    if current_user.date_of_birth is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Your date of birth is already set.")
+    if age_on(data.date_of_birth) < MIN_AGE:
+        if datetime.now(timezone.utc) - current_user.created_at < timedelta(days=1):
+            await _delete_now(db, current_user)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, TOO_YOUNG)
+    current_user.date_of_birth = data.date_of_birth
+    await db.commit()
+
+
+@router.patch("/me/username", response_model=ProfileResponse,
+              dependencies=[Depends(rate_limit(10, 300, "username"))])
 async def change_username(
     data: ChangeUsernameRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    claim = None
+    if data.username.lower() != current_user.username.lower():
+        claim = await reserved_usernames.check_claim(db, data.username, data.claim_password)
     if data.username.lower() != current_user.username.lower() and await _username_taken(
         db, data.username
     ):
@@ -140,6 +170,8 @@ async def change_username(
         )
     current_user.username = data.username
     current_user.search_text = _user_search_text(current_user)
+    if claim is not None:
+        await reserved_usernames.finish_claim(db, current_user, claim)
     try:
         await db.commit()
     except IntegrityError:
@@ -431,10 +463,15 @@ async def delete_account(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Type your username exactly to confirm.",
         )
-    user_id = current_user.id
+    await _delete_now(db, current_user)
+    return {"message": "Account deleted."}
+
+
+async def _delete_now(db: AsyncSession, user: User) -> None:
+    user_id = user.id
     # Unusable from this moment, whatever happens below.
-    current_user.is_active = False
-    current_user.deleted_at = datetime.now(timezone.utc)
+    user.is_active = False
+    user.deleted_at = datetime.now(timezone.utc)
     await db.commit()
     search_tasks.enqueue_user_sync(user_id)
     await end_all_sessions(db, user_id)
@@ -446,7 +483,6 @@ async def delete_account(
         logger.exception("inline account deletion failed for %s; queued", user_id)
         await db.rollback()
         account_tasks.enqueue_account_deletion(user_id)
-    return {"message": "Account deleted."}
 
 
 # Devices / sessions (multi-device + push tokens)

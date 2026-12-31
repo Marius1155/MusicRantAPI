@@ -1,13 +1,14 @@
 import enum
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func, text
+from sqlalchemy import Boolean, Column, Date, DateTime, Enum as SQLEnum, Float, ForeignKey, Index, Integer, String, Table, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy import event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 from app.models.mixins import SearchableMixin
+from app.utils.age import ADULT_AGE, age_on
 
 user_follows = Table(
     "user_follows",
@@ -89,6 +90,18 @@ class User(SearchableMixin, Base):
     def has_password(self) -> bool:
         """False for Google/Apple-only accounts (they can add one via /auth/set-password)."""
         return self.hashed_password is not None
+    # private: never in a public response; null until the app has asked (Google/Apple sign-ups)
+    date_of_birth: Mapped[date | None] = mapped_column(Date)
+
+    @property
+    def needs_birthdate(self) -> bool:
+        return self.date_of_birth is None
+
+    @property
+    def limit_ads(self) -> bool:
+        """Under 18, or age unknown: ads must not be personalized."""
+        return self.date_of_birth is None or age_on(self.date_of_birth) < ADULT_AGE
+
     # stable per-provider subject IDs; the join key for returning social sign-ins
     google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
     apple_sub: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
@@ -299,6 +312,21 @@ class User(SearchableMixin, Base):
     event_reviews_count_4: Mapped[int] = mapped_column(Integer, default=0)
     event_reviews_count_4_5: Mapped[int] = mapped_column(Integer, default=0)
     event_reviews_count_5: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ReservedUsername(Base):
+    """A username staff keep for someone, who claims it with the password
+    (services/reserved_usernames). The row goes away once it's claimed."""
+    __tablename__ = "reserved_usernames"
+    __table_args__ = (Index("uq_reserved_usernames_lower", text("lower(username)"), unique=True),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(50))
+    password_sealed: Mapped[str] = mapped_column(Text)
+    reserved_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    # an email signup that gave the password but hasn't verified its address yet
+    claimed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Device(Base):
